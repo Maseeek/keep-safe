@@ -383,15 +383,20 @@ it.skipIf(!installed)('rejects focus-triggered navigation even when its request 
 
 it.skipIf(!installed)('invalidates targets across navigation, popups, popup recovery and explicit handback', async () => {
   const test = await fixture(simple + '<a href="/popup" target="_blank">Open popup</a>', { '/popup': '<label>Popup email<input id="popup-email"></label>', '/other': simple });
+  // The test sees these changes on a connection of its own. Wait until the bridge has seen them too.
+  const windows = (count: number) => expect.poll(async () => (await test.session.tabs!()).length).toBe(count);
   let snapshot = await test.session.inspectControls!();
   await test.page.goto(test.origin + '/other');
+  await expect.poll(() => test.session.pageUrl).toBe(test.origin + '/other');
   await expect(focus(test, snapshot, 'Email address')).rejects.toThrow('stale');
   await test.page.goto(test.origin + '/login'); snapshot = await test.session.inspectControls!();
   const opened = test.page.waitForEvent('popup'); await test.page.getByRole('link', { name: 'Open popup' }).click(); const popup = await opened; await popup.waitForLoadState();
+  await windows(2);
   await expect(focus(test, snapshot, 'Email address')).rejects.toThrow('stale');
   const popupSnapshot = await test.session.inspectControls!(); expect(control(popupSnapshot, 'Popup email')).toBeDefined();
   await focus(test, popupSnapshot, 'Popup email'); expect(await popup.evaluate(() => document.activeElement?.id)).toBe('popup-email');
   await popup.close();
+  await windows(1);
   await expect(focus(test, popupSnapshot, 'Popup email')).rejects.toThrow('stale');
   const recovered = await test.session.inspectControls!(); await focus(test, recovered, 'Email address');
   await test.session.prepareHandoff!();
