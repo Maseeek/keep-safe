@@ -82,7 +82,7 @@ interface Props {
   workspace: Workspace;
   now: number;
   busy: boolean;
-  onAction: (id: string, action: "approve" | "deny" | "complete") => void;
+  onAction: (id: string, action: "approve" | "deny" | "complete", options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } }) => void;
   onBack: () => void;
 }
 
@@ -125,6 +125,9 @@ export function BrowserPanel({
   const [manualBrowser, setManualBrowser] = useState(false);
   const [hasCredentialUser, setHasCredentialUser] = useState(false);
   const [hasCredentialPassword, setHasCredentialPassword] = useState(false);
+  const [copiedCredentialSite, setCopiedCredentialSite] = useState(false);
+  const [keepSignedInHours, setKeepSignedInHours] = useState<0 | 24 | 168>(0);
+  const [wipingSession, setWipingSession] = useState(false);
   const [toolNotice, setToolNotice] = useState("");
   const credentialUser = useRef<HTMLInputElement>(null);
   const credentialPassword = useRef<HTMLInputElement>(null);
@@ -264,6 +267,7 @@ export function BrowserPanel({
     setShowDetails(false);
     setShowCredentials(false);
     setManualBrowser(false);
+    setKeepSignedInHours(0);
     measuredPanel.current = null;
     setToolTyping(false);
     clearTimeout(toolBlurTimer.current);
@@ -630,10 +634,30 @@ export function BrowserPanel({
         ) : !active ? (
           <div className="browser-state">
             <div className="state-emblem"><LockKeyhole size={26} aria-hidden="true" /></div>
-            <h3>Approve to open the browser</h3>
+            <h3>{request.savedSession ? "Saved session ready" : "Approve to open the browser"}</h3>
             <p>
-              You’ll see the real website and sign in yourself. The agent waits until you hand it back.
+              {request.savedSession
+                ? "This site has a saved browser session on your computer. Approve to reuse it without typing your password again."
+                : "You’ll see the real website and sign in yourself. The agent waits until you hand it back."}
             </p>
+            {request.savedSession ? (
+              <button
+                type="button"
+                className="button button-light button-small"
+                disabled={busy || wipingSession}
+                onClick={() => {
+                  const profileId = request.savedSession?.profileId;
+                  if (!profileId) return;
+                  setWipingSession(true);
+                  void workspace.api(`/api/profiles/${encodeURIComponent(profileId)}/revoke`, { method: "POST", body: "{}" })
+                    .then(() => setToolNotice("Saved session wiped."))
+                    .catch(() => setToolNotice("Could not wipe saved session."))
+                    .finally(() => setWipingSession(false));
+                }}
+              >
+                Sign out &amp; wipe session
+              </button>
+            ) : null}
           </div>
         ) : isDemo ? (
           <div className="browser-state demo-browser">
@@ -695,7 +719,8 @@ export function BrowserPanel({
               return result;
             }}
             onOpenBrowser={() => setManualBrowser(true)}
-            onHandBack={() => onAction(request.id, "complete")}
+            canKeepSignedIn={workspace.info?.siteProfilesAvailable === true}
+            onHandBack={(keepSignedIn) => onAction(request.id, "complete", keepSignedIn ? { keepSignedIn } : undefined)}
             onFocusForm={onToolFocus}
             onBlurForm={onToolBlur}
           />
@@ -799,6 +824,14 @@ export function BrowserPanel({
                   </button>
                   {workspace.info?.pageControlsAvailable ? <ControlNavigator key={request.id} workspace={workspace} requestId={request.id} enabled={canInput && !workspace.focusBusy} onFocusRequested={() => setText("")} tray={tray} /> : null}
                 </div>
+                {workspace.info?.siteProfilesAvailable ? (
+                  <div className="keep-signed-in-picker" role="group" aria-label="Keep signed in on this computer">
+                    <span>Keep signed in:</span>
+                    <button type="button" className={`button button-small ${keepSignedInHours === 0 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 0} onClick={() => setKeepSignedInHours(0)}>Off</button>
+                    <button type="button" className={`button button-small ${keepSignedInHours === 24 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 24} onClick={() => setKeepSignedInHours(24)}>24h</button>
+                    <button type="button" className={`button button-small ${keepSignedInHours === 168 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 168} onClick={() => setKeepSignedInHours(168)}>7d</button>
+                  </div>
+                ) : null}
                 <div className="keyboard-keys" role="group" aria-label="Common browser controls">
                   <button title="Press Tab in browser" aria-label="Press Tab in browser" onClick={() => workspace.send({ type: "key", key: "Tab" })} disabled={!canInput}>Tab</button>
                   <button title="Press Enter in browser" aria-label="Press Enter in browser" onClick={() => workspace.send({ type: "key", key: "Enter" })} disabled={keyInputBlocked}>&#x21b5;</button>
@@ -826,6 +859,7 @@ export function BrowserPanel({
                 className="credential-form"
                 id="credential-form"
                 method="post"
+                action="#sign-in"
                 autoComplete="on"
                 onFocus={onToolFocus}
                 onBlur={onToolBlur}
@@ -848,9 +882,26 @@ export function BrowserPanel({
                     <X size={16} aria-hidden="true" />
                   </button>
                 </div>
-                <small className="credential-site-hint">
-                  Search <strong>{siteHost}</strong> in your password manager if it isn’t suggested automatically.
-                </small>
+                <div className="guided-pm-bar credential-pm-bar">
+                  <small className="credential-site-hint">
+                    Search <strong>{siteHost}</strong> in your password manager if it isn’t suggested automatically.
+                  </small>
+                  <button
+                    type="button"
+                    className="button button-light button-small"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(siteHost).then(() => {
+                        setCopiedCredentialSite(true);
+                        setTimeout(() => setCopiedCredentialSite(false), 2500);
+                      }).catch(() => {
+                        setToolNotice(`Search "${siteHost}" in your password manager.`);
+                      });
+                    }}
+                  >
+                    {copiedCredentialSite ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+                    {copiedCredentialSite ? "Copied" : "Copy site"}
+                  </button>
+                </div>
                 <SavedLogins origin={loginOrigin(liveFrame?.url ?? request.url)} addressInView={addressInView} field={tappedField}
                   canSend={!keyInputBlocked} send={workspace.send} onNotice={setToolNotice}
                   boxes={() => ({ username: credentialUser.current?.value ?? "", password: credentialPassword.current?.value ?? "" })}>
@@ -860,7 +911,7 @@ export function BrowserPanel({
                     ref={credentialUser}
                     id="credential-username"
                     name="username"
-                    type="text"
+                    type={target?.kind === "email" ? "email" : "text"}
                     inputMode={target?.kind === "email" ? "email" : "text"}
                     autoComplete="username"
                     autoCapitalize="none"
@@ -868,7 +919,6 @@ export function BrowserPanel({
                     spellCheck={false}
                     enterKeyHint="send"
                     placeholder="Username or email"
-                    disabled={!canInput}
                     onInput={() => setHasCredentialUser(Boolean(credentialUser.current?.value))}
                     onChange={() => setHasCredentialUser(Boolean(credentialUser.current?.value))}
                     onKeyDown={event => {
@@ -902,7 +952,6 @@ export function BrowserPanel({
                     spellCheck={false}
                     enterKeyHint="send"
                     placeholder="Password"
-                    disabled={!canInput}
                     onInput={() => setHasCredentialPassword(Boolean(credentialPassword.current?.value))}
                     onChange={() => setHasCredentialPassword(Boolean(credentialPassword.current?.value))}
                   />
@@ -1008,7 +1057,11 @@ export function BrowserPanel({
           <button
             className="button button-dark"
             onClick={() =>
-              onAction(request.id, active ? "complete" : "approve")
+              onAction(
+                request.id,
+                active ? "complete" : "approve",
+                active && keepSignedInHours ? { keepSignedIn: { ttlHours: keepSignedInHours } } : undefined,
+              )
             }
             disabled={
               busy ||
@@ -1025,7 +1078,7 @@ export function BrowserPanel({
             ) : (
               <LockKeyhole size={16} />
             )}
-            {active ? "Done, hand back" : "Approve & open"}
+            {active ? "Done, hand back" : request.savedSession ? "Approve session reuse" : "Approve & open"}
             {!busy ? <ArrowRight size={16} /> : null}
           </button>
         </div>

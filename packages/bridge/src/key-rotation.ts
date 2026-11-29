@@ -3,6 +3,7 @@ import { open, rename, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { loadConfig } from './config';
 import { acquireConfigLock } from './config-lock';
+import { generateE2eeKeyPair } from '../../shared/src/e2ee';
 
 export type KeyScope = 'owner' | 'agent' | 'all';
 
@@ -35,6 +36,7 @@ export async function rotateKeys(directory: string, scope: KeyScope): Promise<vo
     const next = { ...config };
     if (scope === 'owner' || scope === 'all') {
       next.ownerToken = randomBytes(32).toString('hex');
+      next.e2ee = await generateE2eeKeyPair();
       // Revocations become durable before new bootstrap authority is committed.
       // Never restore old devices if a later write fails.
       await replacePrivateJson(join(path, 'devices.json'), { version: 1, devices: [] });

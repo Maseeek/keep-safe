@@ -43,7 +43,8 @@ interface Props {
   disabled: boolean;
   onSubmit: (values: FormSubmitValue[], expectedOrigin?: string) => Promise<{ ok: boolean; message?: string; state?: FormState }>;
   onOpenBrowser: () => void;
-  onHandBack: () => void;
+  onHandBack: (keepSignedIn?: { ttlHours: number }) => void;
+  canKeepSignedIn?: boolean;
   onFocusForm?: () => void;
   onBlurForm?: (event: React.FocusEvent<HTMLFormElement>) => void;
 }
@@ -63,6 +64,7 @@ export function LoginFormCard({
   onSubmit,
   onOpenBrowser,
   onHandBack,
+  canKeepSignedIn = false,
   onFocusForm,
   onBlurForm,
 }: Props) {
@@ -81,6 +83,7 @@ export function LoginFormCard({
 
   const [showPassword, setShowPassword] = useState(false);
   const [saveToVault, setSaveToVault] = useState(false);
+  const [keepSignedInHours, setKeepSignedInHours] = useState<0 | 24 | 168>(0);
   const [copiedSite, setCopiedSite] = useState(false);
   // An error belongs to the page it is about. A refused sign-in reports the
   // page it found, so its reason shows there and goes when that page does.
@@ -247,8 +250,16 @@ export function LoginFormCard({
         <div className="state-emblem guided-success-emblem"><CheckCheck size={28} aria-hidden="true" /></div>
         <h3>Looks like you’re signed in</h3>
         <p>{formState.hint || "You can check the live browser first, or hand control back to your agent."}</p>
+        {canKeepSignedIn ? (
+          <div className="keep-signed-in-picker" role="group" aria-label="Keep signed in on this computer">
+            <span>Keep signed in on computer:</span>
+            <button type="button" className={`button button-small ${keepSignedInHours === 0 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 0} onClick={() => setKeepSignedInHours(0)}>Off</button>
+            <button type="button" className={`button button-small ${keepSignedInHours === 24 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 24} onClick={() => setKeepSignedInHours(24)}>24h</button>
+            <button type="button" className={`button button-small ${keepSignedInHours === 168 ? "button-dark" : "button-light"}`} aria-pressed={keepSignedInHours === 168} onClick={() => setKeepSignedInHours(168)}>7d</button>
+          </div>
+        ) : null}
         <div className="guided-card-actions">
-          <button type="button" className="button button-accent button-large" disabled={disabled || busy} onClick={onHandBack}>
+          <button type="button" className="button button-accent button-large" disabled={disabled || busy} onClick={() => onHandBack(keepSignedInHours ? { ttlHours: keepSignedInHours } : undefined)}>
             <CheckCheck size={18} aria-hidden="true" /> Done, hand back
           </button>
           <button type="button" className="button button-light" onClick={onOpenBrowser}>
@@ -283,7 +294,7 @@ export function LoginFormCard({
               spellCheck={false}
               enterKeyHint="done"
               placeholder="123456"
-              disabled={busy || disabled}
+              aria-busy={busy}
             />
             <button type="button" className="button button-light button-small" disabled={busy || disabled} onClick={() => { void pasteOtp(); }}>
               <ClipboardPaste size={15} aria-hidden="true" /> Paste
@@ -376,7 +387,7 @@ export function LoginFormCard({
             spellCheck={false}
             enterKeyHint="next"
             placeholder={wantsEmail ? "you@example.com" : "Username or email"}
-            disabled={busy || disabled}
+            aria-busy={busy}
             onKeyDown={event => {
               if (event.key === "Enter" && passwordRef.current && !passwordRef.current.value) {
                 event.preventDefault();
@@ -400,7 +411,7 @@ export function LoginFormCard({
               spellCheck={false}
               enterKeyHint="go"
               placeholder="Password"
-              disabled={busy || disabled}
+              aria-busy={busy}
             />
             <button
               type="button"

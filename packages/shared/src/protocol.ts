@@ -11,6 +11,8 @@ export interface LoginRequest {
   /** What the sign-in will ask for, as the agent described it: names such as
    * "Email", "Password" or "2FA code". Never values. */
   fields?: string[];
+  /** Present when an unexpired saved site profile exists for this request's origin. */
+  savedSession?: { profileId: string; expiresAt: string; autoApproved?: boolean };
   status: RequestStatus;
   createdAt: string;
   expiresAt: string;
@@ -53,6 +55,12 @@ export interface BridgeInfo {
   selectionAvailable?: boolean;
   /** The bridge can detect login/2FA steps and fill them with trusted input. */
   formFillAvailable?: boolean;
+  /** The bridge supports opt-in persistent per-site browser profiles (zero passwords stored). */
+  siteProfilesAvailable?: boolean;
+  /** The bridge supports WebRTC signaling/DataChannel transport with WebSocket fallback. */
+  webrtcAvailable?: boolean;
+  /** The bridge's pinned P-256 ECDH public key for WebSocket end-to-end encryption. */
+  e2eePublicKey?: string;
   /** Shown to the owner so several computers are easy to tell apart. */
   computerName?: string;
   deviceLifetimeDays?: number;
@@ -140,6 +148,19 @@ export interface PairedDevice {
   expiresAt: string;
   lastSeenAt: string;
   current?: boolean;
+  /** Pinned P-256 ECDH public key for WebSocket E2EE when paired with an E2EE-capable client. */
+  e2eePublicKey?: string;
+}
+
+/** Opt-in persistent browser profile scoped to one website origin (cookies/session only, never passwords). */
+export interface SiteProfile {
+  id: string;
+  origin: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt: string;
+  autoApprove: boolean;
+  highRisk: boolean;
 }
 
 export interface DevicePairResult {
@@ -189,7 +210,8 @@ export interface FrameHeader {
 }
 
 export type ClientMessage =
-  | { type: 'auth'; token: string }
+  | { type: 'auth'; token: string; e2ee?: { version: 1; publicKey: string; ephemeralPublicKey: string; nonce: string } }
+  | { type: 'enc'; v: 1; seq: number; ct: string }
   | { type: 'watch'; requestId: string; viewport?: ViewportRequest; stream?: boolean; acks?: boolean }
   /** Every frame up to and including `seq` is on screen or was skipped for a newer one. */
   | { type: 'frame-ack'; seq: number }
@@ -208,9 +230,14 @@ export type ClientMessage =
   | { type: 'click'; x: number; y: number }
   | { type: 'scroll'; deltaX: number; deltaY: number; x?: number; y?: number }
   | { type: 'text'; text: string }
-  | { type: 'key'; key: string };
+  | { type: 'key'; key: string }
+  | { type: 'rtc-offer'; requestId: string; sdp: string }
+  | { type: 'rtc-ice'; requestId: string; candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }
+  | { type: 'rtc-close'; requestId: string };
 
 export type ServerMessage =
+  | { type: 'e2ee-ready'; version: 1; ephemeralPublicKey: string; nonce: string }
+  | { type: 'enc'; v: 1; seq: number; ct: string }
   | { type: 'ready'; info: BridgeInfo; requests: LoginRequest[] }
   | { type: 'requests'; requests: LoginRequest[] }
   | (FrameHeader & { data: string })
@@ -223,6 +250,9 @@ export type ServerMessage =
   | { type: 'tabs'; requestId: string; tabs: BrowserTab[] }
   /** Text the owner selected on the page and asked for. Never a field's value. */
   | { type: 'selection'; requestId: string; copyId: string; text: string }
+  | { type: 'rtc-answer'; requestId: string; sdp: string }
+  | { type: 'rtc-ice'; requestId: string; candidate: string; sdpMid?: string | null; sdpMLineIndex?: number | null }
+  | { type: 'rtc-unavailable'; requestId: string; reason: string }
   | { type: 'error'; message: string };
 
 /** A binary frame is a four-byte big-endian header length, the JSON
@@ -242,4 +272,5 @@ export const API = {
   pairing: '/api/pairing',
   pair: '/api/pair',
   pairStatus: '/api/pair/status',
+  profiles: '/api/profiles',
 } as const;

@@ -10,6 +10,19 @@ import { findDesktopTools } from './desktop';
 import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
 import { chooseBrowser } from './chrome';
 import { atomicJsonWriter, createDeviceStore, DEVICE_LIFETIME_DAYS } from './devices';
+import { createSiteProfileStore } from './site-profiles';
+import { validRtcCandidate, validRtcSdp, type RtcPeer, type RtcPeerFactory } from './webrtc';
+import {
+  deriveE2eeSession,
+  E2EE_VERSION,
+  generateE2eeKeyPair,
+  generateEphemeralKeyPair,
+  isValidE2eeNonce,
+  isValidE2eePublicKey,
+  randomNonce,
+  type E2eeKeyPairData,
+  type E2eeSession,
+} from '../../shared/src/e2ee';
 
 export interface BridgeOptions {
   ownerToken: string;
@@ -20,9 +33,12 @@ export interface BridgeOptions {
   staticDir?: string;
   allowLocalUrls?: boolean;
   vapid?: { publicKey: string; privateKey: string };
+  e2ee?: E2eeKeyPairData;
   subscriptionsFile?: string;
   devicesFile?: string;
+  profilesDir?: string;
   browserFactory?: BrowserFactory;
+  rtcPeerFactory?: RtcPeerFactory;
   now?: () => number;
   expiryIntervalMs?: number;
   inputDrainTimeoutMs?: number;
@@ -38,6 +54,7 @@ export interface BridgeOptions {
 interface Entry {
   request: LoginRequest;
   cdpUrl?: string;
+  profileId?: string;
   browser?: BrowserSession;
   opening?: Promise<BrowserSession>;
   controller?: Client;
@@ -62,6 +79,15 @@ interface Client {
    * Both only grow while the socket is open, so a late acknowledgement from
    * an earlier view can never release frames early by more than it covers. */
   seq: number; acked: number; ackWaiters: Set<() => void>;
+  /** Smoothed frame round-trip latency (ms) and per-seq send timestamps for adaptive pacing. */
+  seqSentAt: Map<number, number>; ackRttMs: number;
+  /** Optional WebRTC DataChannel peer for low-latency frame delivery (falls back to WebSocket). */
+  rtc?: RtcPeer;
+  /** Application-layer AES-256-GCM session when paired with an E2EE device key. */
+  e2ee?: E2eeSession;
+  /** Serializes encrypted sends and receives so monotonic sequence numbers never race. */
+  sendQueue: Promise<void>;
+  recvQueue: Promise<void>;
   /** When the last live frame left, to pace the stream. */
   streamedAt: number;
   /** Pointer moves received so far, and the ones that must not be skipped. */
@@ -203,6 +229,9 @@ export async function createBridge(options: BridgeOptions) {
   let devicePairing = Promise.resolve();
   const devices = await createDeviceStore(options.devicesFile, now);
   if (devices.prune().length) await devices.persist();
+  const profiles = await createSiteProfileStore(options.profilesDir, now);
+  await profiles.prune();
+  const e2eeKeys = options.e2ee ?? await generateE2eeKeyPair();
   const subscriptionsWriter = atomicJsonWriter(options.subscriptionsFile);
   const persistSubscriptions = () => subscriptionsWriter.write([...subscriptions.values()]);
   const available = !!options.browserFactory || await browserAvailable();
@@ -211,7 +240,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: '0.9.2', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: '0.10.1', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -262,7 +291,22 @@ export async function createBridge(options: BridgeOptions) {
     client.ws.close(4001, 'Phone pairing expired or revoked');
     return false;
   }
-  function send(client: Client, message: ServerMessage) { if ((!client.authenticated || validClient(client)) && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 2_000_000) client.ws.send(JSON.stringify(message)); }
+  function send(client: Client, message: ServerMessage) {
+    if ((!client.authenticated || validClient(client)) && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 2_000_000) {
+      if (client.e2ee) {
+        const channel = client.e2ee;
+        client.sendQueue = client.sendQueue.then(async () => {
+          if (client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount >= 2_000_000) return;
+          const wire = await channel.encryptJson(message);
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.send(wire);
+        }).catch(() => {
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
+        });
+        return;
+      }
+      client.ws.send(JSON.stringify(message));
+    }
+  }
   /** Held long-poll responses. Each callback re-checks its own request and releases itself when it changed. */
   const waiters = new Set<(stop?: boolean) => void>();
   function broadcast() {
@@ -282,6 +326,9 @@ export async function createBridge(options: BridgeOptions) {
   function unwatch(client: Client) {
     client.frames?.stop();
     client.frames = undefined;
+    client.rtc?.close();
+    client.rtc = undefined;
+    client.seqSentAt.clear();
     client.lastFrame = undefined;
     client.lastFormState = undefined;
     client.lastFormUrl = undefined;
@@ -307,9 +354,31 @@ export async function createBridge(options: BridgeOptions) {
   function sendFrame(client: Client, header: FrameHeader, data: string) {
     if (!client.binary) { send(client, { ...header, data }); return; }
     if (!validClient(client) || client.ws.readyState !== WebSocket.OPEN) return;
-    const meta = Buffer.from(JSON.stringify(client.acks ? { ...header, seq: ++client.seq } : header));
+    const seq = client.acks ? ++client.seq : undefined;
+    if (seq !== undefined) {
+      client.seqSentAt.set(seq, Date.now());
+      if (client.seqSentAt.size > 16) {
+        const oldest = client.seqSentAt.keys().next().value;
+        if (oldest !== undefined) client.seqSentAt.delete(oldest);
+      }
+    }
+    const meta = Buffer.from(JSON.stringify(seq !== undefined ? { ...header, seq } : header));
     const length = Buffer.alloc(4); length.writeUInt32BE(meta.length);
-    client.ws.send(Buffer.concat([length, meta, Buffer.from(data, 'base64')]), { binary: true });
+    const packet = Buffer.concat([length, meta, Buffer.from(data, 'base64')]);
+    if (client.e2ee) {
+      const channel = client.e2ee;
+      client.sendQueue = client.sendQueue.then(async () => {
+        if (client.ws.readyState !== WebSocket.OPEN) return;
+        const encrypted = Buffer.from(await channel.encryptBinary(packet));
+        if (client.rtc?.ready && client.rtc.sendBinary(encrypted)) return;
+        if (client.ws.readyState === WebSocket.OPEN) client.ws.send(encrypted, { binary: true });
+      }).catch(() => {
+        if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
+      });
+      return;
+    }
+    if (client.rtc?.ready && client.rtc.sendBinary(packet)) return;
+    client.ws.send(packet, { binary: true });
   }
   /** True while the phone has fewer frames on their way than it may. */
   function roomFor(client: Client) { return !client.acks || client.seq - client.acked < framesInFlight; }
@@ -326,7 +395,14 @@ export async function createBridge(options: BridgeOptions) {
   }
   function acknowledge(client: Client, seq: unknown) {
     if (!Number.isSafeInteger(seq) || (seq as number) <= client.acked || (seq as number) > client.seq) return;
-    client.acked = seq as number;
+    const confirmed = seq as number;
+    const sentAt = client.seqSentAt.get(confirmed);
+    if (sentAt !== undefined) {
+      const sample = Math.max(0, Date.now() - sentAt);
+      client.ackRttMs = client.ackRttMs > 0 ? Math.round(client.ackRttMs * 0.7 + sample * 0.3) : sample;
+      for (const key of client.seqSentAt.keys()) if (key <= confirmed) client.seqSentAt.delete(key);
+    }
+    client.acked = confirmed;
     for (const waiter of [...client.ackWaiters]) waiter();
   }
   function closeEntry(entry: Entry): Promise<void> {
@@ -364,6 +440,7 @@ export async function createBridge(options: BridgeOptions) {
       await devices.persist();
       await persistSubscriptions();
     }
+    await profiles.prune().catch(() => {});
     let changed = false;
     for (const entry of entries.values()) {
       if (now() < Date.parse(entry.request.expiresAt)) continue;
@@ -512,7 +589,8 @@ export async function createBridge(options: BridgeOptions) {
       // allows another. A slow link gets fewer frames, never a backlog.
       const sent = client.streamedAt = Date.now();
       if (client.acks) {
-        await sleep(ackedIntervalMs);
+        const adaptivePace = client.ackRttMs > 120 ? Math.min(120, Math.round(client.ackRttMs * 0.45)) : ackedIntervalMs;
+        await sleep(adaptivePace);
         await waitForRoom(client, isStopped);
       } else await sleep(Math.max(streamIntervalMs, Math.min(250, image.data.length * 0.75 / streamBytesPerMs)));
       while (!stopped && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount > 128_000 && Date.now() - sent < 2000) await sleep(15);
@@ -556,7 +634,14 @@ export async function createBridge(options: BridgeOptions) {
     try {
       if (!entry.browser) {
         if (!entry.opening && [...entries.values()].filter(item => item.browser || item.opening).length >= 5) throw new Error('Five browser sessions are already open. Complete or expire an existing session first.');
-        entry.opening ??= (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}) });
+        const saved = !entry.cdpUrl ? profiles.getByOrigin(entry.request.origin) : undefined;
+        const profileBusy = saved ? [...entries.values()].some(other => other !== entry && other.profileId === saved.profile.id && (other.browser || other.opening)) : false;
+        const profileDir = saved && !profileBusy ? saved.dir : undefined;
+        if (saved && profileDir) {
+          entry.profileId = saved.profile.id;
+          void profiles.touch(saved.profile.id).catch(() => {});
+        }
+        entry.opening ??= (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}), ...(profileDir ? { profileDir } : {}) });
         entry.browser = await entry.opening;
         entry.opening = undefined;
       } else if (viewport) await entry.browser.resize?.(viewport).catch(() => { /* The previous size stays usable. */ });
@@ -587,6 +672,53 @@ export async function createBridge(options: BridgeOptions) {
       const master = equalToken(message.token, options.ownerToken);
       const device = !master && !equalToken(message.token, options.agentToken) ? devices.authenticate(message.token) : undefined;
       if (!master && !device) { client.ws.close(4001, 'Authentication required'); return; }
+      const pinnedKey = device?.e2eePublicKey;
+      const requestedE2ee = message.e2ee;
+      if (pinnedKey || requestedE2ee !== undefined) {
+        if (!requestedE2ee || typeof requestedE2ee !== 'object' || Array.isArray(requestedE2ee)) {
+          client.ws.close(4003, 'Encrypted channel required'); return;
+        }
+        const hello = requestedE2ee as Record<string, unknown>;
+        if (
+          hello.version !== E2EE_VERSION ||
+          !isValidE2eePublicKey(hello.publicKey) ||
+          !isValidE2eePublicKey(hello.ephemeralPublicKey) ||
+          !isValidE2eeNonce(hello.nonce)
+        ) {
+          client.ws.close(4003, 'Invalid encrypted handshake'); return;
+        }
+        if (pinnedKey && hello.publicKey !== pinnedKey) {
+          client.ws.close(4003, 'Device encryption key mismatch'); return;
+        }
+        try {
+          const ephem = await generateEphemeralKeyPair();
+          const serverNonce = randomNonce();
+          const session = await deriveE2eeSession({
+            role: 'server',
+            deviceId: device?.id ?? 'master',
+            localStaticPrivate: e2eeKeys.privateKey,
+            remoteStaticPublic: hello.publicKey,
+            localEphemeralPrivate: ephem.privateKey,
+            remoteEphemeralPublic: hello.ephemeralPublicKey,
+            bridgePublicKey: e2eeKeys.publicKey,
+            devicePublicKey: hello.publicKey,
+            clientNonce: hello.nonce,
+            serverNonce,
+          });
+          if (stopping || client.ws.readyState !== WebSocket.OPEN) return;
+          client.e2ee = session;
+          client.authenticated = true;
+          client.master = master;
+          client.deviceId = device?.id;
+          clearTimeout(client.timer);
+          // Handshake confirmation goes out first, then `ready` and every subsequent message are encrypted.
+          client.ws.send(JSON.stringify({ type: 'e2ee-ready', version: E2EE_VERSION, ephemeralPublicKey: ephem.publicKey, nonce: serverNonce }));
+          send(client, { type: 'ready', info, requests: list() });
+          return;
+        } catch {
+          client.ws.close(4003, 'Encrypted channel setup failed'); return;
+        }
+      }
       client.authenticated = true;
       client.master = master;
       client.deviceId = device?.id;
@@ -597,6 +729,63 @@ export async function createBridge(options: BridgeOptions) {
     if (!validClient(client)) return;
     if (message.type === 'watch') { await watch(client, message.requestId, message.viewport, message.stream, message.acks); return; }
     if (message.type === 'unwatch') { unwatch(client); return; }
+    if (message.type === 'rtc-offer' || message.type === 'rtc-ice' || message.type === 'rtc-close') {
+      const requestId = typeof message.requestId === 'string' ? message.requestId : '';
+      const entry = client.watching && client.watching === requestId ? entries.get(requestId) : undefined;
+      if (!entry || !active(entry, client)) {
+        if (requestId) send(client, { type: 'rtc-unavailable', requestId, reason: 'Open an approved session before starting WebRTC.' });
+        return;
+      }
+      if (message.type === 'rtc-close') {
+        client.rtc?.close();
+        client.rtc = undefined;
+        return;
+      }
+      if (!options.rtcPeerFactory) {
+        send(client, { type: 'rtc-unavailable', requestId, reason: 'WebRTC peer transport is not enabled on this bridge; using WebSocket.' });
+        return;
+      }
+      if (message.type === 'rtc-offer') {
+        if (!validRtcSdp(message.sdp)) throw new Error('Invalid WebRTC offer.');
+        client.rtc?.close();
+        client.rtc = undefined;
+        try {
+          const peer = await options.rtcPeerFactory({
+            onIceCandidate: candidate => {
+              if (active(entry, client)) send(client, { type: 'rtc-ice', requestId, ...candidate });
+            },
+            onMessage: raw => {
+              let parsed: Record<string, unknown> | undefined;
+              try {
+                const value: unknown = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
+                if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+              } catch { return; }
+              if (parsed?.type === 'frame-ack') { if (client.authenticated && validClient(client)) acknowledge(client, parsed.seq); return; }
+              if (parsed) {
+                client.operations = client.operations.then(() => handleMessage(client, parsed)).catch(() => {});
+              }
+            },
+            onClose: () => { if (client.rtc === peer) client.rtc = undefined; },
+          });
+          client.rtc = peer;
+          const answer = await peer.acceptOffer(message.sdp);
+          if (active(entry, client) && client.rtc === peer) send(client, { type: 'rtc-answer', requestId, sdp: answer });
+          else peer.close();
+        } catch {
+          client.rtc?.close();
+          client.rtc = undefined;
+          send(client, { type: 'rtc-unavailable', requestId, reason: 'WebRTC negotiation failed; falling back to WebSocket.' });
+        }
+        return;
+      }
+      if (!validRtcCandidate(message.candidate)) throw new Error('Invalid WebRTC ICE candidate.');
+      await client.rtc?.addIceCandidate({
+        candidate: message.candidate,
+        sdpMid: typeof message.sdpMid === 'string' || message.sdpMid === null ? message.sdpMid : undefined,
+        sdpMLineIndex: typeof message.sdpMLineIndex === 'number' || message.sdpMLineIndex === null ? message.sdpMLineIndex : undefined,
+      }).catch(() => {});
+      return;
+    }
     const entry = client.watching ? entries.get(client.watching) : undefined;
     if (!entry?.browser || !active(entry, client)) throw new Error('Open an approved session before sending input.');
     let operation: Promise<void>;
@@ -826,6 +1015,7 @@ export async function createBridge(options: BridgeOptions) {
       rate(request);
       const body = await jsonBody(request);
       const name = safeText(body.name, 'Device name', 80, 'Phone');
+      const e2eePublicKey = body.e2eePublicKey === undefined ? undefined : (isValidE2eePublicKey(body.e2eePublicKey) ? body.e2eePublicKey : (() => { throw new HttpError(400, 'Invalid device encryption key.'); })());
       const found = findPairing(body.code);
       if (!found || found.item.claimed || now() >= found.item.expiresAt) throw new HttpError(401, 'This pairing code is not valid any more. Create a fresh one on your computer.');
       // Single use: mark before the first await so a second claim cannot race it.
@@ -836,11 +1026,18 @@ export async function createBridge(options: BridgeOptions) {
       const again = body.device && typeof body.device === 'object' && !Array.isArray(body.device) ? body.device as Record<string, unknown> : undefined;
       const known = again ? devices.prove(again.id, `keep-safe-relink:${found.code}`, again.proof) : undefined;
       if (known) {
+        if (e2eePublicKey) {
+          if (known.e2eePublicKey && known.e2eePublicKey !== e2eePublicKey) {
+            if (found.item.claimed === claim) found.item.claimed = undefined;
+            throw new HttpError(403, 'Device encryption key mismatch.');
+          }
+          if (!known.e2eePublicKey) await devices.setE2eePublicKey(known.id, e2eePublicKey);
+        }
         claim.name = known.name;
         pairingFailures = 0;
-        json(response, 200, { device: known, relinked: true, info }); return;
+        json(response, 200, { device: e2eePublicKey ? { ...known, e2eePublicKey } : known, relinked: true, info }); return;
       }
-      const pairing = devicePairing.then(() => devices.pair(name));
+      const pairing = devicePairing.then(() => devices.pair(name, e2eePublicKey));
       devicePairing = pairing.then(() => {}, () => {});
       try {
         const paired = await pairing;
@@ -868,6 +1065,7 @@ export async function createBridge(options: BridgeOptions) {
       const body = await jsonBody(request);
       if (!equalToken(authorization(request), options.ownerToken)) throw new HttpError(403, 'Use the original private pairing link to pair a new phone.');
       const name = safeText(body.name, 'Device name', 80);
+      const e2eePublicKey = body.e2eePublicKey === undefined ? undefined : (isValidE2eePublicKey(body.e2eePublicKey) ? body.e2eePublicKey : (() => { throw new HttpError(400, 'Invalid device encryption key.'); })());
       let notification: PushSubscription | undefined;
       if (body.notificationSubscription !== undefined) {
         if (!body.notificationSubscription || typeof body.notificationSubscription !== 'object' || Array.isArray(body.notificationSubscription)) throw new HttpError(400, 'Invalid push subscription.');
@@ -877,7 +1075,7 @@ export async function createBridge(options: BridgeOptions) {
         const previous = notification ? subscriptions.get(notification.endpoint) : undefined;
         if (notification && !matchingSubscription(previous, notification, undefined)) throw new HttpError(409, 'Refresh notification settings or turn notifications off before remembering this phone.');
         if (devices.list().length >= 10) throw new HttpError(429, 'Ten phones are already paired. Revoke a phone before pairing another.');
-        const paired = await devices.pair(name);
+        const paired = await devices.pair(name, e2eePublicKey);
         if (!notification || !previous) return paired;
         let migrated: StoredSubscription | undefined;
         try {
@@ -923,6 +1121,36 @@ export async function createBridge(options: BridgeOptions) {
       await devices.persist(); await persistSubscriptions();
       json(response, 200, { ok: true }); return;
     }
+    if (url.pathname === '/api/profiles' && request.method === 'GET') {
+      requireOwner();
+      json(response, 200, { profiles: profiles.list() }); return;
+    }
+    const profileAction = /^\/api\/profiles\/([a-f0-9-]{36})\/(revoke|policy)$/.exec(url.pathname);
+    if (profileAction && request.method === 'POST') {
+      requireOwner();
+      const [, profileId, kind] = profileAction;
+      if (kind === 'policy') {
+        const body = await jsonBody(request);
+        requireOwner();
+        if (typeof body.autoApprove !== 'boolean') throw new HttpError(400, 'Specify autoApprove as true or false.');
+        try {
+          const updated = await profiles.setAutoApprove(profileId, body.autoApprove);
+          json(response, 200, { profile: updated }); return;
+        } catch (error) {
+          const msg = (error as Error).message;
+          throw new HttpError(msg.includes('not found') ? 404 : 400, msg);
+        }
+      }
+      // Close any browser session currently holding this profile directory before wiping it.
+      await Promise.all([...entries.values()].filter(item => item.profileId === profileId).map(item => closeEntry(item)));
+      const removed = await profiles.revoke(profileId);
+      if (!removed) throw new HttpError(404, 'Saved site session not found.');
+      for (const item of entries.values()) {
+        if (item.request.savedSession?.profileId === profileId) delete item.request.savedSession;
+      }
+      broadcast();
+      json(response, 200, { ok: true }); return;
+    }
     // Counts only: lets an agent tell its user that no phone is paired yet.
     if (url.pathname === '/api/status' && request.method === 'GET') { json(response, 200, { phones: devices.list().length, notifications: subscriptions.size, browserAvailable: info.browserAvailable, ...(managedBrowser ? { browser: managedBrowser } : {}), ...(desktopSignIn ? { signIn: desktopSignIn.server.kind } : {}), version: info.version, ...(options.link ? { link: options.link.state(), ...(options.link.url() ? { publicUrl: options.link.url() } : {}) } : {}) }); return; }
     if (url.pathname === '/api/info' && request.method === 'GET') { if (!owner) throw new HttpError(403, 'Owner access is required.'); json(response, 200, info); return; }
@@ -946,7 +1174,22 @@ export async function createBridge(options: BridgeOptions) {
       if (typeof ttl !== 'number' || !Number.isInteger(ttl) || ttl < 1 || ttl > 1800) throw new HttpError(400, 'ttlSeconds must be an integer between 1 and 1800.');
       const fields = fieldNames(body.fields);
       const time = now();
-      const item: LoginRequest = { id: randomUUID(), agent: safeText(body.agent, 'Agent', 80), title: safeText(body.title, 'Title', 120), url: target, origin: new URL(target).origin, reason: safeText(body.reason, 'Reason', 500, 'Complete the sign-in so your agent can continue.'), ...(fields ? { fields } : {}), status: 'pending', createdAt: new Date(time).toISOString(), updatedAt: new Date(time).toISOString(), expiresAt: new Date(time + ttl * 1000).toISOString() };
+      const targetOrigin = new URL(target).origin;
+      const savedProfile = !cdpUrl ? profiles.getByOrigin(targetOrigin) : undefined;
+      const item: LoginRequest = {
+        id: randomUUID(),
+        agent: safeText(body.agent, 'Agent', 80),
+        title: safeText(body.title, 'Title', 120),
+        url: target,
+        origin: targetOrigin,
+        reason: safeText(body.reason, 'Reason', 500, 'Complete the sign-in so your agent can continue.'),
+        ...(fields ? { fields } : {}),
+        ...(savedProfile ? { savedSession: { profileId: savedProfile.profile.id, expiresAt: savedProfile.profile.expiresAt } } : {}),
+        status: 'pending',
+        createdAt: new Date(time).toISOString(),
+        updatedAt: new Date(time).toISOString(),
+        expiresAt: new Date(time + ttl * 1000).toISOString(),
+      };
       // Body reading is asynchronous, so recheck resource limits immediately
       // before mutation. Never evict an outcome the agent can still retrieve.
       if ([...entries.values()].filter(entry => !terminal.has(entry.request.status)).length >= 20) throw new HttpError(429, 'The request queue is full.');
@@ -955,11 +1198,57 @@ export async function createBridge(options: BridgeOptions) {
         if (!oldestSafe) throw new HttpError(429, 'History is full of protected requests. Wait for their original deadlines before creating another.');
         entries.delete(oldestSafe[0]);
       }
-      entries.set(item.id, { request: item, cdpUrl });
+      const createdEntry: Entry = { request: item, cdpUrl };
+      entries.set(item.id, createdEntry);
       broadcast();
-      const notification = notify(item).catch(() => {});
-      notifications.add(notification);
-      void notification.then(() => notifications.delete(notification));
+      const sendNotification = () => {
+        const notification = notify(item).catch(() => {});
+        notifications.add(notification);
+        void notification.then(() => notifications.delete(notification));
+      };
+      const profileBusy = savedProfile ? [...entries.values()].some(other => other !== createdEntry && other.profileId === savedProfile.profile.id && (other.browser || other.opening)) : false;
+      if (savedProfile && savedProfile.profile.autoApprove && !savedProfile.profile.highRisk && !profileBusy && !stopping) {
+        // Auto-approve low-risk saved session only if the website still recognizes the cookies.
+        createdEntry.profileId = savedProfile.profile.id;
+        const opening = (options.browserFactory ?? openBrowser)({
+          url: item.url,
+          allowLocalUrls: !!options.allowLocalUrls,
+          profileDir: savedProfile.dir,
+        });
+        createdEntry.opening = opening;
+        void opening.then(async browser => {
+          createdEntry.browser = browser;
+          createdEntry.opening = undefined;
+          if (stopping || terminal.has(createdEntry.request.status) || now() >= Date.parse(createdEntry.request.expiresAt)) {
+            await closeEntry(createdEntry);
+            return;
+          }
+          const form = await browser.inspectForm?.().catch(() => undefined);
+          if (!form || form.origin !== item.origin || ['credentials', 'otp', 'challenge'].includes(form.stage)) {
+            // Session expired, 2FA, another site, or a page that could not be read:
+            // only a page seen to be past sign-in on this site goes to the agent unattended.
+            await closeEntry(createdEntry);
+            sendNotification();
+            return;
+          }
+          await browser.prepareHandoff?.();
+          if (stopping || terminal.has(createdEntry.request.status) || now() >= Date.parse(createdEntry.request.expiresAt)) {
+            await closeEntry(createdEntry);
+            return;
+          }
+          await profiles.touch(savedProfile.profile.id).catch(() => {});
+          createdEntry.request.status = 'completed';
+          createdEntry.request.savedSession = { profileId: savedProfile.profile.id, expiresAt: savedProfile.profile.expiresAt, autoApproved: true };
+          createdEntry.request.updatedAt = new Date(now()).toISOString();
+          broadcast();
+        }).catch(async () => {
+          createdEntry.opening = undefined;
+          await closeEntry(createdEntry);
+          if (!stopping && createdEntry.request.status === 'pending') sendNotification();
+        });
+      } else {
+        sendNotification();
+      }
       json(response, 201, item); return;
     }
     const match = /^\/api\/requests\/([a-f0-9-]{36})(?:\/(approve|deny|complete))?$/.exec(url.pathname);
@@ -989,6 +1278,27 @@ export async function createBridge(options: BridgeOptions) {
       if (terminal.has(entry.request.status)) throw new HttpError(409, 'This request has already ended.');
       if (action === 'approve' && entry.request.status !== 'pending') throw new HttpError(409, 'This request is already approved.');
       if (action === 'complete' && !['approved', 'active'].includes(entry.request.status)) throw new HttpError(409, 'Approve this request before completing it.');
+      let keepSignedIn: { ttlHours?: number; autoApprove?: boolean } | undefined;
+      if (action === 'complete' && request.headers['content-type']?.startsWith('application/json')) {
+        const body = await jsonBody(request);
+        requireOwner();
+        if (body.keepSignedIn !== undefined && body.keepSignedIn !== false) {
+          if (!profiles.enabled) throw new HttpError(409, 'Persistent site profiles are not enabled on this bridge.');
+          if (entry.cdpUrl) throw new HttpError(400, 'Persistent site profiles are only available for Keep Safe managed browsers.');
+          if (typeof body.keepSignedIn !== 'object' || !body.keepSignedIn || Array.isArray(body.keepSignedIn)) {
+            throw new HttpError(400, 'keepSignedIn must be an object with ttlHours (1-168) and optional autoApprove.');
+          }
+          const ks = body.keepSignedIn as Record<string, unknown>;
+          const ttlHours = ks.ttlHours === undefined ? 24 : ks.ttlHours;
+          if (typeof ttlHours !== 'number' || !Number.isFinite(ttlHours) || ttlHours < 1 || ttlHours > 168) {
+            throw new HttpError(400, 'ttlHours must be between 1 and 168.');
+          }
+          if (ks.autoApprove !== undefined && typeof ks.autoApprove !== 'boolean') {
+            throw new HttpError(400, 'autoApprove must be a boolean.');
+          }
+          keepSignedIn = { ttlHours: Math.round(ttlHours), ...(ks.autoApprove !== undefined ? { autoApprove: ks.autoApprove } : {}) };
+        }
+      }
       if (action === 'complete') {
         entry.finalizing = true;
         let prepared = false;
@@ -1010,6 +1320,14 @@ export async function createBridge(options: BridgeOptions) {
           if (now() >= Date.parse(entry.request.expiresAt) || entry.request.status === 'expired') { await expire(); throw new HttpError(409, 'This request has expired.'); }
           if (!entry.browser) throw new HttpError(409, 'Open the browser session before completing the handoff.');
           await entry.browser.prepareHandoff?.();
+          if (keepSignedIn) {
+            let record;
+            try { record = await profiles.prepare(entry.request.origin, keepSignedIn); }
+            catch (error) { throw new HttpError(400, (error as Error).message); }
+            await entry.browser.saveProfile?.(record.dir, entry.request.origin, Date.parse(record.profile.expiresAt));
+            entry.profileId = record.profile.id;
+            entry.request.savedSession = { profileId: record.profile.id, expiresAt: record.profile.expiresAt };
+          }
           requireOwner();
           if (now() >= Date.parse(entry.request.expiresAt)) { await expire(); throw new HttpError(409, 'This request has expired.'); }
           prepared = true;
@@ -1060,16 +1378,11 @@ export async function createBridge(options: BridgeOptions) {
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
   sockets.on('connection', ws => {
-    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set() };
+    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(4001, 'Authentication timeout'), 5000);
     ws.on('pong', () => { client.alive = true; });
-    ws.on('message', raw => {
-      // Limit at receipt, before queuing slow browser operations, to bound queued input memory.
-      if (Date.now() - client.window > 1000) { client.window = Date.now(); client.count = 0; }
-      if (++client.count > messagesPerSecond) { ws.close(4029, 'Input rate exceeded'); return; }
-      let message: Record<string, unknown> | undefined;
-      try { const parsed: unknown = JSON.parse(Buffer.from(raw as Buffer).toString()); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) message = parsed as Record<string, unknown>; } catch { /* Reported in order, below. */ }
+    const dispatch = (message: Record<string, unknown> | undefined) => {
       // Taken at once, never queued behind a slow browser action: the stream
       // waits on it. It changes nothing but the pace of frames to this phone.
       if (message?.type === 'frame-ack') { if (client.authenticated && validClient(client)) acknowledge(client, message.seq); return; }
@@ -1081,6 +1394,47 @@ export async function createBridge(options: BridgeOptions) {
       client.lastWasMove = moving;
       const move = moving ? ++client.moves : undefined;
       client.operations = client.operations.then(() => handleMessage(client, message, move)).catch(() => send(client, { type: 'error', message: 'The requested action was not accepted. Check that the session is still active.' }));
+    };
+    ws.on('message', raw => {
+      // Limit at receipt, before queuing slow browser operations, to bound queued input memory.
+      if (Date.now() - client.window > 1000) { client.window = Date.now(); client.count = 0; }
+      if (++client.count > messagesPerSecond) { ws.close(4029, 'Input rate exceeded'); return; }
+      let message: Record<string, unknown> | undefined;
+      try { const parsed: unknown = JSON.parse(Buffer.from(raw as Buffer).toString()); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) message = parsed as Record<string, unknown>; } catch { /* Reported in order, below. */ }
+      if (client.authenticated && !client.e2ee) {
+        dispatch(message);
+        return;
+      }
+      // Serialize auth/handshake and E2EE decryption so monotonic sequence numbers never race.
+      client.recvQueue = client.recvQueue.then(async () => {
+        if (stopping || client.ws.readyState !== WebSocket.OPEN) return;
+        if (!client.authenticated) {
+          await handleMessage(client, message);
+          return;
+        }
+        if (client.e2ee) {
+          if (!message || message.type !== 'enc') {
+            client.ws.close(4003, 'Encrypted channel required');
+            return;
+          }
+          let decrypted: unknown;
+          try {
+            decrypted = await client.e2ee.decryptJson(message);
+          } catch {
+            client.ws.close(4003, 'Encrypted channel verification failed');
+            return;
+          }
+          if (!decrypted || typeof decrypted !== 'object' || Array.isArray(decrypted)) {
+            client.ws.close(4003, 'Encrypted channel verification failed');
+            return;
+          }
+          dispatch(decrypted as Record<string, unknown>);
+          return;
+        }
+        dispatch(message);
+      }).catch(() => {
+        if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel verification failed');
+      });
     });
     ws.on('close', () => { clearTimeout(client.timer); unwatch(client); clients.delete(client); for (const waiter of [...client.ackWaiters]) waiter(); });
     ws.on('error', () => { /* Socket closes without logging input or credentials. */ });
@@ -1116,6 +1470,7 @@ export async function createBridge(options: BridgeOptions) {
       await new Promise<void>(resolve => sockets.close(() => resolve()));
       await Promise.all([server, ...extraServers.filter(extra => listening.includes(extra.host)).map(extra => extra.server)].map(item => new Promise<void>(resolve => { item.close(() => resolve()); item.closeAllConnections(); })));
       await devices.close();
+      await profiles.close();
       pushTransport.close();
       await Promise.allSettled(notifications);
       await subscriptionsWriter.flush();

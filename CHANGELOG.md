@@ -2,15 +2,24 @@
 
 ## 29 November 2026
 
-### The Sign-in form types only into the site it names (0.9.2)
+### The Sign-in form types only into the site it names (0.10.1)
 
-- Security fix. In a Chrome window (desktop sign-in), 0.9.0 and 0.9.1 showed the site the agent asked for and typed into whatever page was open, so a redirect, another site's frame or a popup could receive the username and password. The bridge now reads the real address from Chrome's accessibility tree, the phone shows it and sends it back, and nothing is typed unless the focused field is on that site. It is checked again before every character.
+- Security fix. In a Chrome window (desktop sign-in), 0.9.0 to 0.10.0 showed the site the agent asked for and typed into whatever page was open, so a redirect, another site's frame or a popup could receive the username and password. The bridge now reads the real address from Chrome's accessibility tree, the phone shows it and sends it back, and nothing is typed unless the focused field is on that site. It is checked again before every character.
 - The form warns when the page is not the site the agent asked for, and waits with **Waiting for the website…** until the site is known. If it cannot be known, the live browser is used.
 - The bridge refuses a form submission that does not say which site it is for, in every kind of browser.
 - A refused sign-in now shows its reason. It was cleared as soon as the page's site changed.
 - A capture that met a page change (`Not attached to an active page`) no longer takes control away from the phone in the middle of a sign-in.
 - Page controls inspection of many frames is about a quarter faster, with the same checks.
 - Tests run two cores to a worker, so GitHub's four-core runners no longer start six browsers at once.
+- Auto-approve of a saved session (0.10.0) needs to see that the page is on the requested site and is not a sign-in step. Before, a page it could not read counted as signed in and went to the agent.
+
+### End-to-end encryption, adaptive streaming, persistent login service, site profiles, and Android autofill hardening (0.10.0)
+
+- **WebSocket End-to-End Encryption (#18):** Paired phones now establish pinned P-256 ECDH keys during QR/device pairing and derive per-connection forward-secret AES-256-GCM keys (`c2s` and `s2c` via HKDF-SHA-256) with monotonic nonces and AAD binding. All post-auth JSON control messages, typed credentials, and binary JPEG frames are encrypted end-to-end (`KSE1` binary format / `enc` JSON envelopes), rejecting downgrades, key mismatches, tampering, and replays (`4003`).
+- **Smoother live streaming & desktop drags (#19):** Moving frames now stream with adaptive JPEG compression (`q=42` in CDP screencast, `scale='min(750,iw)':-2` + `q=8` in desktop sign-in) and snap crisp on settle (`q=82` / single-frame `q=3` desktop still), plus RTT-aware ack pacing. Added long-press-to-drag and XTEST drag/hold support in desktop sign-in for sliders and drag/hold CAPTCHAs, plus pluggable WebRTC signaling/DataChannel transport with automatic WebSocket fallback.
+- **Persistent login service & stable route guidance (#20):** Added `keep-safe service install | status | uninstall` and `keep-safe run` to run the bridge under `systemd --user` (Linux) or `launchd` (macOS) outside any agent's MCP scope. `keep-safe setup` installs the login service automatically (skip with `--no-service`), and `keep-safe status` surfaces Tailscale HTTPS when available for a £0 reboot-stable address.
+- **Persistent site profiles & optional per-site auto-approve (#22):** Owners can opt in to "Keep signed in" per site origin for 24 hours or 7 days (isolated browser profiles with password saving disabled — zero passwords stored), approve session reuse in one tap, enable auto-approve for non-high-risk sites (automatically falling back to manual approval if cookies expire), and sign out & wipe any saved session immediately from **Settings → Saved site sessions** or the request card.
+- **Android / Pixel 7 autofill semantics hardening (#23):** Aligned both the Form-First card and the live **Passwords** tray with Chromium/Android Autofill heuristics (`method="post"`, `action="#sign-in"`, `autocomplete="on"`, paired visible `username` + `current-password` inputs kept enabled when mounted, and 1-tap **Copy site** in both surfaces). Physical Pixel 7 verification remains pending.
 
 ## 25 November 2026
 

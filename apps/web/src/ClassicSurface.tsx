@@ -19,6 +19,9 @@ interface Gesture {
   lastY: number;
   started: number;
   dragging: boolean;
+  /** True after a 350ms still hold: forwards finger moves as XTEST mouse drags (sliders, drag/hold CAPTCHAs). */
+  mouseDrag: boolean;
+  holdTimer?: ReturnType<typeof setTimeout>;
   x: number;
   y: number;
 }
@@ -70,6 +73,8 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
     gesture.current = null;
     press.current = null;
     cancelScroll();
+    if (previous?.holdTimer !== undefined) clearTimeout(previous.holdTimer);
+    if (previous?.mouseDrag) sender.current({ type: "mouse", phase: "cancel", x: previous.x, y: previous.y });
     if (contacts.current.ids.size) contacts.current.blocked = true;
     if (previous && image.current?.hasPointerCapture(previous.pointerId)) {
       try { image.current.releasePointerCapture(previous.pointerId); } catch { /* Pointer already ended. */ }
@@ -185,7 +190,15 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
     if (!valid(active.scope) || contacts.current.blocked || contacts.current.ids.size !== 1) { cancel(); return; }
     const location = point(active.scope, event.clientX, event.clientY);
     if (!location) { cancel(); return; }
-    if (!active.dragging && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) >= 8) active.dragging = true;
+    if (active.mouseDrag) {
+      active.x = location.x; active.y = location.y;
+      sender.current({ type: "mouse", phase: "move", x: location.x, y: location.y });
+      return;
+    }
+    if (!active.dragging && Math.hypot(event.clientX - active.startX, event.clientY - active.startY) >= 8) {
+      active.dragging = true;
+      if (active.holdTimer !== undefined) { clearTimeout(active.holdTimer); active.holdTimer = undefined; }
+    }
     if (active.dragging) {
       queue(active.scope, "touch", (active.lastX - event.clientX) * location.scaleX, (active.lastY - event.clientY) * location.scaleY, active.x, active.y);
       active.lastX = event.clientX; active.lastY = event.clientY;
@@ -209,8 +222,15 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
         contacts.current.blocked = true; cancel(); return;
       }
       cancelScroll();
-      gesture.current = { pointerId: event.pointerId, scope, startX: event.clientX, startY: event.clientY,
-        lastX: event.clientX, lastY: event.clientY, started: performance.now(), dragging: false, x: location.x, y: location.y };
+      const created: Gesture = { pointerId: event.pointerId, scope, startX: event.clientX, startY: event.clientY,
+        lastX: event.clientX, lastY: event.clientY, started: performance.now(), dragging: false, mouseDrag: false, x: location.x, y: location.y };
+      created.holdTimer = setTimeout(() => {
+        if (gesture.current !== created || created.dragging || !valid(created.scope)) return;
+        created.holdTimer = undefined;
+        created.mouseDrag = true;
+        sender.current({ type: "mouse", phase: "down", x: created.x, y: created.y });
+      }, 350);
+      gesture.current = created;
       try { event.currentTarget.setPointerCapture(event.pointerId); } catch { cancel(); }
     }}
     onPointerMove={move}
@@ -219,7 +239,15 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
       if (!active || active.pointerId !== event.pointerId || event.pointerType !== "touch") return;
       move(event);
       if (gesture.current !== active) return;
+      if (active.holdTimer !== undefined) { clearTimeout(active.holdTimer); active.holdTimer = undefined; }
       const location = point(active.scope, event.clientX, event.clientY, true);
+      if (active.mouseDrag) {
+        gesture.current = null;
+        const releasePoint = location ?? { x: active.x, y: active.y };
+        sender.current({ type: "mouse", phase: "up", x: releasePoint.x, y: releasePoint.y });
+        try { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* Capture already ended. */ }
+        return;
+      }
       const tap = !active.dragging && performance.now() - active.started < 500 && !contacts.current.blocked &&
         contacts.current.ids.size === 1 && valid(active.scope) && !!location;
       // Clear before normal capture release: lostpointercapture must not drop

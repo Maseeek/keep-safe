@@ -2,6 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { readFile, writeFile, rename, unlink, mkdir, chmod } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import type { DevicePairResult, PairedDevice } from '../../shared/src/protocol';
+import { isValidE2eePublicKey } from '../../shared/src/e2ee';
 
 interface StoredDevice extends PairedDevice { digest: string }
 /** A paired phone stays paired while it is used. Thirty idle days end it. */
@@ -35,13 +36,13 @@ export async function createDeviceStore(path: string | undefined, now: () => num
       const value = JSON.parse(await readFile(path, 'utf8')) as { version?: unknown; devices?: unknown };
       if (value.version !== 1 || !Array.isArray(value.devices) || value.devices.length > 10) throw new Error('Invalid paired device file.');
       for (const item of value.devices as StoredDevice[]) {
-        if (!item || typeof item.id !== 'string' || !/^[a-f0-9-]{36}$/.test(item.id) || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 80 || typeof item.digest !== 'string' || !/^[a-f0-9]{64}$/.test(item.digest) || ![item.createdAt, item.expiresAt, item.lastSeenAt].every(date => typeof date === 'string' && Number.isFinite(Date.parse(date)))) throw new Error('Invalid paired device file.');
-        devices.set(item.id, { id: item.id, name: item.name, digest: item.digest, createdAt: item.createdAt, expiresAt: item.expiresAt, lastSeenAt: item.lastSeenAt });
+        if (!item || typeof item.id !== 'string' || !/^[a-f0-9-]{36}$/.test(item.id) || typeof item.name !== 'string' || !item.name.trim() || item.name.length > 80 || typeof item.digest !== 'string' || !/^[a-f0-9]{64}$/.test(item.digest) || ![item.createdAt, item.expiresAt, item.lastSeenAt].every(date => typeof date === 'string' && Number.isFinite(Date.parse(date))) || (item.e2eePublicKey !== undefined && !isValidE2eePublicKey(item.e2eePublicKey))) throw new Error('Invalid paired device file.');
+        devices.set(item.id, { id: item.id, name: item.name, digest: item.digest, createdAt: item.createdAt, expiresAt: item.expiresAt, lastSeenAt: item.lastSeenAt, ...(item.e2eePublicKey ? { e2eePublicKey: item.e2eePublicKey } : {}) });
       }
       await chmod(path, 0o600);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('Paired devices could not be loaded safely.'); }
   }
-  const publicDevice = (device: StoredDevice): PairedDevice => ({ id: device.id, name: device.name, createdAt: device.createdAt, expiresAt: device.expiresAt, lastSeenAt: device.lastSeenAt });
+  const publicDevice = (device: StoredDevice): PairedDevice => ({ id: device.id, name: device.name, createdAt: device.createdAt, expiresAt: device.expiresAt, lastSeenAt: device.lastSeenAt, ...(device.e2eePublicKey ? { e2eePublicKey: device.e2eePublicKey } : {}) });
   const persist = () => writer.write({ version: 1, devices: [...devices.values()] });
   let seenTimer: ReturnType<typeof setTimeout> | undefined;
   function active(id: string, touch = false) {
@@ -75,14 +76,26 @@ export async function createDeviceStore(path: string | undefined, now: () => num
       return timingSafeEqual(expected, Buffer.from(proof, 'hex')) ? publicDevice(device) : undefined;
     },
     list(currentId?: string) { return [...devices.values()].filter(device => active(device.id)).map(device => ({ ...publicDevice(device), ...(device.id === currentId ? { current: true } : {}) })); },
-    async pair(name: string): Promise<DevicePairResult> {
+    async pair(name: string, e2eePublicKey?: string): Promise<DevicePairResult> {
       if (devices.size >= 10) throw new Error('Ten phones are already paired. Revoke a phone before pairing another.');
+      if (e2eePublicKey !== undefined && !isValidE2eePublicKey(e2eePublicKey)) throw new Error('Invalid device encryption key.');
       const time = now();
       const token = randomBytes(32).toString('hex');
-      const device: StoredDevice = { id: randomUUID(), name, createdAt: new Date(time).toISOString(), lastSeenAt: new Date(time).toISOString(), expiresAt: new Date(time + DEVICE_LIFETIME_MS).toISOString(), digest: createHash('sha256').update(token).digest('hex') };
+      const device: StoredDevice = { id: randomUUID(), name, createdAt: new Date(time).toISOString(), lastSeenAt: new Date(time).toISOString(), expiresAt: new Date(time + DEVICE_LIFETIME_MS).toISOString(), digest: createHash('sha256').update(token).digest('hex'), ...(e2eePublicKey ? { e2eePublicKey } : {}) };
       devices.set(device.id, device);
       try { await persist(); } catch (error) { devices.delete(device.id); throw error; }
       return { device: publicDevice(device), token };
+    },
+    async setE2eePublicKey(id: string, e2eePublicKey: string): Promise<PairedDevice | undefined> {
+      if (!isValidE2eePublicKey(e2eePublicKey)) throw new Error('Invalid device encryption key.');
+      const device = devices.get(id);
+      if (!device || !active(id)) return undefined;
+      if (device.e2eePublicKey && device.e2eePublicKey !== e2eePublicKey) throw new Error('Device encryption key mismatch.');
+      if (!device.e2eePublicKey) {
+        device.e2eePublicKey = e2eePublicKey;
+        await persist();
+      }
+      return publicDevice(device);
     },
     remove(id: string) { return devices.delete(id); },
     prune() { const expired = [...devices.values()].filter(device => !active(device.id)).map(device => device.id); for (const id of expired) devices.delete(id); return expired; },

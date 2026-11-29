@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { openBrowser } from '../packages/bridge/src/browser';
 import { createBridge } from '../packages/bridge/src/server';
 import { BridgeClient } from '../packages/mcp/src/client';
 import { startLoginFixture } from './fixtures/login-site';
@@ -237,14 +238,31 @@ describe('pairing and onboarding', () => {
 
   it('fits the website to the phone and types into it live with the phone keyboard', async () => {
     const fixture = await startLoginFixture();
-    const { bridge, invite } = await start({ allowLocalUrls: true });
+    const openedViewports: Array<unknown> = [];
+    const resizes: Array<unknown> = [];
+    const receivedInputs: Array<{ type: string; text?: string; key?: string }> = [];
+    const { bridge, invite } = await start({
+      allowLocalUrls: true,
+      browserFactory: async input => {
+        openedViewports.push(input.viewport);
+        const session = await openBrowser(input);
+        return {
+          ...session,
+          resize: session.resize ? async next => { resizes.push(next); return session.resize!(next); } : undefined,
+          input: async msg => {
+            receivedInputs.push({ type: msg.type, ...(typeof msg.text === 'string' ? { text: msg.text } : {}), ...(typeof msg.key === 'string' ? { key: msg.key } : {}) });
+            return session.input(msg);
+          },
+        };
+      },
+    });
     const client = new BridgeClient({ url: bridge.url, token: agentToken });
     const context = await browser.newContext(phone);
     const page = await context.newPage();
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
-    const sent: string[] = [];
-    page.on('websocket', socket => socket.on('framesent', frame => { const text = String(frame.payload); if (/"type":"(text|key|click|watch|resize)"/.test(text)) sent.push(text); }));
+    const wireSent: string[] = [];
+    page.on('websocket', socket => socket.on('framesent', frame => { wireSent.push(String(frame.payload)); }));
     try {
       const request = await client.create({ agent: 'Live typing fixture', title: 'Sign in to test workspace', url: fixture.origin + '/login', ttlSeconds: 120 });
       await page.goto(`${bridge.url}/#pair=${await invite()}`);
@@ -263,8 +281,8 @@ describe('pairing and onboarding', () => {
       expect(size.height).toBeGreaterThan(520);
       expect(size.shownHeight).toBe(size.height);
       // Sized once, before the browser opened: no second layout of the website.
-      expect(sent.filter(text => text.includes('"resize"'))).toEqual([]);
-      expect(JSON.parse(sent.find(text => text.includes('"watch"'))!).viewport).toMatchObject({ width: 390, scale: 2, touch: true });
+      expect(resizes).toEqual([]);
+      expect(openedViewports[0]).toMatchObject({ width: 390, scale: 2, touch: true });
       // The tab bar gives its space to the page during a live session.
       expect(await page.getByRole('navigation', { name: 'Mobile navigation' }).isVisible()).toBe(false);
 
@@ -292,9 +310,15 @@ describe('pairing and onboarding', () => {
       expect(await page.locator('body').innerText()).not.toContain('synthetic-test-only');
       await page.keyboard.press('Enter');
       await expect.poll(() => fixture.loginCount, { timeout: 10000 }).toBe(1);
-      const typed = sent.filter(text => text.includes('"type":"text"')).map(text => (JSON.parse(text) as { text: string }).text).join('');
+      const typed = receivedInputs.filter(item => item.type === 'text').map(item => item.text ?? '').join('');
       expect(typed).toBe('fixture@example.invalidsynthetic-test-onlyX');
-      expect(sent.filter(text => text.includes('"Backspace"')).length).toBe(1);
+      expect(receivedInputs.filter(item => item.type === 'key' && item.key === 'Backspace').length).toBe(1);
+      // E2EE (#18): every post-auth message on the WebSocket wire is encrypted; no credentials appear in plaintext.
+      const allWire = wireSent.join('\n');
+      expect(allWire).toContain('"type":"enc"');
+      expect(allWire).not.toContain('synthetic-test-only');
+      expect(allWire).not.toContain('fixture@example.invalid');
+      expect(allWire).not.toContain('"type":"watch"');
 
       // Full screen is a toggle on the live view.
       const full = page.getByRole('button', { name: 'Full screen', exact: true });
