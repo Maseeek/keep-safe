@@ -50,7 +50,7 @@
 - [ ] Show the pairing QR code on the website before setup runs. Depends on the directory above.
 - [ ] Verify on physical phones: camera scanner, keyboard raise and fit on iOS and Android, Home Screen pairing on iOS, notification delivery.
 - [ ] Verify the Tailscale HTTPS route end to end on a tailnet with certificates enabled.
-- [ ] Start the bridge at login (systemd user unit, launchd agent) from `keep-safe setup`. Until then, a bridge started on demand by an agent's MCP server can live in that agent's process scope and stop with it, which also changes the phone address. Seen on the owner's computer on 16 November 2026.
+- [x] Start the bridge at login (systemd user unit, launchd agent) from `keep-safe setup` and `keep-safe service install` (0.10.0, issue #20), so the bridge survives agent restarts and reboots outside an MCP process scope.
 - [ ] Publish to npm so `npx keep-safe` works without the GitHub prefix.
 - [x] Raw gestures and a live stream: real touch forwarding with momentum, drags for sliders and captcha puzzles, long press, mouse hover and drag, two-finger zoom of the view on the phone, and pushed binary frames at up to about thirty a second. Pinch zoom of the website itself was tried and rejected as unstable. Physical-device behaviour is unverified.
 - [x] Open the owner's installed Google Chrome as a visible window for managed sessions, so websites see an ordinary browser. Linux with a display only; other systems opt in with `KEEP_SAFE_BROWSER=chrome`.
@@ -61,15 +61,15 @@
 - [x] Sign in to Google (YouTube, Gmail) without remote debugging: Chrome on a private X display with screen capture and real input, reopened with debugging for the agent at handback. Linux with `ffmpeg` and `Xvfb` or `Xephyr`. Owner verified YouTube on 19 November 2026.
 - [ ] Complete a real Google sign-in through it and confirm YouTube keeps the agent signed in after the handback. Needs the owner.
 - [x] Keyboard rise for the desktop sign-in, from Chrome's accessibility focus on a private bus, and swipe scrolling that follows the finger instead of a full wheel step per batch.
-- [ ] Drags and long press for the desktop sign-in. XTEST has no touch; a drag could be sent as a mouse drag.
+- [x] Drags and long press for the desktop sign-in (0.10.0, issue #19): long-press-to-drag in `ClassicSurface` and XTEST touch/mouse drag translation in `desktop.ts`.
 - [ ] Verify on the owner's phone that the keyboard rises on Google's email field and that swipe scrolling feels right.
 - [x] Saved logins on the phone, encrypted under a passkey (WebAuthn PRF), approved per use and filled only into a matching field on the saved site, modelled on Instinct's 1Password approach. Agents can name the fields a sign-in needs (`fields`). Agreed with the owner on 23 November 2026.
 - [ ] Verify saved logins on physical phones: passkey creation and PRF on Android Chrome and iOS Safari, and the fill in a real Google sign-in.
 - [ ] One-time codes (TOTP) in saved logins, and approvals that last longer than one opening of the panel, if the owner wants them.
 - [x] Form-first "Fill & Confirm" login with 2FA escalation (0.9.0, issue #16): detects login/OTP/push-challenge/signed-in stages, renders standard `method="post"` native login & OTP cards with Pixel 7 / Android Autofill semantics (`autocomplete="username"`, `current-password`, `one-time-code`, **Copy site**), 1-tap passkey vault sign-in, trusted human-paced typing (1-step & 2-step), origin binding, and a 1-tap **Live browser** switch.
-- [ ] Verify Form-first + Android / Pixel 7 Gboard password manager autofill strip on a physical Pixel 7 (issue #23).
-- [ ] Persistent site profiles and optional per-site auto-approve (issue #22).
+- [ ] Verify Form-first + Android / Pixel 7 Gboard password manager autofill strip on a physical Pixel 7 (issue #23; Chromium/Android form semantics and Copy site hardened in both Form-First and live Passwords tray in 0.10.0, physical device verification pending).
+- [x] Persistent site profiles and optional per-site auto-approve (0.10.0, issue #22): opt-in 24h/7d per-origin profiles with password saving disabled, low-risk auto-approve with login-form fallback, high-risk manual-approve enforcement, expiry pruning, and 1-tap Sign out & wipe.
 - [x] Declutter live browser UI into a minimal mobile-browser shell (0.9.1, issue #17): single-row bottom dock (`Back`, `Forward`, `Reload`, `Keyboard`, `Passwords`, `⋯`), rare tools tucked into the `⋯` drawer, and non-overlapping toast placement.
-- [ ] End-to-end encryption (E2EE) over WebSocket (issue #18) and adaptive JPEG / WebRTC streaming (issue #19).
+- [x] End-to-end encryption (E2EE) over WebSocket (0.10.0, issue #18: pinned P-256 ECDH + ephemeral forward secrecy + AES-256-GCM JSON & binary encryption with replay/tamper/downgrade rejection) and adaptive JPEG / desktop drags / WebRTC signaling & DataChannel fallback (0.10.0, issue #19). Physical-phone smooth streaming/autofill checks remain open (#21, #23).
 
 Prioritize the complete live login workflow and safety over cosmetic expansion. Keep this list current from evidence.

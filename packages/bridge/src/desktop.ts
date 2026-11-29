@@ -124,7 +124,7 @@ export interface DesktopHandoff {
  * Chrome, which writes its cookies to the profile, and opens the same profile
  * again with debugging on for the agent. */
 export async function openDesktopSession(input: {
-  url: string; viewport?: ViewportRequest; executable: string; proxyUrl: string; tools: DesktopTools; handoff: DesktopHandoff;
+  url: string; viewport?: ViewportRequest; executable: string; proxyUrl: string; tools: DesktopTools; handoff: DesktopHandoff; profileDir?: string;
 }): Promise<BrowserSession> {
   // The phone's density, at most 2: the image stays sharp and a visible
   // Xephyr window stays a reasonable size.
@@ -132,7 +132,8 @@ export async function openDesktopSession(input: {
   const width = Math.max(minimumWidth, input.viewport?.width ?? 390);
   const height = input.viewport?.height ?? 720;
   const pixels = { width: Math.round(width * scale), height: Math.round(height * scale) };
-  const profile = await createProfile();
+  const persistent = Boolean(input.profileDir);
+  const profile = input.profileDir ?? await createProfile();
   let display: PrivateDisplay | undefined;
   let chrome: Awaited<ReturnType<typeof launchSignInChrome>> | undefined;
   let x11: X11Input | undefined;
@@ -162,17 +163,19 @@ export async function openDesktopSession(input: {
     await focus?.close(); focus = undefined;
     await managed?.close();
     await display?.stop();
-    await removeProfile(profile);
+    if (!persistent) await removeProfile(profile);
   })();
   const startSignIn = async (restore: boolean) => {
     const screen = display!;
     chrome = await launchSignInChrome({ executable: input.executable, proxyUrl: input.proxyUrl, scale, width, height, profile, env: screen.env, url: input.url, restore, accessibilityBus: focus?.address });
     x11 = await connectX11(screen.number, screen.cookie);
     capture = spawn(input.tools.ffmpeg, [
-      // Thirty images a second, each written out the moment it is encoded
-      // rather than held in ffmpeg's output buffer until the next one.
+      // Adaptive moving-frame stream (~750px max width, q=8 -> ~40-65 KB/frame)
+      // keeps 30 fps bursts well within mobile/tunnel bandwidth; `still()` sends
+      // a full-resolution sharp image once motion settles.
       '-loglevel', 'error', '-nostdin', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30', '-video_size', `${pixels.width}x${pixels.height}`, '-i', screen.env.DISPLAY!,
-      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '5', '-',
+      '-vf', "scale='min(750,iw)':-2",
+      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '8', '-',
     ], { stdio: ['ignore', 'pipe', 'ignore'], env: screen.env });
     jpegFrames(capture.stdout!, image => {
       // The screen did not change: nothing new to send.
@@ -239,7 +242,29 @@ export async function openDesktopSession(input: {
       const image = latest && Date.now() - latestAt < 5000 ? latest : await nextImage(5000);
       return frameOf(image);
     },
-    async still() { return managed?.still ? managed.still() : undefined; },
+    async still() {
+      if (managed?.still) return managed.still();
+      if (closing || !display) return undefined;
+      // Single crisp full-resolution capture after motion settles.
+      const image = await new Promise<Buffer | undefined>(resolve => {
+        const chunks: Buffer[] = [];
+        const shot = spawn(input.tools.ffmpeg, [
+          '-loglevel', 'error', '-nostdin', '-f', 'x11grab', '-draw_mouse', '0',
+          '-video_size', `${pixels.width}x${pixels.height}`, '-i', display!.env.DISPLAY!,
+          '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '3', '-',
+        ], { stdio: ['ignore', 'pipe', 'ignore'], env: display!.env });
+        const timer = setTimeout(() => { shot.kill('SIGKILL'); resolve(undefined); }, 1500);
+        timer.unref();
+        shot.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+        shot.once('error', () => { clearTimeout(timer); resolve(undefined); });
+        shot.once('close', code => {
+          clearTimeout(timer);
+          const buf = code === 0 ? Buffer.concat(chunks) : undefined;
+          resolve(buf && buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8 ? buf : undefined);
+        });
+      });
+      return image ? frameOf(image) : undefined;
+    },
     async stream(listener) {
       if (managed?.stream) return managed.stream(listener);
       signIn();
@@ -308,11 +333,35 @@ export async function openDesktopSession(input: {
         if (['Tab', 'Shift+Tab', 'Enter'].includes(message.key as string)) return focusAfter(() => display.key(key[0], key[1]));
         await display.key(key[0], key[1]);
       } else if (message.type === 'mouse') {
-        await display.move(...point());
+        const [px, py] = point();
+        await display.move(px, py);
         if (message.phase === 'down') { held = true; await display.button(1, true); }
-        else if (message.phase === 'up' || message.phase === 'cancel') await release();
+        else if (message.phase === 'up' || message.phase === 'cancel') {
+          if (message.phase === 'up' && message.tap === true) {
+            return focusAfter(async () => { await release(); });
+          }
+          await release();
+        }
         await display.sync();
-      } else throw new Error('This browser takes taps, scrolling and typing.');
+      } else if (message.type === 'touch') {
+        const [px, py] = point();
+        if (message.phase === 'start') {
+          await release();
+          await display.move(px, py);
+          held = true;
+          await display.button(1, true);
+          await display.sync();
+        } else if (message.phase === 'move') {
+          await display.move(px, py);
+          await display.sync();
+        } else if (message.phase === 'end' && message.tap === true) {
+          await display.move(px, py);
+          return focusAfter(async () => { await release(); });
+        } else {
+          if (message.phase === 'end') await display.move(px, py);
+          await release();
+        }
+      } else throw new Error('This browser takes taps, scrolling, drags and typing.');
     },
     releasePointers() { if (managed) return managed.releasePointers?.(); return release(); },
     async inspectForm() {
@@ -441,6 +490,9 @@ export async function openDesktopSession(input: {
         if (!closing) await startSignIn(true).catch(() => close());
         throw error;
       }
+    },
+    async saveProfile(targetDir, origin, expiresAtMs) {
+      if (managed?.saveProfile) return managed.saveProfile(targetDir, origin, expiresAtMs);
     },
     close,
   };

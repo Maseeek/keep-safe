@@ -2,11 +2,13 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile, chmod } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import webpush from 'web-push';
+import { generateE2eeKeyPair, isValidE2eePrivateJwk, isValidE2eePublicKey, type E2eeKeyPairData } from '../../shared/src/e2ee';
 
 export interface BridgeConfig {
   ownerToken: string;
   agentToken: string;
   vapid: { publicKey: string; privateKey: string };
+  e2ee?: E2eeKeyPairData;
 }
 
 /** Only these deliberately worded errors are safe for CLI output. */
@@ -27,6 +29,9 @@ function parseConfig(content: string): BridgeConfig {
   if (!value || typeof value.ownerToken !== 'string' || typeof value.agentToken !== 'string' || !/^[a-f0-9]{64}$/.test(value.ownerToken) || !/^[a-f0-9]{64}$/.test(value.agentToken) || value.ownerToken === value.agentToken || typeof value.vapid?.publicKey !== 'string' || !value.vapid.publicKey || typeof value.vapid?.privateKey !== 'string' || !value.vapid.privateKey) {
     throw new ConfigError('Invalid bridge configuration. Restore a valid local config file before continuing.');
   }
+  if (value.e2ee !== undefined && (!isValidE2eePublicKey(value.e2ee.publicKey) || !isValidE2eePrivateJwk(value.e2ee.privateKey))) {
+    throw new ConfigError('Invalid bridge configuration. Restore a valid local config file before continuing.');
+  }
   return value;
 }
 
@@ -39,6 +44,11 @@ export async function loadConfig(directory = '.keep-safe', options: { createIfMi
     const content = await readFile(file, 'utf8');
     const value = parseConfig(content);
     await chmod(file, 0o600);
+    if (!value.e2ee && options.createIfMissing !== false) {
+      value.e2ee = await generateE2eeKeyPair();
+      await writeFile(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+      await chmod(file, 0o600);
+    }
     return value;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -48,6 +58,7 @@ export async function loadConfig(directory = '.keep-safe', options: { createIfMi
     ownerToken: randomBytes(32).toString('hex'),
     agentToken: randomBytes(32).toString('hex'),
     vapid: webpush.generateVAPIDKeys(),
+    e2ee: await generateE2eeKeyPair(),
   };
   try {
     await writeFile(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, flag: 'wx' });

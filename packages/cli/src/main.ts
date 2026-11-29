@@ -9,11 +9,12 @@ import { connectionPort } from '../../bridge/src/connection-options';
 import { BridgeAuthError, BridgeClient } from '../../mcp/src/client';
 import { createMcpServer, type LoginClient } from '../../mcp/src/server';
 import { mcpSnippet, registerAgents, type Registration } from './agents';
-import { bridgeStatus, CliError, down, ownerConfig, readState, running, up, type DaemonState } from './daemon';
+import { bridgeStatus, CliError, down, ownerConfig, readState, runForeground, running, up, type DaemonState } from './daemon';
 import { invite, openInBrowser, waitForPhone, type Invitation } from './pairing';
 import { bridgeCli, configDirectory, tsxLoader } from './paths';
 import { qrHtml, terminalQr } from './qr';
-import type { RouteChoice } from './routes';
+import { tailscaleState, type RouteChoice } from './routes';
+import { installService, serviceStatus, uninstallService, type ServiceResult } from './service';
 
 const help = `Keep Safe: sign in to websites for your coding agents, from your phone.
 
@@ -27,6 +28,7 @@ Running
   up               Start Keep Safe in the background (also happens automatically)
   down             Stop it
   status           Show whether it is running, the phone address and paired phones
+  service          Install, check, or remove a login background service (systemd / launchd)
   mcp              Run the MCP server for an agent (starts Keep Safe if needed)
 
 Checks
@@ -44,6 +46,7 @@ Options
   --html FILE            Also write the QR code as a self-contained HTML page, for clients
                          that show HTML inline (T3 Code's html_render, for example)
   --no-agents            setup: do not register the MCP server with agent CLIs
+  --no-service           setup: do not install a login background service (systemd / launchd)
   --agents LIST          setup: only these agent CLIs (claude,codex)
   --json                 Machine-readable output
 
@@ -52,7 +55,7 @@ Use --route tailscale to keep the connection inside your own Tailscale network i
 Docs: https://github.com/Maseeek/keep-safe#readme`;
 
 const valued = new Set(['--route', '--port', '--config-dir', '--agents', '--html']);
-const switches = new Set(['--restart', '--no-open', '--no-wait', '--no-agents', '--json', '--allow-local-urls', '--help', '-h']);
+const switches = new Set(['--restart', '--no-open', '--no-wait', '--no-agents', '--no-service', '--json', '--allow-local-urls', '--help', '-h']);
 
 function parse(args: string[]) {
   const values = new Map<string, string>();
@@ -136,12 +139,22 @@ async function setup(options: Options) {
   say(`Keep Safe ${started ? 'is now running' : 'was already running'} in the background.\n`);
   say(`  Phone address   ${address(state)}   (${routeLabel(state)})`);
   if (!browser) say('  Browser         Chromium could not be installed. Run: npx playwright install chromium');
+  let service: ServiceResult | undefined;
+  if (!options.flags.has('--no-service') && process.env.KEEP_SAFE_ROUTE !== 'local' && options.route !== 'local') {
+    service = await installService({
+      directory: options.directory,
+      port: state.port,
+      route: state.requested ?? 'auto',
+      allowLocalUrls: options.flags.has('--allow-local-urls'),
+    }).catch(() => undefined);
+    if (service?.supported) say(`  Login service   ${service.active ? 'installed and active (survives reboots & agent restarts)' : service.message}`);
+  }
   const agents = options.flags.has('--no-agents') ? [] : await registerAgents(options.directory, options.agents);
   if (agents.length) say(`  Agents          ${agents.map(agentLine).join(' · ')}`);
   const snippet = await mcpSnippet(options.directory);
   const status = await bridgeStatus(options.directory, state.port);
   const { invitation, opened, html } = await pairFlow(options, state, false);
-  if (json) { console.log(JSON.stringify({ running: true, started, port: state.port, route: state.route, browser, agents, phones: status?.phones ?? 0, invitation, opened, ...(html ? { html } : {}), mcp: JSON.parse(snippet) }, null, 2)); return; }
+  if (json) { console.log(JSON.stringify({ running: true, started, port: state.port, route: state.route, browser, ...(service ? { service } : {}), agents, phones: status?.phones ?? 0, invitation, opened, ...(html ? { html } : {}), mcp: JSON.parse(snippet) }, null, 2)); return; }
   for (const note of state.route.notes) console.log(`\n  Note: ${note}`);
   console.log(`\nOther MCP clients (Cursor, T3 Code, Antigravity and so on) can use this configuration:\n${snippet}`);
   console.log('\nNext: scan the QR code. Then ask an agent to "use Keep Safe to sign in to a website" to try it, or run: keep-safe rehearse');
@@ -151,10 +164,37 @@ async function setup(options: Options) {
 async function status(options: Options) {
   const state = await running(options.directory);
   const phones = state ? await bridgeStatus(options.directory, state.port) : undefined;
-  if (options.flags.has('--json')) { console.log(JSON.stringify({ running: !!state, ...(state ? { port: state.port, route: state.route, startedAt: state.startedAt, ...phones } : {}) }, null, 2)); return; }
+  const service = process.env.KEEP_SAFE_ROUTE === 'local' ? undefined : await serviceStatus().catch(() => undefined);
+  const tailscale = state?.route.kind === 'cloudflare' && process.env.KEEP_SAFE_ROUTE !== 'local' ? await tailscaleState().catch(() => undefined) : undefined;
+  if (options.flags.has('--json')) { console.log(JSON.stringify({ running: !!state, ...(state ? { port: state.port, route: state.route, startedAt: state.startedAt, ...phones } : {}), ...(service?.installed ? { service } : {}) }, null, 2)); return; }
   if (!state) { console.log('Keep Safe is not running. Start it with: keep-safe up'); return; }
-  console.log(`Keep Safe is running (since ${new Date(state.startedAt).toLocaleString()}).\n\n  Phone address   ${address(state)}   (${routeLabel(state)})\n  Local address   http://127.0.0.1:${state.port}\n  Paired phones   ${phones?.phones ?? 'unknown'}${phones && !phones.phones ? '   (run keep-safe pair)' : ''}\n  Notifications   ${phones ? `${phones.notifications} phone${phones.notifications === 1 ? '' : 's'}` : 'unknown'}\n  Browser         ${phones?.browserAvailable === false ? 'missing (run keep-safe setup)' : phones?.browser === 'chrome' ? (phones.signIn === 'xvfb' ? 'Google Chrome, hidden; you sign in without remote debugging' : phones.signIn === 'xephyr' ? 'Google Chrome, in a "Keep Safe sign-in" window; you sign in without remote debugging' : 'Google Chrome, as a window on this computer') : phones?.browser === 'bundled' ? 'built-in, hidden' : 'ready'}`);
+  console.log(`Keep Safe is running (since ${new Date(state.startedAt).toLocaleString()}).\n\n  Phone address   ${address(state)}   (${routeLabel(state)})\n  Local address   http://127.0.0.1:${state.port}\n  Paired phones   ${phones?.phones ?? 'unknown'}${phones && !phones.phones ? '   (run keep-safe pair)' : ''}\n  Notifications   ${phones ? `${phones.notifications} phone${phones.notifications === 1 ? '' : 's'}` : 'unknown'}\n  Browser         ${phones?.browserAvailable === false ? 'missing (run keep-safe setup)' : phones?.browser === 'chrome' ? (phones.signIn === 'xvfb' ? 'Google Chrome, hidden; you sign in without remote debugging' : phones.signIn === 'xephyr' ? 'Google Chrome, in a "Keep Safe sign-in" window; you sign in without remote debugging' : 'Google Chrome, as a window on this computer') : phones?.browser === 'bundled' ? 'built-in, hidden' : 'ready'}${service?.installed ? `\n  Login service   ${service.active ? 'active' : 'installed (inactive)'} (${service.manager})` : ''}`);
+  if (tailscale?.https) console.log('\n  Tip: Tailscale HTTPS is ready on this computer. For a permanent £0 address that survives reboots, run: keep-safe service install --route tailscale');
   for (const note of state.route.notes) console.log(`\n  Note: ${note}`);
+}
+
+async function serviceCommand(action: string | undefined, rest: string[]) {
+  const sub = action && !action.startsWith('--') ? action : 'status';
+  const options = parse(action && !action.startsWith('--') ? rest : [action, ...rest].filter((item): item is string => Boolean(item)));
+  const json = options.flags.has('--json');
+  let result: ServiceResult;
+  if (sub === 'install') {
+    const previous = await readState(options.directory);
+    const port = options.port ?? previous?.port ?? Number(process.env.KEEP_SAFE_PORT ?? 4318);
+    const route: RouteChoice = options.route ?? previous?.requested ?? 'auto';
+    // Stop any standalone bridge before systemd/launchd starts the managed one.
+    if (previous) await down(options.directory, { keepRoute: route === 'cloudflare' || route === 'auto' }).catch(() => {});
+    result = await installService({ directory: options.directory, port, route, allowLocalUrls: options.flags.has('--allow-local-urls') });
+  } else if (sub === 'uninstall' || sub === 'remove') {
+    result = await uninstallService({});
+  } else if (sub === 'status') {
+    result = await serviceStatus({});
+  } else {
+    throw new CliError(`Unknown service action ${sub}. Use: keep-safe service install | status | uninstall`);
+  }
+  if (json) { console.log(JSON.stringify(result, null, 2)); return; }
+  console.log(result.message);
+  if (result.unitPath) console.log(`  Service file: ${result.unitPath}`);
 }
 
 /** Tools keep working after a reboot: the first call that finds no bridge starts one. */
@@ -212,6 +252,10 @@ async function main() {
     await passThrough(command, rest, configDirectory(index >= 0 ? rest[index + 1] : undefined));
     return;
   }
+  if (command === 'service') {
+    await serviceCommand(rest[0], rest.slice(1));
+    return;
+  }
   const options = parse(command.startsWith('--') ? [command, ...rest] : rest);
   const json = options.flags.has('--json');
   const startOptions = { directory: options.directory, port: options.port, route: options.route, restart: options.flags.has('--restart'), allowLocalUrls: options.flags.has('--allow-local-urls'), log: (line: string) => console.error(line) };
@@ -219,6 +263,7 @@ async function main() {
     case 'setup': await setup(options); return;
     case 'mcp': await mcp(options); return;
     case 'status': await status(options); return;
+    case 'run': process.exitCode = await runForeground(startOptions); return;
     case 'down': {
       const stopped = await down(options.directory);
       console.log(json ? JSON.stringify({ stopped }) : stopped ? 'Keep Safe stopped.' : 'Keep Safe was not running.');

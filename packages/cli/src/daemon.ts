@@ -125,6 +125,86 @@ export async function up(options: UpOptions): Promise<{ state: DaemonState; star
   throw new CliError(`The bridge did not start. ${reason || 'Check that the port is free.'}`);
 }
 
+/** Runs the bridge in the foreground for a service supervisor (systemd --user / launchd),
+ * keeping daemon.json updated so normal CLI commands (`status`, `pair`, `mcp`) attach cleanly. */
+export async function runForeground(options: UpOptions): Promise<number> {
+  const { directory } = options;
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const previous = await readState(directory);
+  if (previous && alive(previous.pid)) await down(directory, { keepRoute: true }).catch(() => {});
+  const port = options.port ?? previous?.port ?? Number(process.env.KEEP_SAFE_PORT ?? 4318);
+  await clearDeadLock(directory, port);
+  const preset = ['auto', 'tailscale', 'cloudflare', 'local'].includes(process.env.KEEP_SAFE_ROUTE ?? '') ? process.env.KEEP_SAFE_ROUTE as RouteChoice : undefined;
+  const choice: RouteChoice = options.route ?? preset ?? previous?.requested ?? 'auto';
+  const route = await chooseRoute(choice, port, directory, options.log);
+  if (previous?.route.servePort && previous.route.servePort !== route.servePort) await stopTailscaleServe(previous.route.servePort);
+  if (route.kind !== 'cloudflare') await stopTunnel(directory);
+  const args = ['--import', tsxLoader(), bridgeCli, '--daemon', '--port', String(port), '--config-dir', directory, '--app-url', route.appUrl,
+    ...(route.tunnelBinary ? ['--tunnel', route.tunnelBinary] : ['--public-url', route.publicUrl]),
+    ...(route.listen.length ? ['--listen', route.listen.join(',')] : []),
+    ...(route.allowOrigins.length ? ['--allow-origin', route.allowOrigins.join(',')] : []),
+    ...(route.tailnetHttp ? ['--tailnet-http'] : []),
+    ...(options.allowLocalUrls ? ['--allow-local-urls'] : [])];
+  const child = spawn(process.execPath, args, {
+    cwd: packageRoot,
+    stdio: 'inherit',
+    windowsHide: true,
+    env: { ...process.env, KEEP_SAFE_BROWSER: process.env.KEEP_SAFE_BROWSER ?? 'auto' },
+  });
+  if (!child.pid) throw new CliError('The bridge could not be started.');
+  let stopping = false;
+  const forward = (signal: NodeJS.Signals) => {
+    if (stopping) return;
+    stopping = true;
+    try { child.kill(signal); } catch { /* Already stopped. */ }
+  };
+  const onSigint = () => forward('SIGINT');
+  const onSigterm = () => forward('SIGTERM');
+  const onSighup = () => forward('SIGHUP');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  process.on('SIGHUP', onSighup);
+
+  const exited = new Promise<number>(resolve => {
+    child.once('error', () => resolve(1));
+    child.once('exit', code => resolve(code ?? 0));
+  });
+  const pid = child.pid;
+  let stateWritten = false;
+  // Record daemon.json as soon as the bridge starts answering loopback health.
+  void (async () => {
+    for (let attempt = 0; attempt < 100 && !stopping && alive(pid); attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      if (await bridgeHealthy(port)) {
+        if (route.kind === 'cloudflare') {
+          for (let wait = 0; wait < 120 && !stopping && alive(pid); wait++) {
+            const live = await bridgeStatus(directory, port);
+            if (live?.publicUrl) { route.publicUrl = live.publicUrl; break; }
+            if (live?.link === 'failed') break;
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+        }
+        const state: DaemonState = { version: 1, pid, port, startedAt: new Date().toISOString(), route, build, requested: choice };
+        await writeFile(stateFile(directory), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 }).catch(() => {});
+        stateWritten = true;
+        break;
+      }
+    }
+  })();
+
+  try {
+    return await exited;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    process.off('SIGHUP', onSighup);
+    if (stateWritten) {
+      const current = await readState(directory);
+      if (current?.pid === pid) await unlink(stateFile(directory)).catch(() => {});
+    }
+  }
+}
+
 export async function ownerConfig(directory: string): Promise<BridgeConfig> {
   return readExistingConfig(directory);
 }
