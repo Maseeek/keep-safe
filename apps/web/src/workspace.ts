@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createScreen, readBinaryFrame, type Screen } from "./screen";
+import {
+  deriveE2eeSession,
+  E2EE_VERSION,
+  generateE2eeKeyPair,
+  generateEphemeralKeyPair,
+  isValidE2eeNonce,
+  isValidE2eePrivateJwk,
+  isValidE2eePublicKey,
+  randomNonce,
+  type E2eeSession,
+} from "../../../packages/shared/src/e2ee";
 import type {
   BrowserTab,
   BridgeInfo,
@@ -16,6 +27,12 @@ import type {
   ServerMessage,
 } from "../../../packages/shared/src/protocol";
 
+export interface ConnectionE2ee {
+  publicKey: string;
+  privateKey: JsonWebKey;
+  bridgePublicKey: string;
+}
+
 export interface Connection {
   url: string;
   token: string;
@@ -23,6 +40,8 @@ export interface Connection {
   /** The computer's notification key. Tells this phone which computer an
    * address update in a notification came from. */
   source?: string;
+  /** Pinned P-256 ECDH keypair + bridge public key for WebSocket E2EE (#18). */
+  e2ee?: ConnectionE2ee;
 }
 /** What the live view is showing. The image itself is in `Workspace.screen`. */
 export interface BrowserFrame {
@@ -197,6 +216,21 @@ function readStoredNotice(): string {
   }
 }
 
+function parseE2ee(value: unknown): ConnectionE2ee | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const candidate = value as Record<string, unknown>;
+  if (
+    !isValidE2eePublicKey(candidate.publicKey) ||
+    !isValidE2eePrivateJwk(candidate.privateKey) ||
+    !isValidE2eePublicKey(candidate.bridgePublicKey)
+  ) return undefined;
+  return {
+    publicKey: candidate.publicKey,
+    privateKey: candidate.privateKey,
+    bridgePublicKey: candidate.bridgePublicKey,
+  };
+}
+
 function parseDevice(value: unknown): PairedDevice | undefined {
   if (!value || typeof value !== "object") return undefined;
   const candidate = value as Record<string, unknown>;
@@ -267,11 +301,13 @@ function storedState(): { connection: Connection | null; notice: string } {
       const value = JSON.parse(saved) as Connection & { device?: unknown };
       const device = parseDevice(value.device);
       if (!device || Date.parse(device.expiresAt) > Date.now()) {
+        const e2ee = parseE2ee((value as { e2ee?: unknown }).e2ee);
         return {
           connection: {
             ...validateConnection(value.url, value.token),
             ...(device ? { device } : {}),
             ...(validSource(value.source) ? { source: value.source } : {}),
+            ...(e2ee ? { e2ee } : {}),
           },
           notice: readStoredNotice(),
         };
@@ -302,10 +338,12 @@ function storedState(): { connection: Connection | null; notice: string } {
         storeNotice(expiredNotice);
         return { connection: null, notice: expiredNotice };
       }
+      const e2ee = parseE2ee((value as { e2ee?: unknown }).e2ee);
       const connection: Connection = {
         ...validateConnection(value.url || "", value.token || ""),
         device,
         ...(validSource(value.source) ? { source: value.source } : {}),
+        ...(e2ee ? { e2ee } : {}),
       };
       try {
         sessionStorage.setItem(storageKey, JSON.stringify(connection));
@@ -500,6 +538,26 @@ export function useWorkspace(onError: (message: string) => void) {
   const [error, setError] = useState("");
   const socket = useRef<WebSocket | null>(null);
   const socketSource = useRef<Connection | null>(null);
+  const socketChannel = useRef<{ ws: WebSocket; session: E2eeSession | null; required: boolean; sendQueue: Promise<void> } | null>(null);
+  const [e2eeActive, setE2eeActive] = useState(false);
+  const sendWire = useCallback((ws: WebSocket, payload: ClientMessage) => {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    const channel = socketChannel.current?.ws === ws ? socketChannel.current : null;
+    if (channel?.session) {
+      const session = channel.session;
+      channel.sendQueue = channel.sendQueue.then(async () => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const encrypted = await session.encryptJson(payload);
+        if (ws.readyState === WebSocket.OPEN) ws.send(encrypted);
+      }).catch(() => {
+        if (ws.readyState === WebSocket.OPEN) ws.close(4003, "Encrypted channel error");
+      });
+      return true;
+    }
+    if (channel?.required) return false;
+    ws.send(JSON.stringify(payload));
+    return true;
+  }, []);
   const [transportEpoch, setTransportEpoch] = useState(0);
   const transportSource = useRef<Connection | null>(null);
   const watchId = useRef<string | null>(null);
@@ -548,7 +606,9 @@ export function useWorkspace(onError: (message: string) => void) {
     freshFrame.current = null;
     if (navigationAttempt.current)
       abandonNavigation("Navigation was not confirmed. Check the website before trying again.");
-    if (previous?.readyState === WebSocket.OPEN) previous.send(JSON.stringify({ type: "unwatch" }));
+    if (previous?.readyState === WebSocket.OPEN) sendWire(previous, { type: "unwatch" });
+    socketChannel.current = null;
+    setE2eeActive(false);
     previous?.close();
     if (currentConnection.current) {
       setStatus("connecting");
@@ -697,43 +757,44 @@ export function useWorkspace(onError: (message: string) => void) {
       socket.current = current;
       socketSource.current = connection;
       const ws = current;
+      const useE2ee = Boolean(connection.device && connection.e2ee && globalThis.crypto?.subtle);
+      const channelState = { ws, session: null as E2eeSession | null, required: useE2ee, sendQueue: Promise.resolve() };
+      socketChannel.current = channelState;
+      let pendingHandshake: { ephemPrivate: CryptoKey; clientNonce: string } | null = null;
+      let recvQueue = Promise.resolve();
       const currentSocket = () => !stopped && socket.current === ws && currentConnection.current === connection;
       const receivingBrowser = () => currentSocket() && !paused.current && visible() &&
         !!watchId.current && watchId.current === transportWatchId.current && activeRequest(watchId.current);
       ws.onopen = () => {
-        if (currentSocket()) ws.send(JSON.stringify({ type: "auth", token: connection.token }));
-      };
-      ws.onmessage = (event) => {
         if (!currentSocket()) return;
-        let message: ServerMessage;
-        let image: string | Blob | undefined;
-        /** Tells the bridge this frame is done with, shown or skipped, so it
-         * sends the next. Sent once, and only on the socket it came from. */
-        let ack: (() => void) | undefined;
-        if (typeof event.data !== "string") {
-          const binary = readBinaryFrame(event.data);
-          if (!binary) return;
-          message = { ...binary.header, data: "" }; image = binary.image;
-          const seq = binary.header.seq;
-          if (typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0) {
-            let sent = false;
-            ack = () => {
-              if (sent) return;
-              sent = true;
-              if (currentSocket() && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "frame-ack", seq }));
-            };
-          }
-        } else {
-          try {
-            message = JSON.parse(event.data) as ServerMessage;
-          } catch {
-            return;
-          }
-          if (message.type === "frame" && typeof message.data === "string") image = `data:image/jpeg;base64,${message.data}`;
+        if (useE2ee && connection.e2ee) {
+          void generateEphemeralKeyPair().then(ephem => {
+            if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
+            const clientNonce = randomNonce();
+            pendingHandshake = { ephemPrivate: ephem.privateKey, clientNonce };
+            ws.send(JSON.stringify({
+              type: "auth",
+              token: connection.token,
+              e2ee: {
+                version: E2EE_VERSION,
+                publicKey: connection.e2ee!.publicKey,
+                ephemeralPublicKey: ephem.publicKey,
+                nonce: clientNonce,
+              },
+            }));
+          }).catch(() => {
+            if (currentSocket()) ws.close(4003, "Encrypted channel setup failed");
+          });
+          return;
         }
+        ws.send(JSON.stringify({ type: "auth", token: connection.token }));
+      };
+      const handleDecoded = (message: ServerMessage, image: string | Blob | undefined, ack: (() => void) | undefined) => {
+        if (!currentSocket()) return;
         if (message.type === "ready") {
           attempts = 0;
           setStatus("connected");
+          setE2eeActive(Boolean(channelState.session));
           setError("");
           setInfo(message.info);
           if (connection.device && !connection.source && validSource(message.info.vapidPublicKey)) {
@@ -748,9 +809,7 @@ export function useWorkspace(onError: (message: string) => void) {
           setRequests(message.requests);
           if (watchId.current && !paused.current && visible() && activeRequest(watchId.current, message.requests)) {
             transportWatchId.current = watchId.current;
-            ws.send(
-              JSON.stringify({ type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}) }),
-            );
+            sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}) });
           }
         } else if (message.type === "requests") {
           currentRequests.current = message.requests;
@@ -833,6 +892,76 @@ export function useWorkspace(onError: (message: string) => void) {
           errorCallback.current(message.message);
         }
       };
+      const parseBinary = (buffer: ArrayBuffer) => {
+        const binary = readBinaryFrame(buffer);
+        if (!binary) return;
+        const message: ServerMessage = { ...binary.header, data: "" };
+        const seq = binary.header.seq;
+        let ack: (() => void) | undefined;
+        if (typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0) {
+          let sent = false;
+          ack = () => {
+            if (sent) return;
+            sent = true;
+            if (currentSocket() && ws.readyState === WebSocket.OPEN) sendWire(ws, { type: "frame-ack", seq });
+          };
+        }
+        handleDecoded(message, binary.image, ack);
+      };
+      ws.onmessage = (event) => {
+        if (!currentSocket()) return;
+        if (!useE2ee) {
+          if (typeof event.data !== "string") { parseBinary(event.data); return; }
+          let message: ServerMessage;
+          try { message = JSON.parse(event.data) as ServerMessage; } catch { return; }
+          const image = message.type === "frame" && typeof message.data === "string" ? `data:image/jpeg;base64,${message.data}` : undefined;
+          handleDecoded(message, image, undefined);
+          return;
+        }
+        const rawData = event.data;
+        recvQueue = recvQueue.then(async () => {
+          if (!currentSocket()) return;
+          if (!channelState.session) {
+            if (typeof rawData !== "string" || !pendingHandshake || !connection.e2ee || !connection.device) {
+              ws.close(4003, "Encrypted channel required");
+              return;
+            }
+            let hello: Record<string, unknown>;
+            try { hello = JSON.parse(rawData) as Record<string, unknown>; } catch { ws.close(4003, "Invalid handshake"); return; }
+            if (hello.type !== "e2ee-ready" || hello.version !== E2EE_VERSION || !isValidE2eePublicKey(hello.ephemeralPublicKey) || !isValidE2eeNonce(hello.nonce)) {
+              ws.close(4003, "Encrypted channel required");
+              return;
+            }
+            const handshake = pendingHandshake;
+            pendingHandshake = null;
+            channelState.session = await deriveE2eeSession({
+              role: "client",
+              deviceId: connection.device.id,
+              localStaticPrivate: connection.e2ee.privateKey,
+              remoteStaticPublic: connection.e2ee.bridgePublicKey,
+              localEphemeralPrivate: handshake.ephemPrivate,
+              remoteEphemeralPublic: hello.ephemeralPublicKey,
+              bridgePublicKey: connection.e2ee.bridgePublicKey,
+              devicePublicKey: connection.e2ee.publicKey,
+              clientNonce: handshake.clientNonce,
+              serverNonce: hello.nonce,
+            });
+            return;
+          }
+          if (typeof rawData !== "string") {
+            const plain = await channelState.session.decryptBinary(new Uint8Array(rawData as ArrayBuffer));
+            const buffer = plain.buffer.slice(plain.byteOffset, plain.byteOffset + plain.byteLength) as ArrayBuffer;
+            parseBinary(buffer);
+            return;
+          }
+          const envelope = JSON.parse(rawData) as Record<string, unknown>;
+          const decrypted = await channelState.session.decryptJson(envelope) as ServerMessage;
+          const image = decrypted.type === "frame" && typeof decrypted.data === "string" ? `data:image/jpeg;base64,${decrypted.data}` : undefined;
+          handleDecoded(decrypted, image, undefined);
+        }).catch(() => {
+          if (currentSocket() && ws.readyState === WebSocket.OPEN) ws.close(4003, "Encrypted channel verification failed");
+        });
+      };
       ws.onerror = () => {
         if (!currentSocket()) return;
         setError(
@@ -853,6 +982,12 @@ export function useWorkspace(onError: (message: string) => void) {
         // Reconnecting to the same request does not confirm a failed/pending
         // browser focus. A full source/watch change resets the gate separately.
         clearControls(false);
+        setE2eeActive(false);
+        if (event.code === 4003) {
+          setStatus("error");
+          setError("End-to-end encryption verification failed. Pair again from your computer if its keys changed.");
+          return;
+        }
         if (event.code === 4001 || event.code === 4401) {
           invalidatePairing(
             connection,
@@ -924,11 +1059,16 @@ export function useWorkspace(onError: (message: string) => void) {
         throw new Error(
           "Use the owner token from your bridge to create a new remembered device.",
         );
+      const generatedE2ee = globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined;
       let result: DevicePairResult & { info?: BridgeInfo };
       try {
         result = await callBridge<DevicePairResult & { info?: BridgeInfo }>(checked, "/api/devices", {
           method: "POST",
-          body: JSON.stringify({ name: options.name.trim() || "My phone", ...(options.notificationSubscription ? { notificationSubscription: options.notificationSubscription } : {}) }),
+          body: JSON.stringify({
+            name: options.name.trim() || "My phone",
+            ...(options.notificationSubscription ? { notificationSubscription: options.notificationSubscription } : {}),
+            ...(generatedE2ee ? { e2eePublicKey: generatedE2ee.publicKey } : {}),
+          }),
         });
       } catch (reason) {
         if (reason instanceof BridgeError && reason.status === 404)
@@ -946,11 +1086,15 @@ export function useWorkspace(onError: (message: string) => void) {
         throw new Error(
           "The bridge returned invalid device details. Update the bridge and try again.",
         );
+      const pinnedE2ee = generatedE2ee && isValidE2eePublicKey(result.info?.e2eePublicKey)
+        ? { publicKey: generatedE2ee.publicKey, privateKey: generatedE2ee.privateKey, bridgePublicKey: result.info.e2eePublicKey }
+        : undefined;
       next = {
         ...validateConnection(checked.url, result.token),
         device: result.device,
         // Stored now, so the saved pairing does not change after the first connection.
         ...(validSource(result.info?.vapidPublicKey) ? { source: result.info.vapidPublicKey } : {}),
+        ...(pinnedE2ee ? { e2ee: pinnedE2ee } : {}),
       };
       if (superseded()) {
         await callBridge(checked, `/api/devices/${encodeURIComponent(result.device.id)}/revoke`, { method: "POST", body: "{}" }).catch(() => {});
@@ -1013,11 +1157,17 @@ export function useWorkspace(onError: (message: string) => void) {
       const url = validateBridgeUrl(invite.url);
       const existing = currentConnection.current ?? previousPairing.current;
       const again = await relinkProof(existing, invite.code);
+      const localE2ee = existing?.e2ee ?? (globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined);
       let response: Response;
       try {
         response = await fetch(`${url}/api/pair`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: invite.code, name: name.trim().slice(0, 60) || defaultDeviceName(), ...(again ? { device: again } : {}) }),
+          body: JSON.stringify({
+            code: invite.code,
+            name: name.trim().slice(0, 60) || defaultDeviceName(),
+            ...(again ? { device: again } : {}),
+            ...(localE2ee ? { e2eePublicKey: localE2ee.publicKey } : {}),
+          }),
           credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
         });
       } catch {
@@ -1030,7 +1180,15 @@ export function useWorkspace(onError: (message: string) => void) {
       if (!body.device || !token || !Number.isFinite(Date.parse(body.device.expiresAt)))
         throw new Error("Your computer sent an unexpected answer. Update Keep Safe there and try again.");
       if (attempt !== connectionAttempt.current) throw new Error("Pairing was replaced by a newer attempt.");
-      const next: Connection = { ...validateConnection(url, token), device: { ...body.device, current: true }, ...(validSource(body.info?.vapidPublicKey) ? { source: body.info.vapidPublicKey } : {}) };
+      const pinnedE2ee = localE2ee && isValidE2eePublicKey(body.info?.e2eePublicKey)
+        ? { publicKey: localE2ee.publicKey, privateKey: localE2ee.privateKey, bridgePublicKey: body.info.e2eePublicKey }
+        : existing?.e2ee;
+      const next: Connection = {
+        ...validateConnection(url, token),
+        device: { ...body.device, current: true },
+        ...(validSource(body.info?.vapidPublicKey) ? { source: body.info.vapidPublicKey } : {}),
+        ...(pinnedE2ee ? { e2ee: pinnedE2ee } : {}),
+      };
       clearPairingStorage();
       try { localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...next })); }
       catch { /* Private browsing: paired until this tab closes. */ }
@@ -1111,9 +1269,8 @@ export function useWorkspace(onError: (message: string) => void) {
       focusAttempt.current = null; setFocusedControl(null); setFocusBusy(false);
       if (recoversFocus) { setFocusBlocked(false); setControlsError(""); }
     }
-    socket.current.send(JSON.stringify(message));
-    return true;
-  }, [setFocusBlocked, visible, activeRequest]);
+    return sendWire(socket.current, message);
+  }, [setFocusBlocked, visible, activeRequest, sendWire]);
   /** Asks the bridge for the text selected on the page. Resolves to null when
    * it could not be asked or did not answer. Nothing is kept here. */
   const copySelection = useCallback(() => new Promise<string | null>(resolve => {
@@ -1159,13 +1316,12 @@ export function useWorkspace(onError: (message: string) => void) {
     if (socket.current?.readyState === WebSocket.OPEN && socketSource.current === currentConnection.current) {
       const canWatch = requestId && !paused.current && visible() && activeRequest(requestId);
       if (canWatch) transportWatchId.current = requestId;
-      socket.current.send(
-        JSON.stringify(
-          canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}) } : { type: "unwatch" },
-        ),
+      sendWire(
+        socket.current,
+        canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}) } : { type: "unwatch" },
       );
     }
-  }, [clearControls, visible, activeRequest, abandonNavigation, pauseBrowser]);
+  }, [clearControls, visible, activeRequest, abandonNavigation, pauseBrowser, sendWire]);
   /** The live view reports the space it has. Used when the next browser opens,
    * and to resize one that is already on screen. */
   const setViewport = useCallback((next: ViewportRequest | null) => {
@@ -1173,8 +1329,8 @@ export function useWorkspace(onError: (message: string) => void) {
     viewport.current = next;
     if (!next || !previous || (previous.width === next.width && previous.height === next.height)) return;
     if (currentInfo.current?.liveViewAvailable && freshFrame.current && socket.current?.readyState === WebSocket.OPEN && freshFrame.current.socket === socket.current && !navigationAttempt.current && !paused.current)
-      socket.current.send(JSON.stringify({ type: "resize", width: next.width, height: next.height }));
-  }, []);
+      sendWire(socket.current, { type: "resize", width: next.width, height: next.height });
+  }, [sendWire]);
   const navigateBrowser = useCallback((direction: NavigationDirection) => {
     const ws = socket.current;
     const source = currentConnection.current;
@@ -1200,13 +1356,13 @@ export function useWorkspace(onError: (message: string) => void) {
       errorCallback.current("Navigation was not confirmed. Resume and check the website before trying again.");
     }, 15000);
     try {
-      ws.send(JSON.stringify({ type: "navigate", direction, navigationId: pending.navigationId }));
+      if (!sendWire(ws, { type: "navigate", direction, navigationId: pending.navigationId })) throw new Error();
       return true;
     } catch {
       pauseBrowser();
       return false;
     }
-  }, [visible, activeRequest, clearControls, setFocusBlocked, pauseBrowser]);
+  }, [visible, activeRequest, clearControls, setFocusBlocked, pauseBrowser, sendWire]);
   const resumeBrowser = useCallback((requestId: string) => {
     if (!paused.current || !visible() || !currentConnection.current ||
       watchId.current !== requestId || !activeRequest(requestId)) return false;
@@ -1247,6 +1403,7 @@ export function useWorkspace(onError: (message: string) => void) {
   const action = async (
     requestId: string,
     actionName: "approve" | "deny" | "complete",
+    options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } },
   ) => {
     if (actionName === "complete") {
       if (navigationAttempt.current?.requestId === requestId)
@@ -1275,7 +1432,7 @@ export function useWorkspace(onError: (message: string) => void) {
     }
     await api(`/api/requests/${encodeURIComponent(requestId)}/${actionName}`, {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(actionName === "complete" && options?.keepSignedIn ? { keepSignedIn: options.keepSignedIn } : {}),
     });
     const result = await api<LoginRequest[] | { requests: LoginRequest[] }>(
       "/api/requests",
@@ -1318,6 +1475,7 @@ export function useWorkspace(onError: (message: string) => void) {
     requests,
     info,
     status,
+    e2eeActive,
     frame,
     /** The image for `frame`, updated without re-rendering. */
     screen: screen.current,

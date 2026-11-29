@@ -115,6 +115,7 @@ async function main() {
       ...config, port, appUrl, publicUrl,
       subscriptionsFile: join(configDirectory, 'subscriptions.json'),
       devicesFile: join(configDirectory, 'devices.json'),
+      profilesDir: join(configDirectory, 'profiles'),
       staticDir: flags.has('--no-static') ? undefined : values.get('--static-dir') ? resolve(values.get('--static-dir')!) : fileURLToPath(new URL('../../../apps/web/dist', import.meta.url)),
       allowLocalUrls: flags.has('--allow-local-urls'),
       listenHosts, extraOrigins,

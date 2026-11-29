@@ -75,6 +75,36 @@ export interface ChromeProcess {
 type Wait = (milliseconds: number) => Promise<void>;
 const wait: Wait = milliseconds => new Promise<void>(resolve => { setTimeout(resolve, milliseconds).unref(); });
 
+/** Ensures a profile directory has hardened, password-manager-disabled preferences. */
+export async function initializeProfileDir(profile: string): Promise<void> {
+  await mkdir(join(profile, 'Default'), { recursive: true, mode: 0o700 });
+  await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({
+    credentials_enable_service: false, credentials_enable_autosignin: false,
+    profile: { password_manager_enabled: false, password_manager_leak_detection: false },
+    autofill: { profile_enabled: false, credit_card_enabled: false },
+    download: { default_directory: join(profile, 'Downloads'), prompt_for_download: false },
+    // Continue where it left off. Chrome then also keeps cookies that last
+    // only for the browsing session, which many sign-ins use, when the
+    // owner's Chrome is reopened for the agent.
+    session: { restore_on_startup: 1 },
+    // The owner signs in to a browser whose own address bar and menus are
+    // in reach of the phone. Nothing in it may open the computer's files:
+    // no file addresses or browser settings pages, no downloads, printing
+    // or extensions. These are the preferences Chrome's policies set.
+    // Chrome's own interface, such as the address bar's suggestion popup, is
+    // made of pages under top-chrome, which stay allowed.
+    policy: { url_blocklist: ['file://*', 'chrome://*', 'chrome-untrusted://*'], url_allowlist: ['chrome://top-chrome'] },
+    download_restrictions: 3,
+    printing: { enabled: false },
+    extensions: { install: { denylist: ['*'] } },
+  }), { mode: 0o600 });
+  // No file picker, so an upload button cannot reach the computer's files.
+  await writeFile(join(profile, 'Local State'), JSON.stringify({ select_file_dialogs: { allowed: false } }), { mode: 0o600 });
+  // Chrome opens mail links, folders and other apps with xdg-open. This one opens nothing.
+  await mkdir(join(profile, 'bin'), { mode: 0o700 });
+  await writeFile(join(profile, 'bin', 'xdg-open'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+}
+
 /** A fresh profile in a private temporary folder. A throwaway profile never
  * offers to save a password, a card or an address, and its downloads stay
  * inside it, so they are deleted with it. */
@@ -82,32 +112,7 @@ export async function createProfile(): Promise<string> {
   await (swept ??= sweepStaleProfiles());
   const profile = await mkdtemp(join(tmpdir(), profilePrefix));
   try {
-    await mkdir(join(profile, 'Default'), { recursive: true, mode: 0o700 });
-    await writeFile(join(profile, 'Default', 'Preferences'), JSON.stringify({
-      credentials_enable_service: false, credentials_enable_autosignin: false,
-      profile: { password_manager_enabled: false, password_manager_leak_detection: false },
-      autofill: { profile_enabled: false, credit_card_enabled: false },
-      download: { default_directory: join(profile, 'Downloads'), prompt_for_download: false },
-      // Continue where it left off. Chrome then also keeps cookies that last
-      // only for the browsing session, which many sign-ins use, when the
-      // owner's Chrome is reopened for the agent.
-      session: { restore_on_startup: 1 },
-      // The owner signs in to a browser whose own address bar and menus are
-      // in reach of the phone. Nothing in it may open the computer's files:
-      // no file addresses or browser settings pages, no downloads, printing
-      // or extensions. These are the preferences Chrome's policies set.
-      // Chrome's own interface, such as the address bar's suggestion popup, is
-      // made of pages under top-chrome, which stay allowed.
-      policy: { url_blocklist: ['file://*', 'chrome://*', 'chrome-untrusted://*'], url_allowlist: ['chrome://top-chrome'] },
-      download_restrictions: 3,
-      printing: { enabled: false },
-      extensions: { install: { denylist: ['*'] } },
-    }), { mode: 0o600 });
-    // No file picker, so an upload button cannot reach the computer's files.
-    await writeFile(join(profile, 'Local State'), JSON.stringify({ select_file_dialogs: { allowed: false } }), { mode: 0o600 });
-    // Chrome opens mail links, folders and other apps with xdg-open. This one opens nothing.
-    await mkdir(join(profile, 'bin'), { mode: 0o700 });
-    await writeFile(join(profile, 'bin', 'xdg-open'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    await initializeProfileDir(profile);
   } catch (error) { await removeProfile(profile); throw error; }
   return profile;
 }

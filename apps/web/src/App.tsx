@@ -32,6 +32,7 @@ import { useWorkspace, validateConnection, type Connection, type Workspace } fro
 import { notificationMessage, readNotificationEntry, verifyNotificationIntent, withoutNotificationEntry, type NotificationIntent } from "./notification-intent";
 import { DeviceManager } from "./DeviceManager";
 import { SavedLoginsSettings } from "./SavedLogins";
+import { SiteProfilesSettings } from "./SiteProfiles";
 import { HistoryControls } from "./HistoryControls";
 import { useNotifications } from "./useNotifications";
 import { PairForm, PromptCard } from "./pairing-ui";
@@ -603,17 +604,20 @@ export function App() {
   const takeAction = async (
     id: string,
     action: "approve" | "deny" | "complete",
+    options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } },
   ) => {
     setBusy(true);
     try {
-      await workspace.action(id, action);
+      await workspace.action(id, action, options);
       notify(
         action === "approve"
           ? isDemo
             ? "Demo session opened. Try the handoff below."
             : "You’re in control. Sign in, then hand back to your agent."
           : action === "complete"
-            ? "Handed back. Your agent can keep going."
+            ? options?.keepSignedIn
+              ? `Handed back. Session saved on your computer for ${options.keepSignedIn.ttlHours === 168 ? "7 days" : `${options.keepSignedIn.ttlHours} hours`}.`
+              : "Handed back. Your agent can keep going."
             : "Request declined. Your agent has been notified.",
       );
     } catch (reason) {
@@ -934,6 +938,7 @@ export function App() {
                 </section>
               ) : null}
               <SavedLoginsSettings />
+              <SiteProfilesSettings workspace={workspace} notify={notify} />
               <section className="content-card settings-card privacy-card">
                 <div className="settings-card-head"><span className="settings-section-icon"><ShieldCheck size={20} aria-hidden="true" /></span><h2>Private by design</h2></div>
                 <ul className="privacy-list">

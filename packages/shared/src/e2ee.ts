@@ -1,0 +1,305 @@
+/**
+ * Application-layer end-to-end encryption (E2EE) for Keep Safe WebSocket traffic (#18).
+ *
+ * Uses only standard Web Crypto API (`crypto.subtle`) so Node 20+ (bridge) and
+ * mobile/desktop browsers share the exact same audited implementation:
+ *  - P-256 ECDH static device/bridge key pinning + per-connection ephemeral ECDH (forward secrecy)
+ *  - HKDF-SHA-256 deriving separate 256-bit AES-GCM keys per direction (`c2s`, `s2c`)
+ *  - Deterministic 96-bit nonces `[4-byte direction][8-byte big-endian monotonic seq]`
+ *  - AAD binding protocol version, direction, frame kind (`json` | `bin`), and sequence number
+ *  - Strict monotonic sequence enforcement rejecting replay, reorder, and tampering
+ */
+
+export const E2EE_VERSION = 1 as const;
+export const E2EE_BINARY_MAGIC = new Uint8Array([0x4b, 0x53, 0x45, 0x31]); // "KSE1"
+
+export interface E2eeKeyPairData {
+  /** Base64url-encoded 65-byte uncompressed P-256 public key point. */
+  publicKey: string;
+  /** Exported P-256 private JWK (stored only in private config/storage, never in URLs/QR/logs). */
+  privateKey: JsonWebKey;
+}
+
+export interface E2eeClientHello {
+  version: typeof E2EE_VERSION;
+  publicKey: string;
+  ephemeralPublicKey: string;
+  nonce: string;
+}
+
+export interface E2eeServerHello {
+  version: typeof E2EE_VERSION;
+  ephemeralPublicKey: string;
+  nonce: string;
+}
+
+export interface EncryptedEnvelope {
+  type: 'enc';
+  v: typeof E2EE_VERSION;
+  seq: number;
+  ct: string;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function subtle(): SubtleCrypto {
+  const api = globalThis.crypto?.subtle;
+  if (!api) throw new Error('Web Crypto API is unavailable.');
+  return api;
+}
+
+export function toBase64Url(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes).toString('base64url');
+  }
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function fromBase64Url(value: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') {
+    return new Uint8Array(Buffer.from(value, 'base64url'));
+  }
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (value.length % 4)) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+export function toBase64(bytes: Uint8Array): string {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64');
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+export function fromBase64(value: string): Uint8Array {
+  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(value, 'base64'));
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function asArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+export function isValidE2eePublicKey(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{86,90}$/.test(value)) return false;
+  try {
+    const raw = fromBase64Url(value);
+    return raw.length === 65 && raw[0] === 0x04;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidE2eePrivateJwk(value: unknown): value is JsonWebKey {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const jwk = value as JsonWebKey;
+  return jwk.kty === 'EC' && jwk.crv === 'P-256' && typeof jwk.x === 'string' && typeof jwk.y === 'string' && typeof jwk.d === 'string';
+}
+
+export function isValidE2eeNonce(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{20,32}$/.test(value)) return false;
+  try { return fromBase64Url(value).length === 16; } catch { return false; }
+}
+
+export function randomNonce(): string {
+  const bytes = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(bytes);
+  return toBase64Url(bytes);
+}
+
+export async function generateE2eeKeyPair(): Promise<E2eeKeyPairData> {
+  const pair = await subtle().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const rawPub = new Uint8Array(await subtle().exportKey('raw', pair.publicKey));
+  const privateKey = await subtle().exportKey('jwk', pair.privateKey);
+  return { publicKey: toBase64Url(rawPub), privateKey };
+}
+
+export async function generateEphemeralKeyPair(): Promise<{ publicKey: string; privateKey: CryptoKey }> {
+  const pair = await subtle().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const rawPub = new Uint8Array(await subtle().exportKey('raw', pair.publicKey));
+  return { publicKey: toBase64Url(rawPub), privateKey: pair.privateKey };
+}
+
+async function importPublicKey(encoded: string): Promise<CryptoKey> {
+  if (!isValidE2eePublicKey(encoded)) throw new Error('Invalid E2EE public key.');
+  const raw = fromBase64Url(encoded);
+  return subtle().importKey('raw', asArrayBuffer(raw), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+}
+
+async function importPrivateKey(jwk: JsonWebKey): Promise<CryptoKey> {
+  if (!isValidE2eePrivateJwk(jwk)) throw new Error('Invalid E2EE private key.');
+  return subtle().importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+}
+
+function buildIv(direction: 'c2s' | 's2c', seq: number): Uint8Array {
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error('Invalid E2EE sequence number.');
+  const iv = new Uint8Array(12);
+  iv.set(direction === 'c2s' ? [0x43, 0x32, 0x53, 0x31] : [0x53, 0x32, 0x43, 0x31], 0);
+  const view = new DataView(iv.buffer, iv.byteOffset, iv.byteLength);
+  const high = Math.floor(seq / 0x100000000);
+  const low = seq >>> 0;
+  view.setUint32(4, high, false);
+  view.setUint32(8, low, false);
+  return iv;
+}
+
+function buildAad(direction: 'c2s' | 's2c', kind: 'json' | 'bin', seq: number): Uint8Array {
+  return encoder.encode(`keep-safe-e2ee-v1|${direction}|${kind}|${seq}`);
+}
+
+export interface E2eeSession {
+  encryptJson(payload: unknown): Promise<string>;
+  decryptJson(envelope: unknown): Promise<unknown>;
+  encryptBinary(payload: Uint8Array): Promise<Uint8Array>;
+  decryptBinary(packet: Uint8Array): Promise<Uint8Array>;
+  readonly sendSeq: number;
+  readonly recvSeq: number;
+}
+
+export interface DeriveSessionInput {
+  role: 'client' | 'server';
+  deviceId: string;
+  localStaticPrivate: JsonWebKey;
+  remoteStaticPublic: string;
+  localEphemeralPrivate: CryptoKey;
+  remoteEphemeralPublic: string;
+  bridgePublicKey: string;
+  devicePublicKey: string;
+  clientNonce: string;
+  serverNonce: string;
+}
+
+export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2eeSession> {
+  const api = subtle();
+  const [staticPriv, remoteStaticPub, remoteEphemPub] = await Promise.all([
+    importPrivateKey(input.localStaticPrivate),
+    importPublicKey(input.remoteStaticPublic),
+    importPublicKey(input.remoteEphemeralPublic),
+  ]);
+  const [staticBits, ephemeralBits] = await Promise.all([
+    api.deriveBits({ name: 'ECDH', public: remoteStaticPub }, staticPriv, 256),
+    api.deriveBits({ name: 'ECDH', public: remoteEphemPub }, input.localEphemeralPrivate, 256),
+  ]);
+  const ikm = new Uint8Array(64);
+  ikm.set(new Uint8Array(staticBits), 0);
+  ikm.set(new Uint8Array(ephemeralBits), 32);
+
+  const transcript = encoder.encode(
+    `keep-safe-e2ee-v1|${input.deviceId}|${input.bridgePublicKey}|${input.devicePublicKey}|${input.clientNonce}|${input.serverNonce}`,
+  );
+  const salt = await api.digest('SHA-256', asArrayBuffer(transcript));
+  const baseKey = await api.importKey('raw', asArrayBuffer(ikm), 'HKDF', false, ['deriveKey']);
+
+  const [c2sKey, s2cKey] = await Promise.all([
+    api.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: asArrayBuffer(encoder.encode('keep-safe-e2ee-v1-c2s')) },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    ),
+    api.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info: asArrayBuffer(encoder.encode('keep-safe-e2ee-v1-s2c')) },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    ),
+  ]);
+
+  const sendDir: 'c2s' | 's2c' = input.role === 'client' ? 'c2s' : 's2c';
+  const recvDir: 'c2s' | 's2c' = input.role === 'client' ? 's2c' : 'c2s';
+  const sendKey = input.role === 'client' ? c2sKey : s2cKey;
+  const recvKey = input.role === 'client' ? s2cKey : c2sKey;
+
+  let sendSeq = 0;
+  let recvSeq = 0;
+
+  return {
+    get sendSeq() { return sendSeq; },
+    get recvSeq() { return recvSeq; },
+    async encryptJson(payload: unknown): Promise<string> {
+      const seq = ++sendSeq;
+      const iv = buildIv(sendDir, seq);
+      const aad = buildAad(sendDir, 'json', seq);
+      const plaintext = encoder.encode(JSON.stringify(payload));
+      const cipher = await api.encrypt(
+        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        sendKey,
+        asArrayBuffer(plaintext),
+      );
+      const envelope: EncryptedEnvelope = { type: 'enc', v: E2EE_VERSION, seq, ct: toBase64(new Uint8Array(cipher)) };
+      return JSON.stringify(envelope);
+    },
+    async decryptJson(raw: unknown): Promise<unknown> {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid encrypted envelope.');
+      const env = raw as Record<string, unknown>;
+      if (env.type !== 'enc' || env.v !== E2EE_VERSION || typeof env.seq !== 'number' || !Number.isSafeInteger(env.seq) || env.seq <= recvSeq || typeof env.ct !== 'string' || !env.ct) {
+        throw new Error('Rejected encrypted envelope (invalid or replayed).');
+      }
+      const seq = env.seq;
+      const iv = buildIv(recvDir, seq);
+      const aad = buildAad(recvDir, 'json', seq);
+      const cipher = fromBase64(env.ct);
+      const plain = await api.decrypt(
+        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        recvKey,
+        asArrayBuffer(cipher),
+      );
+      recvSeq = seq;
+      return JSON.parse(decoder.decode(plain));
+    },
+    async encryptBinary(payload: Uint8Array): Promise<Uint8Array> {
+      const seq = ++sendSeq;
+      const iv = buildIv(sendDir, seq);
+      const aad = buildAad(sendDir, 'bin', seq);
+      const cipher = new Uint8Array(await api.encrypt(
+        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        sendKey,
+        asArrayBuffer(payload),
+      ));
+      const packet = new Uint8Array(12 + cipher.length);
+      packet.set(E2EE_BINARY_MAGIC, 0);
+      const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+      view.setUint32(4, Math.floor(seq / 0x100000000), false);
+      view.setUint32(8, seq >>> 0, false);
+      packet.set(cipher, 12);
+      return packet;
+    },
+    async decryptBinary(packet: Uint8Array): Promise<Uint8Array> {
+      if (packet.length < 28) throw new Error('Encrypted binary frame too short.');
+      for (let i = 0; i < 4; i++) {
+        if (packet[i] !== E2EE_BINARY_MAGIC[i]) throw new Error('Invalid encrypted binary frame magic.');
+      }
+      const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+      const seq = view.getUint32(4, false) * 0x100000000 + view.getUint32(8, false);
+      if (!Number.isSafeInteger(seq) || seq <= recvSeq) throw new Error('Rejected replayed binary frame.');
+      const iv = buildIv(recvDir, seq);
+      const aad = buildAad(recvDir, 'bin', seq);
+      const cipher = packet.subarray(12);
+      const plain = await api.decrypt(
+        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        recvKey,
+        asArrayBuffer(cipher),
+      );
+      recvSeq = seq;
+      return new Uint8Array(plain);
+    },
+  };
+}
+
+export function isEncryptedBinaryFrame(bytes: Uint8Array): boolean {
+  return bytes.length >= 28 &&
+    bytes[0] === E2EE_BINARY_MAGIC[0] &&
+    bytes[1] === E2EE_BINARY_MAGIC[1] &&
+    bytes[2] === E2EE_BINARY_MAGIC[2] &&
+    bytes[3] === E2EE_BINARY_MAGIC[3];
+}

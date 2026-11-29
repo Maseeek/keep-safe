@@ -745,3 +745,36 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   .browser-dock .live-keyboard.is-wanted .dock-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .browser-dock .live-keyboard.is-wanted .button { min-width: 44px; padding: 0 10px; gap: 0; }
 }
+
+.keep-signed-in-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.84rem;
+  color: var(--ink-muted);
+}
+
+.credential-pm-bar {
+  margin-bottom: 8px;
+}
+
+.site-profile-row {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.site-profile-auto {
+  margin-top: 6px;
+  font-size: 0.82rem;
+}
+
+.site-profile-risk {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}

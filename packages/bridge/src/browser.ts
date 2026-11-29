@@ -56,10 +56,12 @@ export interface BrowserSession {
   submitForm?(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
   navigate?(direction: NavigationDirection): Promise<void>;
   prepareHandoff?(): Promise<void>;
+  /** Saves cookies for `origin` into an opt-in persistent profile directory (never passwords). */
+  saveProfile?(targetDir: string, origin: string, expiresAtMs?: number): Promise<void>;
   close(): Promise<void>;
 }
 export interface FocusState { editable: boolean; kind?: EditableKind }
-export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest }) => Promise<BrowserSession>;
+export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest; profileDir?: string }) => Promise<BrowserSession>;
 
 /** Reads only the focused element's type. No value, label or address leaves the page. */
 const focusStateSource = String.raw`() => {
@@ -236,6 +238,7 @@ export const openBrowser: BrowserFactory = async request => {
       try {
         const session = await openDesktopSession({
           url: request.url, viewport: request.viewport, executable: choice.executable, proxyUrl: proxy.url, tools,
+          ...(request.profileDir ? { profileDir: request.profileDir } : {}),
           handoff: async ({ env, profile, size }) => {
             const chrome = await launchChrome({ executable: choice.executable, proxyUrl: proxy.url, ...size, profile, env, restore: true });
             return openManaged(request, { proxy, chrome });
@@ -253,11 +256,12 @@ export const openBrowser: BrowserFactory = async request => {
 /** A browser this bridge controls through Chromium's debugging protocol. With
  * `handed`, it takes over a Chrome the owner signed in with and the pages that
  * Chrome reopened, instead of starting one. */
-async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess }): Promise<BrowserSession> {
-  let browser!: Browser;
+async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess }): Promise<BrowserSession> {
+  let browser: Browser | undefined;
   let context!: BrowserContext;
   let page!: Page;
   let owned = false;
+  let persistentContext = false;
   let proxy: Awaited<ReturnType<typeof createOutboundProxy>> | undefined;
   /** Set when the session runs the owner's installed Chrome as a window. */
   let chrome: ChromeProcess | undefined;
@@ -297,7 +301,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
       // Any failure here falls back to the bundled browser below, except for a
       // handed-over Chrome: its cookies are the owner's sign-in.
       try {
-        const started = handed?.chrome ?? await launchChrome({ executable: (choice as { executable: string }).executable, proxyUrl: outbound.url, scale: viewport?.scale ?? 1, ...size });
+        const started = handed?.chrome ?? await launchChrome({ executable: (choice as { executable: string }).executable, proxyUrl: outbound.url, scale: viewport?.scale ?? 1, ...size, ...(profileDir ? { profile: profileDir } : {}) });
         try {
           const connected = await chromium.connectOverCDP(started.endpoint, { timeout: 10_000 });
           const opened = connected.contexts()[0];
@@ -318,6 +322,32 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
     // belongs to something else, so each launch proves the port is its own.
     const launch = async () => {
       const port = await freePort();
+      const args = [`--force-device-scale-factor=${viewport?.scale ?? 1}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+      if (profileDir) {
+        const opened = await chromium.launchPersistentContext(profileDir, {
+          headless: true, proxy: { server: outbound.url },
+          handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+          ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
+          viewport: viewport ? { width: viewport.width, height: viewport.height } : { width: 390, height: 720 },
+          deviceScaleFactor: viewport?.scale ?? 1, hasTouch: viewport?.touch === true,
+          acceptDownloads: false, serviceWorkers: 'block',
+          args,
+        });
+        try {
+          await opened.route('**/*', guard);
+          const first = opened.pages()[0] ?? await opened.newPage();
+          const probe = await opened.newCDPSession(first);
+          const { targetInfo } = await probe.send('Target.getTargetInfo');
+          await probe.detach();
+          let listed: unknown;
+          for (let attempt = 0; attempt < 20 && listed === undefined; attempt++) {
+            try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
+            catch { await new Promise<void>(resolve => { setTimeout(resolve, 100); }); }
+          }
+          if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await opened.close(); return undefined; }
+          return { started: undefined as Browser | undefined, opened, first, port, persistent: true };
+        } catch (error) { await opened.close().catch(() => {}); throw error; }
+      }
       const started = await chromium.launch({
         headless: true, proxy: { server: outbound.url },
         // The bridge closes its own browsers on shutdown. Playwright's signal
@@ -327,7 +357,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
         ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
         // The live stream is captured at the window's real pixel density, so
         // the browser starts at the phone's density rather than emulating it.
-        args: [`--force-device-scale-factor=${viewport?.scale ?? 1}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+        args,
       });
       try {
         // Sized to the phone that will approve the request, so the website lays
@@ -351,7 +381,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
           catch { await new Promise<void>(resolve => { setTimeout(resolve, 100); }); }
         }
         if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await started.close(); return undefined; }
-        return { started, opened, first, port };
+        return { started, opened, first, port, persistent: false };
       } catch (error) { await started.close().catch(() => {}); throw error; }
     };
     if (!owned) try {
@@ -361,6 +391,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
       browser = launched.started; context = launched.opened; page = launched.first;
       cdpUrl = `http://127.0.0.1:${launched.port}`;
       owned = true;
+      persistentContext = launched.persistent;
     } catch (error) { await proxy.close(); throw error; }
   }
   const listeners: Array<() => void> = [];
@@ -495,8 +526,8 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
       // detached must not hold up shutdown.
       await Promise.race([pageControls?.clear(), new Promise<void>(resolve => { setTimeout(resolve, 2000).unref(); })]);
       // Closing a connected Playwright browser disconnects; it does not terminate the agent's browser.
-      if (owned && !chrome) await context.close().catch(() => {});
-      await browser.close().catch(() => {});
+      if (owned && (!chrome || persistentContext)) await context.close().catch(() => {});
+      await browser?.close().catch(() => {});
       // Ends the Chrome window and deletes its temporary profile and cookies.
       await chrome?.close();
       // Disconnect first so a busy renderer cannot leave monitor setup queued
@@ -655,7 +686,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
     cdpUrl,
     get pageUrl() { selectActivePage(); return page.url(); },
     frame: () => capture(62, true),
-    still: () => capture(80, false),
+    still: () => capture(82, false),
     async stream(listener) {
       if (streaming || closed) throw new Error('This browser cannot be streamed right now.');
       let stopped = false;
@@ -684,8 +715,9 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
         })(); };
         current = { page: target, session, received };
         session.on('Page.screencastFrame', received);
-        // Caps keep a large desktop view from sending more pixels than a phone link carries well.
-        await session.send('Page.startScreencast', { format: 'jpeg', quality: 60, maxWidth: 1600, maxHeight: 2400, everyNthFrame: 1 });
+        // Adaptive moving-frame quality (q=42) cuts scroll-burst bandwidth while
+        // preserving exact device-pixel dimensions; `still()` restores q=82 once quiet.
+        await session.send('Page.startScreencast', { format: 'jpeg', quality: 42, maxWidth: 1600, maxHeight: 2400, everyNthFrame: 1 });
       };
       // Registered first: a window that opens while the stream starts is followed too.
       let work: Promise<void> = Promise.resolve();
@@ -892,6 +924,33 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
       }
       selectActivePage();
       if (closed || page.isClosed()) throw new Error('This browser page is closed.');
+    },
+    async saveProfile(targetDir, origin, expiresAtMs) {
+      if (closed || !owned) return;
+      const cookies = await context.cookies([origin]).catch(() => []);
+      if (!cookies.length) return;
+      const fallbackExpires = expiresAtMs ? Math.floor(expiresAtMs / 1000) : Math.floor(Date.now() / 1000) + 86_400;
+      const normalized = cookies.map(cookie => ({
+        ...cookie,
+        // Persist session-only cookies only up to the profile's bounded expiry.
+        expires: cookie.expires === -1 ? fallbackExpires : Math.min(cookie.expires, fallbackExpires),
+      }));
+      if (profileDir === targetDir && persistentContext) {
+        // Re-write session cookies with bounded expiry directly on the active persistent context.
+        await context.addCookies(normalized).catch(() => {});
+        return;
+      }
+      const seed = await chromium.launchPersistentContext(targetDir, {
+        headless: true,
+        handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+        acceptDownloads: false, serviceWorkers: 'block',
+        ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
+      });
+      try {
+        await seed.addCookies(normalized);
+      } finally {
+        await seed.close().catch(() => {});
+      }
     },
     close: closeSession,
   };
