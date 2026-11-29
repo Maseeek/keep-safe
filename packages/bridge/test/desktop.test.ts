@@ -144,7 +144,12 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools)('signing i
     // Chrome's window is at least 500 wide, with its own address bar in the picture.
     expect(frames[0]).toMatchObject({ width: 500, height: 720, addressInView: true });
     expect(frames[0].gestures).toBeUndefined();
-    const jpeg = Buffer.from(frames[0].data, 'base64'); expect(jpeg.readUInt16BE(jpeg.indexOf(Buffer.from([0xff, 0xc0])) + 7)).toBe(1000);
+    // Moving frames are scaled to at most 750 pixels across. The still is the full 2x picture.
+    const across = (data: string) => { const jpeg = Buffer.from(data, 'base64'); return jpeg.readUInt16BE(jpeg.indexOf(Buffer.from([0xff, 0xc0])) + 7); };
+    expect(across(frames[0].data)).toBe(750);
+    const still = await session.still!();
+    expect(still).toMatchObject({ width: 500, height: 720 });
+    expect(across(still!.data)).toBe(1000);
     await pause(2500);
     // The page starts below Chrome's tab strip and toolbar.
     await session.input({ type: 'click', x: 250, y: 140 });
