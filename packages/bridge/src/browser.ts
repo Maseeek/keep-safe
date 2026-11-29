@@ -637,14 +637,21 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport }: Parameters
       const finish = (work: () => void) => { if (settled) return; settled = true; clearTimeout(again); clearTimeout(limit); work(); };
       const ask = () => {
         session.send('Page.captureScreenshot', { format: 'jpeg', quality, optimizeForSpeed }).then(result => finish(() => resolve(result)), error => {
-          // Chromium says this when the page has nothing painted yet, such as just after opening.
-          if (!settled && /Unable to capture screenshot/.test(String((error as Error | null)?.message))) setTimeout(() => { if (!settled) ask(); }, 100);
+          // Chromium says the first when the page has nothing painted yet, such as just after
+          // opening, and the second while one page replaces another. Neither ends the view.
+          if (!settled && /Unable to capture screenshot|Not attached to an active page/.test(String((error as Error | null)?.message))) setTimeout(() => { if (!settled) ask(); }, 100);
           else finish(() => reject(error));
         });
       };
       const again = setTimeout(ask, 1200);
       const limit = setTimeout(() => finish(() => reject(new Error('The browser did not produce an image.'))), 5000);
       ask();
+    }).catch((error: unknown) => {
+      // A window that closed or gave way during the capture is a change of
+      // page, and the next capture shows the new one. The view has not failed.
+      selectActivePage();
+      if (!closed && !page.isClosed() && (target !== page || target.url() !== source || generation !== documentGeneration || popups !== popupGeneration)) throw new BrowserFrameChangedError();
+      throw error;
     });
     const shown = chrome ? { ...size } : target.viewportSize() ?? await target.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
     selectActivePage();

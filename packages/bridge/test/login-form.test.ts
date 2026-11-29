@@ -140,7 +140,7 @@ function connectOwner(bridgeUrl: string) {
     new Promise<T>((resolve, reject) => {
       const existing = received.find(predicate);
       if (existing) { resolve(existing); return; }
-      const timer = setTimeout(() => { listeners.delete(onMessage); reject(new Error('Timed out waiting for socket message.')); }, timeoutMs);
+      const timer = setTimeout(() => { listeners.delete(onMessage); reject(new Error(`Timed out waiting for socket message. Received: ${received.filter(m => m.type !== 'frame').map(m => m.type + ('state' in m ? `:${m.state.stage}[${m.state.fields.map(f => f.kind)}]` : '')).join(' ')}`)); }, timeoutMs);
       const onMessage = (message: ServerMessage) => {
         if (!predicate(message)) return;
         clearTimeout(timer);
@@ -190,6 +190,14 @@ describe('guided form-first sign-in over bridge WebSocket', () => {
     const refused = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-result' }> => m.type === 'form-result' && m.submitId === badSubmitId);
     expect(refused.ok).toBe(false);
     expect(refused.message).toContain('address changed');
+    expect(fixture.trusted.step1).toBe(false);
+
+    // So must a submission that does not say which site its owner was shown.
+    const blindSubmitId = '55555555-5555-4555-8555-555555555555';
+    owner.send({ type: 'form-submit', submitId: blindSubmitId, values: [{ kind: 'email', value: 'user@example.invalid' }, { kind: 'password', value: 'synthetic-pass' }] });
+    const blind = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-result' }> => m.type === 'form-result' && m.submitId === blindSubmitId);
+    expect(blind).toMatchObject({ ok: false, state: { origin: fixture.origin } });
+    expect(blind.message).toContain('Nothing was typed');
     expect(fixture.trusted.step1).toBe(false);
 
     // Submit both email and password together: bridge automatically completes Step 1 -> Step 2 and stops at OTP!

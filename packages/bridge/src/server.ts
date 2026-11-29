@@ -211,7 +211,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: '0.9.1', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: '0.9.2', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -660,7 +660,12 @@ export async function createBridge(options: BridgeOptions) {
       if (!entry.browser.submitForm) throw new Error('This browser does not support guided form sign-in.');
       const submitId = message.submitId;
       const expectedOrigin = message.expectedOrigin;
-      operation = entry.browser.submitForm(values, expectedOrigin).then(result => {
+      const browser = entry.browser;
+      // Nothing is typed unless the phone says which site its owner was shown.
+      // Older phone pages left it out for a Chrome window.
+      operation = (expectedOrigin ? browser.submitForm!(values, expectedOrigin)
+        : Promise.resolve(browser.inspectForm?.() ?? { stage: 'browser' as const, origin: '', fields: [] }).then(state => ({ ok: false, message: 'Nothing was typed, because this page did not say which website it is for. Reload Keep Safe on your phone and try again.', state }))
+      ).then(result => {
         if (!active(entry, client)) return;
         client.lastFormState = JSON.stringify(result.state);
         client.lastFormUrl = entry.browser?.pageUrl;

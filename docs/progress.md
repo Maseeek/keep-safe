@@ -713,3 +713,14 @@ Follow-up from the owner's live Pixel 7 test of `0.9.0` (which surfaced three is
 
 Not verified: physical Pixel 7 re-test of the `0.9.1` dock, desktop Form-First submission, and tap-to-keyboard focus fix.
 
+## The site a guided sign-in types into, and CI, 29 November 2026 (0.9.2)
+
+Found while answering a status question: in desktop sign-in, `submitForm` ignored `expectedOrigin`, the phone did not send one for a Chrome window, and the form named the site from the request. Reproduced in real Chrome with two local servers before the fix: a page that redirected to another site received the username and password.
+
+- `FocusWatch.target` reads the focused field's site from Chrome's accessibility tree (see architecture.md). `packages/bridge/test/desktop-site.test.ts` covers one-step and two-step sign-in, a redirect, a second step on another site, another site's frame, another site's window, a page that leaves half way through a password, and a missing expected site. Each attack test checks that the other site received nothing.
+- `tests/form-site-ui.test.ts` covers the phone: waiting, the other-site warning, what is sent, the refusal reason and an older bridge.
+- CI had failed on every run since the billing lock ended. Causes found: a capture during a page change (`Not attached to an active page`) took control from the phone, a product defect with a regression test in `gestures.test.ts`; a test that read a counter before the page's own request had arrived; and six workers on four cores. No deadline was raised.
+- Real-Chrome runs: `desktop`, `desktop-typing`, `desktop-site` and `desktop-sign-in-ui` passed together once, 15 tests, on the new code. A later run on the same desktop, with another agent's tests running, failed two: an `@` arrived as `"`, and one page recorded nothing. Not explained yet. The likely cause to check is Xephyr switching keyboard layout while the bridge keeps the one it read at the start.
+- `login-form.test.ts` and `form-first-ui.test.ts` are written for the bundled browser and do not apply with `KEEP_SAFE_BROWSER=chrome`.
+
+Not verified: any of this on the owner's phone, or on a real website.

@@ -1,5 +1,17 @@
 # Change history
 
+## 29 November 2026
+
+### The Sign-in form types only into the site it names (0.9.2)
+
+- Security fix. In a Chrome window (desktop sign-in), 0.9.0 and 0.9.1 showed the site the agent asked for and typed into whatever page was open, so a redirect, another site's frame or a popup could receive the username and password. The bridge now reads the real address from Chrome's accessibility tree, the phone shows it and sends it back, and nothing is typed unless the focused field is on that site. It is checked again before every character.
+- The form warns when the page is not the site the agent asked for, and waits with **Waiting for the website…** until the site is known. If it cannot be known, the live browser is used.
+- The bridge refuses a form submission that does not say which site it is for, in every kind of browser.
+- A refused sign-in now shows its reason. It was cleared as soon as the page's site changed.
+- A capture that met a page change (`Not attached to an active page`) no longer takes control away from the phone in the middle of a sign-in.
+- Page controls inspection of many frames is about a quarter faster, with the same checks.
+- Tests run two cores to a worker, so GitHub's four-core runners no longer start six browsers at once.
+
 ## 25 November 2026
 
 ### Minimal mobile browser dock, desktop Form-First, and Android tap keyboard fix (0.9.1)

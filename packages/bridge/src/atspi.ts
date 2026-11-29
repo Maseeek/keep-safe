@@ -228,9 +228,12 @@ export async function connectDBus(socketPath: string, timeoutMs = 3000): Promise
 
 /** AT-SPI's EDITABLE state, bit 7 of the first state word. */
 const editableBit = 1 << 7;
+/** FOCUSED, bit 12, and ACTIVE, bit 1: the window that takes the keyboard. */
+const focusedBit = 1 << 12;
+const activeBit = 1 << 1;
 /** A Collection rule that matches objects in the FOCUSED state (bit 12):
  * states, match all; no attributes, roles or interfaces; not inverted. */
-const focusedRule = [[1 << 12, 0], 1, [], 1, [], 1, [], 1, false];
+const focusedRule = [[focusedBit, 0], 1, [], 1, [], 1, [], 1, false];
 const kinds: Record<string, EditableKind> = { password: 'password', email: 'email', tel: 'tel', url: 'url', search: 'search', number: 'numeric' };
 
 /** What a focused accessible object means for the phone keyboard. Reads the
@@ -239,6 +242,23 @@ export function focusFrom(role: string, attributes: Record<string, string>, stat
   if (!((states[0] ?? 0) & editableBit)) return { editable: false };
   if (role === 'password text') return { editable: true, kind: 'password' };
   return { editable: true, kind: kinds[attributes['text-input-type'] ?? ''] ?? 'text' };
+}
+
+/** The field the keyboard types into now, and the website it belongs to. */
+export interface FocusTarget {
+  state: FocusState;
+  /** Scheme, host and port shared by every document from the field up to its
+   * window. Empty when they differ or any has no web address, as in another
+   * site's frame, Chrome's own address bar or an error page. */
+  origin: string;
+  /** Whether the same field still has focus, in the same window and on the
+   * same pages. Cheap enough to ask before each key press. */
+  holds(): Promise<boolean>;
+}
+
+/** The web origin of an address, or empty for anything that is not a website. */
+export function webOrigin(address: unknown): string {
+  try { const url = new URL(String(address)); return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : ''; } catch { return ''; }
 }
 
 export interface FocusWatch {
@@ -253,6 +273,9 @@ export interface FocusWatch {
   after<T>(action: () => Promise<T>, settleMs?: number): Promise<FocusState | undefined>;
   /** Returns the currently focused control's editable kind without performing an action. */
   current(): Promise<FocusState | undefined>;
+  /** Asks Chrome, never memory, which field the keyboard types into and on
+   * which website. Undefined when that cannot be told for certain. */
+  target(timeoutMs?: number): Promise<FocusTarget | undefined>;
   /** Subscribes to focus changes as Chrome reports them (e.g. autofocus after page load). */
   onChange(listener: (state: FocusState) => void): () => void;
   close(): Promise<void>;
@@ -260,7 +283,8 @@ export interface FocusWatch {
 
 /** Starts a private accessibility bus inside the profile folder. Only this
  * computer user can connect to it, it starts no other programs, and the
- * bridge subscribes to one event: which object has focus. Chrome sends
+ * bridge subscribes to one event: which object has focus. It also reads the
+ * address of the page that object is on. Chrome sends
  * other accessibility events on it too, including text changes, which nothing
  * subscribes to, reads or keeps. */
 export async function startFocusWatch(tools: AccessibilityTools, folder: string, env: NodeJS.ProcessEnv): Promise<FocusWatch | undefined> {
@@ -342,6 +366,57 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
       }
       return found ? describe(...found) : undefined;
     };
+    const property = async (sender: string, path: string, name: string) =>
+      (await bridge.call(sender, path, 'org.freedesktop.DBus.Properties', 'Get', 'ss', ['org.a11y.atspi.Accessible', name]))[0];
+    const statesOf = async (sender: string, path: string) => (await bridge.call(sender, path, 'org.a11y.atspi.Accessible', 'GetState'))[0] as number[];
+    const addressOf = async (sender: string, path: string) => (await bridge.call(sender, path, 'org.a11y.atspi.Document', 'GetAttributeValue', 's', ['URI']))[0] as string;
+    /** Walks from a focused object up to its window. Chrome names a page's
+     * root "document web"; no page content can give itself that role. */
+    const climb = async (sender: string, path: string) => {
+      const ancestors: string[] = []; const documents: Array<{ path: string; address: string }> = [];
+      let at = path;
+      for (let depth = 0; depth < 250; depth++) {
+        const [[role], parent] = await Promise.all([bridge.call(sender, at, 'org.a11y.atspi.Accessible', 'GetRoleName'), property(sender, at, 'Parent')]);
+        if (role === 'document web') documents.push({ path: at, address: await addressOf(sender, at) });
+        const [, above] = parent as [string, string];
+        // The window is the last object before the application itself.
+        if (above === '/org/a11y/atspi/accessible/root') return { ancestors, documents, window: at };
+        if (!above || above.endsWith('/null')) return undefined;
+        ancestors.push(above); at = above;
+      }
+      return undefined;
+    };
+    const findTarget = async (): Promise<FocusTarget | undefined> => {
+      const [apps] = await bridge.call('org.a11y.atspi.Registry', '/org/a11y/atspi/accessible/root', 'org.a11y.atspi.Accessible', 'GetChildren') as [Array<[string, string]>];
+      const limit = 16;
+      const found: Array<{ sender: string; path: string } & NonNullable<Awaited<ReturnType<typeof climb>>>> = [];
+      for (const [app, root] of apps) {
+        const [matches] = await bridge.call(app, root, 'org.a11y.atspi.Collection', 'GetMatches', '(aiia{ss}iaiiasib)uib', [focusedRule, 1, limit, true]) as [Array<[string, string]>];
+        if (matches.length >= limit) return undefined;
+        for (const [sender, path] of matches) {
+          const place = await climb(sender, path);
+          if (!place) return undefined;
+          // Every window remembers its own focused field. Only the active one takes keys.
+          if ((await statesOf(sender, place.window))[0] & activeBit) found.push({ sender, path, ...place });
+        }
+      }
+      const inner = found.at(-1);
+      // Two unrelated focused objects: which one takes keys is not certain.
+      if (!inner || found.some(item => item !== inner && (item.sender !== inner.sender || !inner.ancestors.includes(item.path)))) return undefined;
+      const state = await describe(inner.sender, inner.path);
+      const origins = new Set(inner.documents.map(item => webOrigin(item.address)));
+      const { sender, path, window, documents } = inner;
+      return {
+        state,
+        origin: origins.size === 1 ? [...origins][0] : '',
+        async holds() {
+          try {
+            const [field, frame, ...addresses] = await Promise.all([statesOf(sender, path), statesOf(sender, window), ...documents.map(item => addressOf(sender, item.path))]);
+            return !!(field[0] & focusedBit) && !!(frame[0] & activeBit) && documents.every((item, index) => item.address === addresses[index]);
+          } catch { return false; } // The page went away.
+        },
+      };
+    };
     /** One question to Chrome at a time: a slow walk of a huge page is
      * shared by the taps that wait on it instead of stacking up. */
     let asking: Promise<FocusState | undefined> | undefined;
@@ -407,6 +482,11 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
         if (!now) return current;
         if (moves === start) current = now;
         return now;
+      },
+      async target(timeoutMs = 2000) {
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try { return await Promise.race([findTarget().catch(() => undefined), new Promise<undefined>(resolve => { deadline = setTimeout(() => resolve(undefined), timeoutMs); deadline.unref(); })]); }
+        finally { clearTimeout(deadline); }
       },
       onChange(listener) { changeListeners.add(listener); return () => { changeListeners.delete(listener); }; },
       close,

@@ -323,8 +323,10 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     }
   }
 
-  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean): Promise<boolean> {
+  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, expectedOrigin: string): Promise<boolean> {
     try {
+      // An earlier field on this form may have taken the page elsewhere.
+      if (originOf(page.url()) !== expectedOrigin) return false;
       // Verify password values ONLY land in an actual type="password" input.
       if (isPassword) {
         const valid = await element.evaluate(el => el instanceof HTMLInputElement && el.type === 'password' && !el.disabled && !el.readOnly).catch(() => false);
@@ -378,7 +380,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     const { page, scan } = await scanActive();
     if (!scan || page.isClosed()) return { filledKinds: new Set(), submitted: false };
     try {
-      if (expectedOrigin && scan.origin !== expectedOrigin) {
+      if (!expectedOrigin || scan.origin !== expectedOrigin) {
         return { filledKinds: new Set(), submitted: false, mismatch: true, state: toFormState(scan, page.url()) };
       }
       const filledKinds = new Set<FormFieldKind>();
@@ -396,7 +398,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         if (!candidate) continue;
         const el = scan.elements[field.index];
         if (!el) continue;
-        const ok = await clickAndType(page, el, candidate.value, field.kind === 'password');
+        const ok = await clickAndType(page, el, candidate.value, field.kind === 'password', scan.origin);
         if (ok) {
           filledKinds.add(field.kind);
           filledKinds.add(candidate.kind);
@@ -430,7 +432,8 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     const pendingPassword = values.find(item => item.kind === 'password' && item.value.length > 0);
     if (pendingPassword && !first.filledKinds.has('password')) {
       const step2State = first.state ?? await inspect();
-      if (step2State.stage === 'credentials' && step2State.fields.some(f => f.kind === 'password') && (!expectedOrigin || step2State.origin === expectedOrigin)) {
+      if (step2State.stage === 'credentials' && step2State.fields.some(f => f.kind === 'password')) {
+        if (step2State.origin !== expectedOrigin) return { ok: false, message: 'The website address changed before entering your password. Check the live browser.', state: step2State };
         const second = await fillStep([pendingPassword], expectedOrigin);
         if (second.mismatch) {
           return { ok: false, message: 'The website address changed before entering your password. Check the live browser.', state: second.state ?? await inspect() };

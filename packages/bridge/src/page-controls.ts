@@ -366,11 +366,15 @@ export function createPageControls(activePage: () => Page) {
     let child = owner;
     for (let depth = 0; depth <= 4; depth++) {
       if (Date.now() > deadline || child.frame.isDetached() || child.frame.url() !== child.url) return false;
-      if (!await securityOrigin(child)) return false;
-      if (!child.parent) return child.frame === page.mainFrame() && child.url === url && !child.frame.parentFrame();
-      const parent = child.parent;
-      if (child.frame.parentFrame() !== parent.frame || !child.element || await child.element.contentFrame() !== child.frame) return false;
-      if (await parent.runner.evaluate((run, args) => run(args), { operation: active ? 'frame-active' as const : 'frame-check' as const, element: child.element, deadline }) !== true) return false;
+      if (!child.parent) return await securityOrigin(child) && child.frame === page.mainFrame() && child.url === url && !child.frame.parentFrame();
+      const parent = child.parent; const element = child.element;
+      if (child.frame.parentFrame() !== parent.frame || !element) return false;
+      // Independent questions, asked together. Every answer still has to hold.
+      const [secure, content, attached] = await Promise.all([
+        securityOrigin(child), element.contentFrame(),
+        parent.runner.evaluate((run, args) => run(args), { operation: active ? 'frame-active' as const : 'frame-check' as const, element, deadline }),
+      ]);
+      if (!secure || content !== child.frame || attached !== true) return false;
       child = parent;
     }
     return false;
@@ -443,7 +447,7 @@ export function createPageControls(activePage: () => Page) {
               pending.push({ frame: child, parent: owner, depth: item.depth + 1 });
             }
           }
-          for (const owner of frames) if (!await frameChain(owner, page, url, deadline)) throw new Error('The embedded page changed.');
+          if (!(await Promise.all(frames.map(owner => frameChain(owner, page, url, deadline)))).every(Boolean)) throw new Error('The embedded page changed.');
           await barrier(guards);
           if (!valid() || Date.now() > deadline) throw new Error('The page changed. Refresh the controls.');
           const snapshot: Snapshot = { id: randomUUID(), page, url, origin, frames, guards, targets: retained, inFlight: 0, retired: false };
