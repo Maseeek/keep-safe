@@ -79,7 +79,7 @@ After a tap, Tab, Enter or a page-control focus, the bridge reads the type of th
 
 ## Why the browser stays local
 
-The additional spending cap is £0. A local browser avoids paid always-on browser compute and keeps website sessions on the user's computer. Vercel serves the frontend while the bridge owns the persistent interactive connection. See [Vercel function limits](https://vercel.com/docs/functions/limitations).
+Keeping the browser local avoids always-on cloud browser compute and keeps website sessions and cookies on the user's computer. Vercel serves the static frontend while the local bridge owns the persistent interactive connection. See [Vercel function limits](https://vercel.com/docs/functions/limitations).
 
 Remote access requires the computer to remain awake and a secure route to the bridge. A user-controlled HTTPS tunnel or private network can provide this. Cloudflare's [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) are an evaluation option with availability and concurrency limits. They are not a production service-level guarantee. `keep-safe setup` opens the tunnel as its default route, says so, and `keep-safe status` shows the address. `--route tailscale` and `--route local` avoid it.
 

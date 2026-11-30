@@ -20,7 +20,7 @@ Keep Safe opens a free [Cloudflare quick tunnel](https://developers.cloudflare.c
 
 - The first run fetches Cloudflare's `cloudflared` program (20 to 55 MB depending on the system) into `~/.keep-safe/bin`. The release is pinned and checked against its published SHA-256 before it runs. A `cloudflared` already on your PATH is used instead.
 - The address is a random name such as `https://four-random-words.trycloudflare.com`. It is public, but it only answers a paired phone's key or a valid one-time code.
-- Traffic is HTTPS between the phone and Cloudflare, and travels on through Cloudflare's tunnel to your computer. Cloudflare carries it and could technically read it. Use Tailscale if that is not acceptable to you.
+- Traffic is HTTPS between the phone and Cloudflare, and travels on through Cloudflare's tunnel to your computer. Post-auth WebSocket traffic (live control messages, typed credentials, and binary frames) is end-to-end encrypted (`P-256 ECDH` + `AES-256-GCM`) between your phone and local bridge, while HTTP metadata still traverses Cloudflare's TLS termination. Use Tailscale if you prefer keeping all traffic inside a private network.
 - The phone uses the hosted app at `keep-safe-eight.vercel.app`, so it can be installed to the Home Screen and can receive notifications.
 
 **When the address changes.** The tunnel keeps running when Keep Safe restarts or updates, so the address stays the same. It changes when the computer restarts or the tunnel ends. Keep Safe then opens a new tunnel by itself. A paired phone follows in one of two ways:

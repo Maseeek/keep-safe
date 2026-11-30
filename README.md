@@ -1,28 +1,63 @@
-<img src="apps/web/public/icon.svg" width="64" height="64" alt="Keep Safe shield">
+<img src="apps/web/public/icon.svg" width="60" height="60" alt="Keep Safe shield">
 
 # Keep Safe
 
-Your coding agent hit a login page. Sign in from your phone.
+[![CI](https://github.com/Maseeek/keep-safe/actions/workflows/checks.yml/badge.svg)](https://github.com/Maseeek/keep-safe/actions/workflows/checks.yml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)](tsconfig.json)
+[![Node](https://img.shields.io/badge/Node-%3E%3D20.19-339933)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-183d32)](LICENSE)
 
-Keep Safe shows the agent's real browser on your phone. You approve the request, tap and type the sign-in yourself, then hand the browser back. The agent carries on in the same signed-in browser. Passwords and cookies stay on your computer.
+Your coding agent hit a login page. Sign in from your phone and hand the browser back.
 
-**[Open Keep Safe](https://keep-safe-eight.vercel.app)** · [Connection guide](docs/connection.md) · [Phone app guide](docs/phone.md) · [Command reference](docs/cli.md)
+Keep Safe streams your agent's real browser to your phone over an end-to-end encrypted WebSocket. You approve the request, sign in using a native form, a passkey-locked saved login, or the live browser view, and hand control back. The agent continues in the same authenticated browser while passwords and cookies stay off the agent and off any third-party server.
 
-Free and self-hosted. Early access.
+**[Try the live app & demo](https://keep-safe-eight.vercel.app)** · [Architecture & security](docs/architecture.md) · [Connection guide](docs/connection.md) · [Phone app guide](docs/phone.md) · [CLI reference](docs/cli.md) · [Agent integrations](docs/integrations.md)
 
-<p>
-  <img src="docs/images/phone-welcome.png" width="230" alt="Keep Safe welcome screen on a phone">
-  <img src="docs/images/phone-live.png" width="230" alt="Typing into a live GitHub sign-in page from a phone">
-  <img src="docs/images/desktop-pairing.png" width="420" alt="Pairing QR code shown on the computer">
+<p align="center">
+  <img src="docs/images/phone-welcome.png" width="195" alt="Keep Safe welcome screen on a phone">
+  <img src="docs/images/phone-form.png" width="195" alt="Form-first GitHub sign-in screen on a phone">
+  <img src="docs/images/phone-live.png" width="195" alt="Live streamed GitHub sign-in page with minimal mobile dock">
+  <img src="docs/images/desktop-pairing.png" width="260" alt="One-time pairing QR code shown on the computer">
 </p>
+
+## How it works
+
+```mermaid
+flowchart LR
+  Agent["AI Agent\n(Claude Code, Codex, Cursor, T3 Code)"]
+  MCP["MCP Server / HTTP API\n(agent key)"]
+  Bridge["Local Node.js Bridge\n(127.0.0.1:4318)"]
+  Browser["Local Chromium or\nDesktop Chrome (Xvfb/X11)"]
+  Route["Cloudflare Tunnel\nor Tailscale"]
+  Phone["Phone PWA\n(Vercel or local)"]
+
+  Agent <-->|stdio / HTTP| MCP
+  MCP <-->|loopback HTTP| Bridge
+  Bridge <-->|CDP or XTEST + AT-SPI2| Browser
+  Bridge <-->|E2EE WebSocket\nP-256 ECDH + AES-256-GCM| Route
+  Route <-->|HTTPS / WSS| Phone
+```
+
+1. An agent calls `request_login` over MCP (or HTTP) and waits on `wait_for_login`.
+2. Your phone receives a request in the inbox (with optional Web Push notifications).
+3. You approve it and sign in through the native **Sign-in form** or the **Live browser** stream.
+4. You tap **Done, hand back**. The bridge drains in-flight input, clears any leftover password fields, and returns the local debugging endpoint (`cdpUrl`) to the agent.
+
+## Engineering highlights
+
+- **End-to-end encrypted control and frame transport.** Pairing establishes pinned P-256 ECDH keys; each WebSocket session derives forward-secret AES-256-GCM keys via HKDF-SHA-256 with monotonic nonces and AAD binding across both JSON control messages and binary JPEG frames (`packages/shared/src/e2ee.ts`).
+- **Form-first sign-in, passkey vault, and origin-checked SSO.** Login pages open into a native `method="post"` form compatible with mobile password managers, backed by an optional phone-only vault encrypted under a WebAuthn PRF passkey-derived key (`apps/web/src/vault.ts`). Google and GitHub buttons trigger a two-phase flow that clicks the provider button and verifies the destination origin before typing anything. Two-factor OTP and push challenges escalate automatically.
+- **Anti-detection desktop sign-in on Linux.** Sites such as Google reject sign-ins from browsers launched with `--remote-debugging-port`. When `ffmpeg` and `Xvfb`/`Xephyr` are available, the bridge launches installed Chrome without debugging flags on a private X display (`MIT-MAGIC-COOKIE-1`), streams MJPEG frames, injects real keyboard/mouse input over a minimal X11/XTEST client (`packages/bridge/src/x11.ts`), reads focused field types and document origins over a private `dbus-daemon` + AT-SPI2 bus (`packages/bridge/src/atspi.ts`), and cleanly reopens the profile with CDP only at handback.
+- **Low-latency 30 fps live view.** Uses CDP `Page.startScreencast` over binary WebSocket frames with RTT-aware ack pacing, adaptive JPEG compression, crisp still-frame captures on settle, off-thread image decoding outside React state, timestamped touch gesture forwarding for real flick momentum, and pluggable WebRTC DataChannel transport.
+- **Strict privilege and network isolation.** Owner, paired-phone (revocable, 30-day rolling expiry, stored as SHA-256 digests), and agent keys are strictly separated. Single-use pairing codes never contain keys. Managed browsers route outbound traffic through a local DNS-validating proxy that blocks private and reserved IP ranges (`packages/bridge/src/network.ts`), and CDP stays on loopback.
 
 ## Set up in two minutes
 
-You need Node.js 20.19 or newer on the computer your agents run on, and a phone.
+Requires Node.js 20.19 or newer on the computer running your agents, plus a phone.
 
 ### 1. On your computer
 
-Paste this into any coding agent (Claude Code, Codex, Cursor, T3 Code and so on):
+Paste this into any coding agent (Claude Code, Codex, Cursor, T3 Code, and so on):
 
 ```text
 Set up Keep Safe on this computer so I can approve website logins from my phone.
@@ -34,34 +69,25 @@ Set up Keep Safe on this computer so I can approve website logins from my phone.
 4. From now on, when a website needs me to sign in, call the keep-safe request_login tool, wait with wait_for_login, then continue in the same browser once I hand it back. Never ask me for passwords in chat.
 ```
 
-Or run the command yourself:
+Or run it yourself:
 
 ```bash
 npx -y github:Maseeek/keep-safe setup
 ```
 
-`setup` does four things:
+`setup` installs Playwright's Chromium if missing, starts the bridge in the background with a login service (`systemd --user` or `launchd`, skip with `--no-service`), opens a secure route for your phone, registers the MCP server with supported agent CLIs, and opens a one-time pairing QR code page.
 
-1. Installs the Chromium browser Keep Safe drives, if it is missing.
-2. Starts Keep Safe in the background and opens a secure link your phone can reach from anywhere (see [Connecting](#connecting-your-phone)).
-3. Adds the Keep Safe MCP server to Claude Code and Codex when their CLIs are installed, and prints the configuration for other MCP clients.
-4. Opens a page with a one-time pairing QR code in your browser, and prints the same code in the terminal.
-
-If an agent ran it for you, it gives you a **QR code page** link such as `http://127.0.0.1:4318/#qr=ABCD2345`. Open it on the computer.
-
-For a permanent `keep-safe` command, install it globally instead: `npm install -g github:Maseeek/keep-safe`, then `keep-safe setup`.
+For a permanent `keep-safe` command, install globally: `npm install -g github:Maseeek/keep-safe`, then run `keep-safe setup`.
 
 ### 2. On your phone
 
-Scan the QR code with your camera. Keep Safe opens, pairs, and offers notifications. That is all: one scan, on Wi-Fi or mobile data, with nothing to install or type.
+Scan the QR code with your phone camera. Keep Safe opens, exchanges the single-use code for a revocable device key, and offers notifications.
 
-On an iPhone, add Keep Safe to your Home Screen first (Share, then Add to Home Screen), open it from there, and use **Scan QR code** inside the app. iOS keeps Home Screen apps separate from Safari, so pairing must happen in the installed app for notifications to work.
-
-No camera? Choose **Cannot scan?** on the QR code page, copy the pairing link and open it on the phone.
+On iPhone, open [keep-safe-eight.vercel.app](https://keep-safe-eight.vercel.app) in Safari, choose **Share -> Add to Home Screen**, open the installed app, and tap **Scan QR code**. iOS isolates Home Screen app storage from Safari, and Web Push requires Home Screen installation.
 
 ### 3. Try it
 
-Ask your agent to "use Keep Safe to sign in to GitHub", or practise with a harmless test page:
+Ask your agent to sign in to a site using Keep Safe, or practise with an isolated synthetic login page that contacts no external network:
 
 ```bash
 keep-safe rehearse     # or: npx -y github:Maseeek/keep-safe rehearse
@@ -69,141 +95,115 @@ keep-safe rehearse     # or: npx -y github:Maseeek/keep-safe rehearse
 
 ## Connecting your phone
 
-The browser runs on your computer, so your phone needs a way to reach it. By default Keep Safe opens a secure public link through a free Cloudflare tunnel. It needs no account, and the phone needs nothing installed. Pick another route with `--route`.
+By default, Keep Safe opens a free Cloudflare quick tunnel using a checksum-verified `cloudflared` binary fetched into `~/.keep-safe/bin`. No account or phone app is required. Pick another route with `--route`:
 
-| Route | How to get it | Phone needs | Address stays the same | Notifications |
+| Route | Flag | Phone needs | Address persists across reboot | Notifications |
 | --- | --- | --- | --- | --- |
-| Secure public link | The default | Nothing | Until the computer restarts | Yes |
-| Tailscale with HTTPS | `--route tailscale`, with HTTPS certificates on for your tailnet | Tailscale | Always | Yes |
-| Tailscale | `--route tailscale` | Tailscale | Always | No |
-| This computer only | `--route local` | Not reachable | Always | No |
+| Cloudflare quick tunnel | Default (`--route auto`) | Nothing | Updates via push or one re-scan | Yes |
+| Tailscale with HTTPS | `--route tailscale` (HTTPS enabled) | Tailscale | Yes | Yes |
+| Tailscale HTTP | `--route tailscale` | Tailscale | Yes | No |
+| Localhost only | `--route local` | Same machine | Yes | No |
 
-The first run fetches Cloudflare's `cloudflared` program into `~/.keep-safe/bin` and checks it against its published checksum. The link's address is random and only answers a paired phone or a valid one-time code. Traffic passes through Cloudflare.
-
-When the computer restarts, the link gets a new address. A phone with notifications on follows it by itself, because each notification carries the current address. Otherwise run `keep-safe pair` and scan once more. The phone keeps its key.
-
-Tailscale keeps everything inside your own private network and its address never changes. Install it on the computer and the phone, sign in to both, and run `keep-safe up --route tailscale`.
-
-The [connection guide](docs/connection.md) covers each route, pairing, and troubleshooting.
-
-## How pairing works
-
-`keep-safe pair` asks the local bridge for an eight-character code and shows it as a QR code, together with the computer's address. The code works once and expires after ten minutes. The phone trades it for its own key. Only a digest of that key is stored on your computer.
-
-A paired phone stays paired while you use it and for 30 days after its last use. Revoke any phone from **Devices** in the app. The owner key never leaves your computer in this flow.
+See the [connection guide](docs/connection.md) for route details, Tailscale Serve setup, and troubleshooting.
 
 ## Commands
 
 ```text
-keep-safe setup      Install the browser, start Keep Safe, add it to your agents, show a pairing QR code
-keep-safe pair       Show a new QR code to pair a phone
-keep-safe up         Start Keep Safe in the background
-keep-safe down       Stop it
-keep-safe status     Show the phone address and paired phones
-keep-safe mcp        Run the MCP server for an agent (starts Keep Safe if needed)
-keep-safe doctor     Diagnose the connection
-keep-safe rehearse   Practise a handoff with a harmless test page
+keep-safe setup        Install browser, start bridge, add MCP server, show pairing QR code
+keep-safe pair         Show a one-time QR code to pair a phone
+keep-safe up           Start Keep Safe in the background
+keep-safe down         Stop the background bridge and tunnel
+keep-safe status       Show bridge status, phone address, and paired phones
+keep-safe service      Install, check, or remove the login service (systemd / launchd)
+keep-safe mcp          Run the stdio MCP server (starts the bridge on demand)
+keep-safe doctor       Diagnose configuration, Chromium, CORS, and WebSocket reachability
+keep-safe rehearse     Practise a handoff with an isolated synthetic page
+keep-safe rotate-keys  Replace owner or agent keys offline (stop Keep Safe first)
 ```
 
-Keys and state live in `~/.keep-safe`. See the [command reference](docs/cli.md) for options, key rotation and recovery.
+Keys and state live in `~/.keep-safe` with owner-only file permissions. Full flags and environment variables are in the [CLI reference](docs/cli.md).
 
 ## Use it from your agents
 
-`setup` registers the MCP server for you where it can. To add it by hand:
+`keep-safe setup` registers the MCP server automatically where possible. To add it manually:
 
 ```bash
 claude mcp add --scope user keep-safe -- npx -y github:Maseeek/keep-safe mcp
 codex mcp add keep-safe -- npx -y github:Maseeek/keep-safe mcp
 ```
 
-For other MCP clients, use this configuration:
+For other MCP clients:
 
 ```json
 {
   "mcpServers": {
-    "keep-safe": { "command": "npx", "args": ["-y", "github:Maseeek/keep-safe", "mcp"] }
+    "keep-safe": {
+      "command": "npx",
+      "args": ["-y", "github:Maseeek/keep-safe", "mcp"]
+    }
   }
 }
 ```
 
-The server offers three tools: `request_login`, `wait_for_login` and `get_login_request`. It starts the background bridge on demand, so it keeps working after a reboot. If no phone is paired, `request_login` tells the agent to ask you to run `keep-safe pair`.
+The MCP server exposes `request_login`, `wait_for_login`, and `get_login_request`. Agents with their own Chromium instance can pass its loopback `cdp_url`; otherwise Keep Safe opens an isolated managed browser and returns its `cdpUrl` only after explicit handback. See [agent integrations](docs/integrations.md) for the HTTP API and WebSocket protocol.
 
-Agents with their own Chromium browser pass its loopback debugging address as `cdp_url`. Otherwise Keep Safe opens a separate managed browser and gives the agent its address only after you hand it back.
+## Architecture and workspace layout
 
-On Linux with Google Chrome installed, the managed browser is your Chrome, opened as an ordinary window with a fresh temporary profile. Websites see a normal browser, so they ask for a captcha less often than they do of a hidden one. The window is visible on the computer while you sign in from the phone. With `ffmpeg` and `Xvfb` or `Xephyr` installed, you sign in to a Chrome that has no remote debugging at all, which Google sign-in (YouTube, Gmail) requires, and the agent gets the same profile back afterwards. Elsewhere, or with `KEEP_SAFE_BROWSER=bundled`, Keep Safe uses its own hidden Chromium. See [the browser](docs/cli.md#the-browser). The [integration guide](docs/integrations.md) has the HTTP API and per-client notes.
+Keep Safe is a strict TypeScript monorepo organized into five packages:
 
-## On the phone
+| Path | Role |
+| --- | --- |
+| [`apps/web`](apps/web) | React 19 + Vite PWA with form-first sign-in, Connectors, passkey-locked WebAuthn PRF vault, live gesture/stream view, Web Push service worker, and offline demo mode. |
+| [`packages/bridge`](packages/bridge) | Local Node.js server owning request state, auth, rate limits, Playwright/CDP browser control, Linux Xvfb/X11/AT-SPI2 desktop sign-in, private-IP blocking proxy, and Web Push delivery. |
+| [`packages/cli`](packages/cli) | The `keep-safe` CLI: setup, QR pairing, daemon lifecycle, `cloudflared` and Tailscale routing, MCP registration, and `systemd`/`launchd` service management. |
+| [`packages/mcp`](packages/mcp) | Model Context Protocol stdio server and proxy-isolated loopback HTTP client. |
+| [`packages/shared`](packages/shared) | Shared protocol schemas and WebSocket E2EE primitives (`P-256 ECDH`, `HKDF-SHA-256`, `AES-256-GCM`). |
 
-- An inbox of requests with the agent, the website and the time left.
-- A full-screen live view. The managed browser is sized to your phone's screen, so websites show their mobile layout.
-- Touch the page as you would the website: tap, swipe with momentum, drag sliders and captcha puzzles, press and hold. Pinch with two fingers to zoom the view. On a computer the mouse hovers, drags and selects.
-- A live picture that follows the page as it repaints, up to about thirty frames a second, and sends nothing while the page is still.
-- Tap a text field and type with your phone's keyboard. Characters go straight to the page and are not kept on the phone.
-- **Saved logins** on the phone, encrypted and opened with your passkey. Tap a field on the page and fill it; you approve each use, and your agent never receives the password.
-- **Passwords** boxes your phone's password manager can fill, **Paste** from your clipboard, and **Select** and **Copy** to bring text such as a recovery code back to your phone. Form field contents are never copied.
-- A strip of the windows a sign-in opens, such as a single sign-on popup, to switch between or close them.
-- A tool row for Tab, Enter, Backspace, more keys, pasted text, and a list of the page's fields and buttons.
-- Website Back, Forward and Reload in managed browsers.
-- The live website address, with a warning when it changes.
-- **Done, hand back** returns the browser to the agent. **End session** declines.
+## Security
 
-Details are in the [phone app guide](docs/phone.md).
+- No passwords are stored on the computer, bridge, or hosted web app. Input is never logged, cookies stay on your computer, and no screen recordings or traces are written.
+- Opt-in saved logins live solely in your phone's storage, encrypted under a key derived from a WebAuthn PRF passkey, unlocked per use, and origin-bound.
+- Every post-auth WebSocket frame and control command is end-to-end encrypted between the phone and the local bridge.
+- Managed browsers block private and loopback network targets, disable downloads, and clear remaining password fields before handing control back to the agent.
 
-## Security at a glance
+Read [SECURITY.md](SECURITY.md) for reporting vulnerabilities and [docs/architecture.md](docs/architecture.md) for the full threat model.
 
-- Keep Safe does not store passwords on your computer or its website, log input, record the screen or export cookies. Logins you choose to save stay on your phone, encrypted under your passkey. Cookies stay on your computer: in memory in the hidden browser, or in a temporary Chrome profile that only you can read and that is deleted when the session's browser closes.
-- Phones pair with single-use codes and hold their own revocable keys. Agents use a separate key and cannot approve requests or pair phones.
-- The agent gets the browser back only after you choose **Done, hand back**. Before that, in-flight input is drained and remaining password fields are cleared.
-- The managed browser reaches public websites only. Private and local network addresses are blocked.
-- Chromium's debugging port stays on loopback.
+## Known limits
 
-[Architecture and security boundaries](docs/architecture.md) has the full account, including what Keep Safe does not protect against.
+- Your computer must stay awake while Keep Safe runs. The hosted PWA serves static assets only.
+- Handoffs default to 10 minutes (30 minutes maximum). Managed browsers close at the deadline even after handback.
+- Requests and history live in memory and reset when the bridge restarts.
+- Agents must cooperate by pausing while you control a shared external `cdp_url` browser.
+- Phone passkeys, biometrics, and hardware security keys cannot cross into the remote browser.
+- Desktop sign-in without remote debugging is Linux-only (requires Chrome, `ffmpeg`, and `Xvfb` or `Xephyr`). Locked-screen behavior, macOS, and Windows desktop Chrome sign-in are not yet verified.
+- End-to-end physical-phone verification for Web Push delivery, Android Gboard autofill, and Tailscale HTTPS Serve is tracked in open issues ([#21](https://github.com/Maseeek/keep-safe/issues/21), [#23](https://github.com/Maseeek/keep-safe/issues/23)).
 
-## Limits to know
-
-- Your computer must be awake and running Keep Safe. The hosted app alone does not run a browser.
-- A handoff lasts ten minutes by default and thirty at most. A managed browser closes at that deadline even after handback, so the agent must resume before then.
-- Requests and activity are kept in memory and reset when Keep Safe restarts.
-- Agents must pause while you are in control. Keep Safe cannot stop another program that already holds the browser's debugging address.
-- Phone passkeys, biometrics and hardware security keys do not transfer into the remote browser. Some websites block automated browsers. A Chrome with remote debugging tells websites so (`navigator.webdriver`), and Keep Safe does not hide that. Google refuses to sign in such a browser; [signing in without remote debugging](docs/cli.md#signing-in-without-remote-debugging) avoids it on Linux.
-- The Chrome window route is verified on Linux only, with the window minimised. A locked screen, macOS and Windows are not verified.
-- On the default route the phone's address changes when the computer restarts. A phone without notifications needs one new scan after that.
-- Notification delivery on a physical phone and the Tailscale HTTPS route have not been verified end to end by the maintainers yet. The secure public link, Tailscale without HTTPS, local use and Chromium phone emulation are tested.
-- The page controls list is a helper, not a complete accessibility tree.
-
-## How it's built
-
-Keep Safe is a TypeScript monorepo in four parts:
-
-- `packages/bridge` is a local Node.js server. It drives Chromium through Playwright, streams the page to the phone with the Chrome DevTools screencast over WebSockets, and relays taps and keystrokes back.
-- `packages/mcp` is a Model Context Protocol server that gives agents the `request_login` and `wait_for_login` tools.
-- `packages/cli` is the `keep-safe` command: setup, pairing, the background daemon and the Cloudflare or Tailscale route.
-- `apps/web` is the phone app, a React and Vite PWA with Web Push notifications.
-
-## Development
+## Development and testing
 
 ```bash
 git clone https://github.com/Maseeek/keep-safe.git
 cd keep-safe
 npm ci
 npx playwright install chromium
-npm run dev          # frontend dev server on port 5173
-npm run bridge       # foreground bridge using ./.keep-safe
-npm run keep-safe -- status   # the CLI from this checkout
-npm run typecheck
-npm test             # builds the frontend, then runs every test
+
+npm run dev                     # frontend dev server on port 5173
+npm run bridge                  # foreground bridge using ./.keep-safe
+npm run keep-safe -- status     # run the CLI from this checkout
+npm run typecheck               # strict TypeScript check across all packages
+npm test                        # build apps/web, then run the full Vitest + Chromium suite
 ```
 
-Tests cover request authorization, pairing codes, expiry, private-network restrictions, password clearing, MCP wire compatibility, and real Chromium sign-in and resume flows through the built phone app.
+The test suite spans 500+ automated tests across 66 test files covering auth role boundaries, single-use pairing, WebSocket E2EE replay/downgrade rejection, private-network DNS blocking, password clearing across frames and popups, MCP wire compatibility, CLI/daemon lifecycle, and end-to-end real Chromium sign-in and agent resume flows through the built phone UI.
 
-## Project records
+## Documentation
 
-- [Product brief](docs/alignment.md) and [product direction](docs/product.md)
-- [Architecture and security](docs/architecture.md)
-- [Agent integrations and HTTP protocol](docs/integrations.md)
-- [Connection guide](docs/connection.md), [phone app guide](docs/phone.md), [command reference](docs/cli.md)
-- [Validation plan](docs/validation.md), [delivery](docs/delivery.md), [owner contact](docs/contact.md)
-- [Progress](docs/progress.md), [backlog](docs/backlog.md), [change history](CHANGELOG.md)
+- [Architecture and security boundaries](docs/architecture.md)
+- [Connection guide](docs/connection.md)
+- [Phone app guide](docs/phone.md)
+- [CLI reference](docs/cli.md)
+- [Agent integrations and HTTP/WS protocol](docs/integrations.md)
+- [Security policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 

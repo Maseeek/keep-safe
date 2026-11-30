@@ -86,7 +86,7 @@ The output includes an explicit loopback `KEEP_SAFE_BRIDGE_URL` and an absolute 
 
 Choose your actual running bridge's settings rather than starting another bridge. After changing the MCP configuration, restart the client's MCP server process so it loads the generated URL and key-directory settings. `npm run --silent agent:config -- --help` shows the options. Generation does not read keys, create directories, or change client configuration.
 
-After replacing an agent key with the offline `rotate-keys --agent` or `--all` command, restart the bridge. A `keep-safe mcp` server reads the new key on its next call. Restart MCP servers started from `packages/mcp/src/index.ts`, which keep the old one. See [key replacement and lock recovery](../README.md#replace-owner-or-agent-keys).
+After replacing an agent key with the offline `rotate-keys --agent` or `--all` command, restart the bridge. A `keep-safe mcp` server reads the new key on its next call. Restart MCP servers started from `packages/mcp/src/index.ts`, which keep the old one. See [key replacement and lock recovery](cli.md#replace-keys).
 
 ### Codex
 

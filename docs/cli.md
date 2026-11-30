@@ -7,10 +7,10 @@ Keys and state live in `~/.keep-safe`. Change that with `--config-dir PATH` or `
 ## setup
 
 ```bash
-keep-safe setup [--route auto|tailscale|local] [--port NUMBER] [--no-agents] [--agents claude,codex] [--no-open] [--json]
+keep-safe setup [--route auto|tailscale|local] [--port NUMBER] [--no-agents] [--no-service] [--agents claude,codex] [--no-open] [--json]
 ```
 
-Installs Chromium if needed, starts Keep Safe in the background with a secure public link for the phone, registers the MCP server with agent CLIs, and shows a pairing QR code in the terminal and in a browser window. It is safe to run again: an existing bridge and existing registrations are kept.
+Installs Chromium if needed, starts Keep Safe in the background with a secure public link for the phone, registers a login background service (skip with `--no-service`), registers the MCP server with agent CLIs, and shows a pairing QR code in the terminal and in a browser window. It is safe to run again: an existing bridge and existing registrations are kept.
 
 When an agent runs `setup` for you, you cannot see its terminal. The output ends with the **QR code page** link for the agent to pass on, such as `http://127.0.0.1:4318/#qr=ABCD2345`.
 
@@ -46,7 +46,15 @@ The tunnel runs as its own process and is left running across `up --restart`, so
 
 `up` clears a lock left by a crashed bridge when the process named in the lock is gone, the lock was written on this computer, and nothing answers on the port. Any other lock is left alone.
 
-The bridge does not start at login by itself. The MCP server starts it on demand, which covers normal use. To run it at login, add `keep-safe up` to your startup items.
+## service
+
+```bash
+keep-safe service install
+keep-safe service status
+keep-safe service uninstall
+```
+
+Installs, checks, or removes a user login service (`systemd --user` on Linux, `launchd` on macOS) so the bridge runs across reboots and outside any individual agent process. `keep-safe setup` installs it automatically unless `--no-service` is passed. The MCP server also starts the bridge on demand if no service is installed.
 
 ## mcp
 
