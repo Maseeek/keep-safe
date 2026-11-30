@@ -1,6 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { BridgeClient, type AgentRequest } from './client.js';
+
+/** The release this server belongs to. */
+const { version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
 
 /** The three calls the tools need. A wrapper may restart the bridge between them. */
 export type LoginClient = Pick<BridgeClient, 'create' | 'get' | 'wait'> & Partial<Pick<BridgeClient, 'status'>>;
@@ -16,7 +20,7 @@ function result(request: AgentRequest, setup?: string) {
 }
 
 export function createMcpServer(client: LoginClient) {
-  const server = new McpServer({ name: 'keep-safe', version: '0.8.1' });
+  const server = new McpServer({ name: 'keep-safe', version });
   server.registerTool('request_login', {
     title: 'Ask the owner to sign in',
     description: 'Hand an actual Chromium website login to the owner on their phone. Pause browser input until the owner explicitly completes the handoff. Never pass passwords, cookies, or tokens in tool arguments. For an existing browser provide its loopback CDP endpoint; otherwise Keep Safe opens a separate managed browser and returns its endpoint to the agent after approval.',

@@ -259,6 +259,55 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools)('signing i
     expect(Number(await shown.evaluate(() => localStorage.getItem('scrolled')))).toBe(480);
   }, 90_000);
 
+  it('checks a saved session in the agent\'s browser when nobody is there, and gives an owner who steps in one to sign in with', async () => {
+    const site = await startRecordingSite(); cleanup.push(site.close);
+    const profileDir = await createProfile(); cleanup.push(() => removeProfile(profileDir));
+    const session = await openBrowser({ url: site.url, allowLocalUrls: true, profileDir, unattended: true }); cleanup.push(() => session.close());
+    // Loaded and readable at once. A sign-in browser can be neither, so every page looked like a login page.
+    expect(session.pageUrl).toBe(site.url);
+    expect((await session.inspectForm!()).origin).toBe(new URL(site.url).origin);
+    const agents = session.cdpUrl!;
+    expect(agents).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    await session.attend!();
+    // The agent's browser is gone, and theirs has no debugging port, as in any other sign-in.
+    expect(session.cdpUrl).toBeUndefined();
+    await expect(fetch(`${agents}/json/version`)).rejects.toThrow();
+    const owner = JSON.parse(await readFile(join(profileDir, 'keep-safe-owner.json'), 'utf8')) as { chrome: number; display: number };
+    expect(await readFile(`/proc/${owner.chrome}/cmdline`, 'utf8')).not.toContain('--remote-debugging');
+    expect(await session.frame()).toMatchObject({ width: 500, height: 720, addressInView: true });
+    await pause(2000);
+    await session.attend!();
+    expect(session.cdpUrl).toBeUndefined();
+    await session.prepareHandoff!();
+    expect(session.cdpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+    await session.close();
+    expect(running(owner.display)).toBe(false);
+    // A kept profile is the owner's, and stays.
+    expect(await exists(profileDir)).toBe(true);
+
+    // A website that cannot be reached opens nothing on the computer's own screen instead.
+    await expect(openBrowser({ url: 'http://127.0.0.1:9/', allowLocalUrls: true, profileDir, unattended: true })).rejects.toThrow();
+  }, 90_000);
+
+  it('gives the agent the website, not an error page, when the owner hands back before it has loaded', async () => {
+    let answer: (() => void) | undefined; let slow = true;
+    const server = createServer((_request, response) => {
+      const page = () => { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><title>Slow</title><h1>Loaded</h1>'); };
+      if (slow) answer = page; else page();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(async () => { server.closeAllConnections(); server.close(); });
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/login`;
+    const session = await openBrowser({ url, allowLocalUrls: true }); cleanup.push(() => session.close());
+    await session.frame();
+    await expect.poll(() => !!answer, { timeout: 10_000 }).toBe(true);
+    slow = false;
+    await session.prepareHandoff!();
+    expect(session.pageUrl).toBe(url);
+    const agent = await chromium.connectOverCDP(session.cdpUrl!); cleanup.push(() => agent.close());
+    expect(agent.contexts().flatMap(context => context.pages()).map(page => page.url())).toEqual([url]);
+  }, 60_000);
+
   it('goes back, forward and reloads with Chrome\'s own keys during sign-in', async () => {
     // Every time a page is shown, even from the back-forward cache, it is noted in order.
     const page = (path: string, link: string) => `<!doctype html><body style="margin:0;font:20px sans-serif">

@@ -75,6 +75,12 @@ export async function createDeviceStore(path: string | undefined, now: () => num
       const expected = createHmac('sha256', Buffer.from(device.digest, 'hex')).update(message).digest();
       return timingSafeEqual(expected, Buffer.from(proof, 'hex')) ? publicDevice(device) : undefined;
     },
+    /** The other half: shows a phone that this is the computer it paired with.
+     * Only that computer holds the digest of the phone's key. */
+    answer(id: string, message: string) {
+      const device = devices.get(id);
+      return device ? createHmac('sha256', Buffer.from(device.digest, 'hex')).update(message).digest('hex') : undefined;
+    },
     list(currentId?: string) { return [...devices.values()].filter(device => active(device.id)).map(device => ({ ...publicDevice(device), ...(device.id === currentId ? { current: true } : {}) })); },
     async pair(name: string, e2eePublicKey?: string): Promise<DevicePairResult> {
       if (devices.size >= 10) throw new Error('Ten phones are already paired. Revoke a phone before pairing another.');

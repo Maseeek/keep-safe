@@ -25,6 +25,8 @@ export function PairingDesk({ code, link: given }: { code: string; link?: string
     const check = async () => {
       try {
         const response = await fetch("/api/pair/status", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }), cache: "no-store" });
+        // Any other answer, such as a bridge that is busy, says nothing about the code.
+        if (!response.ok) throw new Error("Ask again.");
         const next = await response.json() as { state: PairingState; name?: string; link?: string };
         if (stopped) return;
         if (next.link && parseInvite(next.link)) setLink(current => current || next.link!);

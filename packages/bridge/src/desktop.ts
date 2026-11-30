@@ -115,7 +115,7 @@ export function jpegFrames(stream: Readable, onFrame: (image: Buffer) => void) {
 export interface DesktopHandoff {
   /** Starts Chrome again on the same profile with debugging on, and returns the
    * ordinary managed session for it, with password fields already cleared. */
-  (input: { env: NodeJS.ProcessEnv; profile: string; size: { width: number; height: number; scale: number } }): Promise<BrowserSession>;
+  (input: { env: NodeJS.ProcessEnv; profile: string; size: { width: number; height: number; scale: number }; /** Opens the website itself, instead of the pages the owner had. */ fresh?: boolean }): Promise<BrowserSession>;
 }
 
 /** The owner's sign-in runs in a Chrome that has no remote debugging, so
@@ -125,7 +125,7 @@ export interface DesktopHandoff {
  * Chrome, which writes its cookies to the profile, and opens the same profile
  * again with debugging on for the agent. */
 export async function openDesktopSession(input: {
-  url: string; viewport?: ViewportRequest; executable: string; proxyUrl: string; tools: DesktopTools; handoff: DesktopHandoff; profileDir?: string;
+  url: string; viewport?: ViewportRequest; executable: string; proxyUrl: string; tools: DesktopTools; handoff: DesktopHandoff; profileDir?: string; unattended?: boolean;
 }): Promise<BrowserSession> {
   // The phone's density, at most 2: the image stays sharp and a visible
   // Xephyr window stays a reasonable size.
@@ -140,6 +140,8 @@ export async function openDesktopSession(input: {
   let x11: X11Input | undefined;
   let capture: ChildProcess | undefined;
   let focus: FocusWatch | undefined;
+  /** Opened to check a saved session, with nobody to sign in. */
+  let unattended = input.unattended === true;
   /** Set once the browser has been handed back. */
   let managed: BrowserSession | undefined;
   let closing: Promise<void> | undefined;
@@ -166,6 +168,12 @@ export async function openDesktopSession(input: {
     await display?.stop();
     if (!persistent) await removeProfile(profile);
   })();
+  const watchFocus = async () => {
+    // Without it the sign-in still works; the phone shows its Keyboard button instead.
+    if (!input.tools.accessibility || focus) return;
+    focus = await startFocusWatch(input.tools.accessibility, join(profile, 'keep-safe-a11y'), display!.env);
+    if (focus) await recordOwner(profile, { bus: focus.pid, registry: focus.registryPid });
+  };
   const startSignIn = async (restore: boolean) => {
     const screen = display!;
     chrome = await launchSignInChrome({ executable: input.executable, proxyUrl: input.proxyUrl, scale, width, height, profile, env: screen.env, url: input.url, restore, accessibilityBus: focus?.address });
@@ -187,12 +195,11 @@ export async function openDesktopSession(input: {
   };
   try {
     display = await startDisplay(input.tools, profile, pixels.width, pixels.height);
-    // Without it the sign-in still works; the phone shows its Keyboard button instead.
-    if (input.tools.accessibility) {
-      focus = await startFocusWatch(input.tools.accessibility, join(profile, 'keep-safe-a11y'), display.env);
-      if (focus) await recordOwner(profile, { bus: focus.pid, registry: focus.registryPid });
-    }
-    await startSignIn(false);
+    // With nobody to sign in, the agent's browser is opened at once. Only that one
+    // can tell whether the website still knows the session: the sign-in browser
+    // cannot be read, and while it loads every page looks like a login page.
+    if (input.unattended) managed = await input.handoff({ env: display.env, profile, size: { width, height, scale }, fresh: true });
+    else { await watchFocus(); await startSignIn(false); }
   } catch (error) { await close(); throw error; }
 
   const frameOf = (image: Buffer): BrowserFrame => ({ data: image.toString('base64'), width, height, url: input.url, addressInView: true, navigationAvailable: true });
@@ -227,7 +234,7 @@ export async function openDesktopSession(input: {
     } finally { pageMayChange(); }
   };
   /** Until Chrome has loaded the page, the form waits instead of giving way to the live browser. */
-  const loadingUntil = Date.now() + 15_000;
+  let loadingUntil = Date.now() + 15_000;
   const bothFields = (account: 'email' | 'username' = 'username'): FormState['fields'] => [{ kind: account, label: account === 'email' ? 'Email' : 'Email or username' }, { kind: 'password', label: 'Password' }];
   const liveBrowser = (origin = ''): FormState => ({ stage: 'browser', origin, fields: [] });
   const unknownSite = (): FormState => formSubmitted || Date.now() > loadingUntil ? liveBrowser()
@@ -675,6 +682,21 @@ export async function openDesktopSession(input: {
         if (!closing) await startSignIn(true).catch(() => close());
         throw error;
       }
+    },
+    async attend() {
+      if (!unattended) return;
+      unattended = false;
+      const checked = managed;
+      managed = undefined;
+      await checked?.close();
+      if (closing) throw new Error('This browser page is closed.');
+      try {
+        await watchFocus();
+        loadingUntil = Date.now() + 15_000;
+        await startSignIn(false);
+        // Ended while it started: what started after that is ended here.
+        if (closing) { await stopSignIn(); throw new Error('This browser page is closed.'); }
+      } catch (error) { await close(); throw error; }
     },
     async saveProfile(targetDir, origin, expiresAtMs) {
       if (managed?.saveProfile) return managed.saveProfile(targetDir, origin, expiresAtMs);

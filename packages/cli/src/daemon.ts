@@ -9,12 +9,57 @@ import { bridgeHealthy, localJson } from './local';
 import { bridgeCli, packageRoot, tsxLoader } from './paths';
 import { chooseRoute, stopTailscaleServe, type Route, type RouteChoice } from './routes';
 
-export interface DaemonState { version: 1; pid: number; port: number; startedAt: string; route: Route; /** The Keep Safe release that started it. */ build?: string; /** The route the person asked for, kept across restarts. */ requested?: RouteChoice }
+export interface DaemonState { version: 1; pid: number; port: number; startedAt: string; route: Route; /** The Keep Safe release that started it. */ build?: string; /** The route the person asked for, kept across restarts. */ requested?: RouteChoice; /** Set if it was started for websites on this computer too. */ allowLocalUrls?: boolean }
 /** A background bridge from an older release is replaced on the next command. */
 export const build = (JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8')) as { version: string }).version;
 export class CliError extends Error {}
 
 const stateFile = (directory: string) => join(directory, 'daemon.json');
+const settingsFile = (directory: string) => join(directory, 'settings.json');
+const routeChoices: readonly unknown[] = ['auto', 'tailscale', 'cloudflare', 'local'];
+
+/** What the owner asked for by name. It outlives `down`, which forgets the rest:
+ * the next start, which an agent can make, must not open a public link for
+ * someone who chose a private route. */
+interface Settings { route?: RouteChoice; port?: number }
+export async function readSettings(directory: string): Promise<Settings> {
+  try {
+    const value = JSON.parse(await readFile(settingsFile(directory), 'utf8')) as Settings;
+    return {
+      ...(routeChoices.includes(value.route) ? { route: value.route } : {}),
+      ...(Number.isInteger(value.port) && value.port! > 0 && value.port! < 65_536 ? { port: value.port } : {}),
+    };
+  } catch { return {}; }
+}
+export async function keepSettings(directory: string, chosen: Settings): Promise<void> {
+  if (!chosen.route && !chosen.port) return;
+  const temporary = `${settingsFile(directory)}.${process.pid}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify({ ...await readSettings(directory), ...(chosen.route ? { route: chosen.route } : {}), ...(chosen.port ? { port: chosen.port } : {}) }, null, 2)}\n`, { mode: 0o600 });
+    await rename(temporary, settingsFile(directory));
+  } finally { await unlink(temporary).catch(() => {}); }
+}
+const environmentPort = () => process.env.KEEP_SAFE_PORT ? Number(process.env.KEEP_SAFE_PORT) : undefined;
+const environmentRoute = () => routeChoices.includes(process.env.KEEP_SAFE_ROUTE) ? process.env.KEEP_SAFE_ROUTE as RouteChoice : undefined;
+/** The port and route to start with: asked for now, then as it was, then as last chosen. */
+export async function startWith(directory: string, asked: Settings, previous?: DaemonState): Promise<Required<Settings>> {
+  const settings = await readSettings(directory);
+  return {
+    port: asked.port ?? previous?.port ?? environmentPort() ?? settings.port ?? 4318,
+    route: asked.route ?? environmentRoute() ?? previous?.requested ?? settings.route ?? 'auto',
+  };
+}
+
+/** Whether release `one` came after release `other`. */
+function newer(one: string | undefined, other: string): boolean {
+  const parts = (version: string) => version.split(/[.+-]/).slice(0, 3).map(Number);
+  const [left, right] = [parts(one ?? '0'), parts(other)];
+  for (let index = 0; index < 3; index++) {
+    const difference = (left[index] || 0) - (right[index] || 0);
+    if (difference) return difference > 0;
+  }
+  return false;
+}
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; } };
 
 export async function readState(directory: string): Promise<DaemonState | undefined> {
@@ -137,18 +182,25 @@ export async function up(options: UpOptions): Promise<{ state: DaemonState; star
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const previous = await readState(directory);
   const live = await running(directory);
-  const sameSettings = live && live.build === build && (!options.port || options.port === live.port) && (!options.route || options.route === (live.requested ?? 'auto'));
-  if (live && sameSettings && !options.restart) return { state: live, started: false };
+  const sameSettings = live && (!options.port || options.port === live.port) && (!options.route || options.route === (live.requested ?? 'auto')) && (!options.allowLocalUrls || live.allowLocalUrls === true);
+  // Agents can run different releases. An older one never replaces a newer bridge,
+  // or the two would stop each other's bridge in turn. And nobody's sign-in is cut
+  // off only to update: the next start that finds the bridge idle replaces it.
+  const keep = live && (live.build === build || newer(live.build, build) || (await bridgeStatus(directory, live.port))?.busy === true);
+  if (live && sameSettings && keep && !options.restart) {
+    await keepSettings(directory, options);
+    return { state: live, started: false };
+  }
   if (previous) await down(directory, { keepRoute: true, pid: previous.pid });
-  const port = options.port ?? previous?.port ?? Number(process.env.KEEP_SAFE_PORT ?? 4318);
+  const { port, route: choice } = await startWith(directory, options, previous);
   const other = await startedElsewhere(directory, port);
   if (other) return { state: other, started: false };
   if (await bridgeHealthy(port)) throw new CliError(`Another Keep Safe bridge already uses port ${port}. Stop it first, or pick another port with --port.`);
   await clearDeadLock(directory, port);
-  // Keep the previous kind of route across restarts unless asked to change.
-  const preset = ['auto', 'tailscale', 'cloudflare', 'local'].includes(process.env.KEEP_SAFE_ROUTE ?? '') ? process.env.KEEP_SAFE_ROUTE as RouteChoice : undefined;
-  const choice: RouteChoice = options.route ?? preset ?? previous?.requested ?? 'auto';
+  // A restart keeps what the owner asked for until they stop Keep Safe.
+  const allowLocalUrls = options.allowLocalUrls || previous?.allowLocalUrls === true;
   const route = await chooseRoute(choice, port, directory, options.log);
+  await keepSettings(directory, options);
   if (previous?.route.servePort && previous.route.servePort !== route.servePort) await stopTailscaleServe(previous.route.servePort);
   if (route.kind !== 'cloudflare') await stopTunnel(directory);
   const args = ['--import', tsxLoader(), bridgeCli, '--daemon', '--port', String(port), '--config-dir', directory, '--app-url', route.appUrl,
@@ -156,7 +208,7 @@ export async function up(options: UpOptions): Promise<{ state: DaemonState; star
     ...(route.listen.length ? ['--listen', route.listen.join(',')] : []),
     ...(route.allowOrigins.length ? ['--allow-origin', route.allowOrigins.join(',')] : []),
     ...(route.tailnetHttp ? ['--tailnet-http'] : []),
-    ...(options.allowLocalUrls ? ['--allow-local-urls'] : [])];
+    ...(allowLocalUrls ? ['--allow-local-urls'] : [])];
   const logFile = join(directory, 'bridge.log');
   const log = openSync(logFile, 'w', 0o600);
   let pid: number | undefined;
@@ -174,7 +226,7 @@ export async function up(options: UpOptions): Promise<{ state: DaemonState; star
     // The bridge that answers may be one another command started, while ours is
     // still on its way to finding the folder locked.
     if (await bridgeHealthy(port) && await lockHolder(directory) === pid) {
-      const state: DaemonState = { version: 1, pid, port, startedAt: new Date().toISOString(), route, build, requested: choice };
+      const state: DaemonState = { version: 1, pid, port, startedAt: new Date().toISOString(), route, build, requested: choice, ...(allowLocalUrls ? { allowLocalUrls } : {}) };
       await record(directory, state);
       if (route.kind === 'cloudflare') {
         // The tunnel opens a few seconds after the bridge. Wait for its address.
@@ -207,10 +259,8 @@ export async function runForeground(options: UpOptions): Promise<number> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const previous = await readState(directory);
   if (previous) await down(directory, { keepRoute: true, pid: previous.pid }).catch(() => {});
-  const port = options.port ?? previous?.port ?? Number(process.env.KEEP_SAFE_PORT ?? 4318);
+  const { port, route: choice } = await startWith(directory, options, previous);
   await clearDeadLock(directory, port);
-  const preset = ['auto', 'tailscale', 'cloudflare', 'local'].includes(process.env.KEEP_SAFE_ROUTE ?? '') ? process.env.KEEP_SAFE_ROUTE as RouteChoice : undefined;
-  const choice: RouteChoice = options.route ?? preset ?? previous?.requested ?? 'auto';
   const route = await chooseRoute(choice, port, directory, options.log);
   if (previous?.route.servePort && previous.route.servePort !== route.servePort) await stopTailscaleServe(previous.route.servePort);
   if (route.kind !== 'cloudflare') await stopTunnel(directory);
@@ -253,7 +303,7 @@ export async function runForeground(options: UpOptions): Promise<number> {
     for (let attempt = 0; attempt < 100 && !stopping && alive(pid); attempt++) {
       await new Promise(resolve => setTimeout(resolve, 200));
       if (await bridgeHealthy(port) && await lockHolder(directory) === pid) {
-        const state: DaemonState = { version: 1, pid, port, startedAt: new Date().toISOString(), route, build, requested: choice };
+        const state: DaemonState = { version: 1, pid, port, startedAt: new Date().toISOString(), route, build, requested: choice, ...(options.allowLocalUrls ? { allowLocalUrls: true } : {}) };
         await record(directory, state).catch(() => {});
         stateWritten = true;
         if (route.kind === 'cloudflare') {
@@ -287,7 +337,7 @@ export async function ownerConfig(directory: string): Promise<BridgeConfig> {
   return readExistingConfig(directory);
 }
 
-export interface BridgeStatus { phones: number; notifications: number; browserAvailable: boolean; browser?: 'chrome' | 'bundled'; /** Present when the owner signs in on a private display without remote debugging. */ signIn?: 'xvfb' | 'xephyr'; version?: string; link?: string; publicUrl?: string }
+export interface BridgeStatus { phones: number; notifications: number; /** A sign-in is open, or an agent still has the browser of one. */ busy?: boolean; browserAvailable: boolean; browser?: 'chrome' | 'bundled'; /** Present when the owner signs in on a private display without remote debugging. */ signIn?: 'xvfb' | 'xephyr'; version?: string; link?: string; publicUrl?: string }
 export async function bridgeStatus(directory: string, port: number): Promise<BridgeStatus | undefined> {
   try {
     const config = await ownerConfig(directory);

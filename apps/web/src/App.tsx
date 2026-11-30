@@ -677,7 +677,8 @@ export function App() {
 
   if (deskLink) return <PairingDesk code={deskLink.code} link={deskLink.link} />;
 
-  if (!workspace.connection && !demo) return (
+  // A pairing link opened during the demo is still a pairing link.
+  if (!workspace.connection && (!demo || workspace.pendingInvite || workspace.pairingSwitch)) return (
     <div className="welcome-shell">
       {workspace.pairingNotice ? (
         <div className="pairing-expired-notice" role="status">

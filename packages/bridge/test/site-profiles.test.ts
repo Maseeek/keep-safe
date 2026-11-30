@@ -1,13 +1,15 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { access, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
+import { openBrowser, type BrowserFactory } from '../src/browser';
 import { createBridge } from '../src/server';
-import { isHighRiskOrigin } from '../src/site-profiles';
+import { createSiteProfileStore, isHighRiskOrigin } from '../src/site-profiles';
 import { BridgeClient } from '../../mcp/src/client';
 import type { ServerMessage, SiteProfile } from '../../shared/src/protocol';
 
@@ -426,4 +428,160 @@ describe('persistent site profiles & optional per-site auto-approve (#22)', () =
       expect(handed).toBe(0);
     }
   });
+});
+
+describe('a saved session that is wiped, busy or left behind', () => {
+  async function start() {
+    const profilesDir = await mkdtemp(join(tmpdir(), 'keep-safe-profiles-'));
+    cleanup.push(() => rm(profilesDir, { recursive: true, force: true }));
+    const server = createServer((_request, response) => { response.setHeader('Content-Type', 'text/html'); response.setHeader('Set-Cookie', 'sess=1; Max-Age=9999; Path=/'); response.end('<!doctype html><title>Dashboard</title><h1>Welcome back</h1>'); });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(async () => { server.closeAllConnections(); server.close(); });
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    const ownerToken = 'a'.repeat(64); const agentToken = 'b'.repeat(64);
+    const opened: string[] = [];
+    const open = new Set<unknown>();
+    let skew = 0;
+    let gate: { reached: Promise<void>; arrive: () => void; let: Promise<void>; go: () => void } | undefined;
+    const factory: BrowserFactory = async input => {
+      opened.push(input.profileDir ? 'saved' : 'fresh');
+      const session = await openBrowser(input);
+      const close = session.close;
+      open.add(session);
+      session.close = async () => { await close(); open.delete(session); };
+      const held = gate; gate = undefined;
+      if (held) { held.arrive(); await held.let; }
+      return session;
+    };
+    const bridge = await createBridge({ ownerToken, agentToken, port: 0, allowLocalUrls: true, profilesDir, browserFactory: factory, now: () => Date.now() + skew, expiryIntervalMs: 100 });
+    cleanup.push(() => bridge.close());
+    const call = async (path: string, token: string, body?: unknown) => {
+      const response = await fetch(bridge.url + path, { method: body === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      return { status: response.status, data: await response.json() as Record<string, any> };
+    };
+    const ask = async () => (await call('/api/requests', agentToken, { agent: 'Agent', title: 'Sign in', url, ttlSeconds: 120 })).data as { id: string };
+    const view = async (id: string) => { const socket = await openWs(bridge.url, ownerToken); cleanup.push(async () => socket.ws.close()); socket.ws.send(JSON.stringify({ type: 'watch', requestId: id })); return socket; };
+    const approve = (id: string) => call(`/api/requests/${id}/approve`, ownerToken, {});
+    const finish = (id: string, body: unknown = {}) => call(`/api/requests/${id}/complete`, ownerToken, body);
+    const signIn = async (body?: unknown) => { const { id } = await ask(); await approve(id); await (await view(id)).waitFor('frame'); return { id, done: await finish(id, body) }; };
+    /** Ends every request made so far, and waits for their browsers. */
+    const endAll = async () => { skew += 130_000; await expect.poll(() => open.size, { timeout: 15_000 }).toBe(0); await new Promise(resolve => setTimeout(resolve, 300)); };
+    /** Holds the next browser once it has opened, until `go`. */
+    const hold = () => { let arrive!: () => void; let go!: () => void; const reached = new Promise<void>(resolve => { arrive = resolve; }); const letThrough = new Promise<void>(resolve => { go = resolve; }); gate = { reached, arrive, let: letThrough, go }; return { reached, go }; };
+    const state = async (id: string) => (await call(`/api/requests/${id}`, agentToken)).data;
+    const folders = async () => (await readdir(profilesDir)).filter(name => !name.endsWith('.json'));
+    return { call, ask, view, approve, finish, signIn, endAll, hold, state, folders, opened, open, ownerToken, agentToken };
+  }
+
+  it('is never shown or handed over once the owner wiped it, even while its browser was opening', async () => {
+    const test = await start();
+    const { done } = await test.signIn({ keepSignedIn: { ttlHours: 24 } });
+    expect(done.status).toBe(200);
+    await test.endAll();
+
+    const opening = test.hold();
+    const { id } = await test.ask();
+    await test.approve(id);
+    const phone = await test.view(id);
+    await opening.reached;
+    expect((await test.call(`/api/profiles/${done.data.savedSession.profileId}/revoke`, test.ownerToken, {})).status).toBe(200);
+    // Done, pressed before anything is on screen, hands over nothing.
+    const early = test.finish(id);
+    opening.go();
+    expect((await early).status).toBe(409);
+    expect((await test.state(id)).browser).toBeUndefined();
+    await phone.ws.close();
+    // The owner goes on without it, in a browser that was never signed in.
+    await expect.poll(() => test.folders(), { timeout: 10_000 }).toEqual([]);
+    const again = await test.view(id);
+    await again.waitFor('frame');
+    expect(test.opened).toEqual(['fresh', 'saved', 'fresh']);
+    expect((await test.state(id)).savedSession).toBeUndefined();
+    expect((await test.finish(id)).status).toBe(200);
+  }, 60_000);
+
+  it('is replaced by a fresh browser on the phone that was waiting for it', async () => {
+    const test = await start();
+    const { done } = await test.signIn({ keepSignedIn: { ttlHours: 24 } });
+    await test.endAll();
+    const opening = test.hold();
+    const { id } = await test.ask();
+    await test.approve(id);
+    const phone = await test.view(id);
+    await opening.reached;
+    expect((await test.call(`/api/profiles/${done.data.savedSession.profileId}/revoke`, test.ownerToken, {})).status).toBe(200);
+    opening.go();
+    await phone.waitFor('frame');
+    expect(test.opened).toEqual(['fresh', 'saved', 'fresh']);
+    expect(await test.folders()).toEqual([]);
+  }, 60_000);
+
+  it('is not handed over by auto-approve after the owner wiped it or took auto-approve back', async () => {
+    for (const [action, body] of [['revoke', {}], ['policy', { autoApprove: false }]] as const) {
+      const test = await start();
+      const { done } = await test.signIn({ keepSignedIn: { ttlHours: 24, autoApprove: true } });
+      await test.endAll();
+      const opening = test.hold();
+      const { id } = await test.ask();
+      await opening.reached;
+      expect((await test.call(`/api/profiles/${done.data.savedSession.profileId}/${action}`, test.ownerToken, body)).status).toBe(200);
+      opening.go();
+      await expect.poll(() => test.open.size, { timeout: 10_000 }).toBe(0);
+      const state = await test.state(id);
+      expect(state.status, action).toBe('pending');
+      expect(state.browser, action).toBeUndefined();
+      // Taking auto-approve back keeps the session for the owner to approve.
+      expect(Boolean(state.savedSession), action).toBe(action === 'policy');
+    }
+  }, 60_000);
+
+  it('is used by the next request while the browser that saved it is still open', async () => {
+    const test = await start();
+    const { id } = await test.signIn({ keepSignedIn: { ttlHours: 24, autoApprove: true } });
+    expect((await test.state(id)).browser).toBeDefined();
+    const next = await test.ask();
+    await expect.poll(async () => (await test.state(next.id)).status, { timeout: 15_000 }).toBe('completed');
+    expect(test.opened).toEqual(['fresh', 'saved']);
+    // Both agents have a browser of their own.
+    expect((await test.state(next.id)).browser!.cdpUrl).not.toBe((await test.state(id)).browser!.cdpUrl);
+  }, 60_000);
+
+  it('is not written to while another sign-in has it open, and the owner is told', async () => {
+    const test = await start();
+    await test.signIn({ keepSignedIn: { ttlHours: 24 } });
+    const using = await test.signIn();
+    expect(test.opened).toEqual(['fresh', 'saved']);
+    expect(using.done.status).toBe(200);
+    const third = await test.signIn({ keepSignedIn: { ttlHours: 48 } });
+    expect(test.opened).toEqual(['fresh', 'saved', 'fresh']);
+    expect(third.done.status).toBe(409);
+    expect(third.done.data.error).toContain('open in another sign-in');
+    expect((await test.finish(third.id)).status).toBe(200);
+  }, 60_000);
+
+  it('does not stay signed in, in a browser nobody can see, after the bridge was killed', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'keep-safe-profiles-'));
+    cleanup.push(() => rm(rootDir, { recursive: true, force: true }));
+    const store = await createSiteProfileStore(rootDir, Date.now);
+    const kept = await store.prepare('https://kept.example', { ttlHours: 24 });
+    await store.close();
+    const orphan = join(rootDir, 'f'.repeat(24));
+    await mkdir(orphan, { mode: 0o700 });
+    // Stand-ins for a Chrome that has the folder open, and for a program that was given its old number.
+    const run = (...args: string[]) => { const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...args], { stdio: 'ignore' }); cleanup.push(async () => { child.kill('SIGKILL'); }); return child; };
+    const ended = (child: ReturnType<typeof run>) => child.exitCode !== null || child.signalCode !== null;
+    const left = run('--', `--user-data-dir=${kept.dir}`);
+    const unrelated = run();
+    await writeFile(join(kept.dir, 'keep-safe-owner.json'), JSON.stringify({ bridge: 999_999_999, chrome: left.pid, display: unrelated.pid }));
+    await createSiteProfileStore(rootDir, Date.now);
+    await expect.poll(() => ended(left), { timeout: 5000 }).toBe(true);
+    expect(ended(unrelated)).toBe(false);
+    // The session itself is kept. A folder that belongs to none is not.
+    expect((await readdir(rootDir)).sort()).toEqual([kept.dir.slice(rootDir.length + 1), 'site-profiles.json'].sort());
+    // A bridge that is running keeps its browser.
+    const open = run('--', `--user-data-dir=${kept.dir}`);
+    await writeFile(join(kept.dir, 'keep-safe-owner.json'), JSON.stringify({ bridge: process.pid, chrome: open.pid }));
+    await createSiteProfileStore(rootDir, Date.now);
+    expect(ended(open)).toBe(false);
+  }, 30_000);
 });

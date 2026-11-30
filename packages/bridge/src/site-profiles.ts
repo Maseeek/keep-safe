@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { access, chmod, mkdir, readFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SiteProfile } from '../../shared/src/protocol';
-import { initializeProfileDir, removeProfile } from './chrome';
+import { endLeftBrowser, initializeProfileDir, removeProfile } from './chrome';
 import { atomicJsonWriter } from './devices';
 
 export const MAX_PROFILE_TTL_HOURS = 168; // 7 days
@@ -94,6 +94,18 @@ export async function createSiteProfileStore(rootDir: string | undefined, now: (
   const dirOf = (item: StoredSiteProfile) => rootDir ? join(rootDir, item.dirName) : '';
   const active = (item: StoredSiteProfile) => now() < Date.parse(item.expiresAt);
   const persist = () => writer.write({ version: 1, profiles: [...profiles.values()] });
+  const dirNameOf = (origin: string) => [...profiles.values()].find(item => item.origin === origin)?.dirName ?? createHash('sha256').update(origin).digest('hex').slice(0, 24);
+  /** Whether some saved session, still valid, is kept in this folder. */
+  const holds = (dir: string) => [...profiles.values()].some(item => dirOf(item) === dir && active(item));
+
+  if (rootDir) for (const name of (await readdir(rootDir).catch(() => [] as string[])).filter(item => /^[a-f0-9]{24}$/.test(item))) {
+    const dir = join(rootDir, name);
+    // A bridge that was killed leaves the browser it had open here, signed in. No
+    // later browser could be told from it, and wiping the session would not end it.
+    if (await endLeftBrowser(dir) === false) continue;
+    // A folder without a record is what an ended session left behind.
+    if (![...profiles.values()].some(item => item.dirName === name)) await removeProfile(dir);
+  }
 
   return {
     enabled: Boolean(rootDir),
@@ -133,7 +145,7 @@ export async function createSiteProfileStore(rootDir: string | undefined, now: (
       if (!existing && profiles.size >= MAX_PROFILES) {
         throw new Error(`At most ${MAX_PROFILES} saved site sessions can be active at once. Wipe an older session first.`);
       }
-      const dirName = existing?.dirName ?? createHash('sha256').update(normalized).digest('hex').slice(0, 24);
+      const dirName = dirNameOf(normalized);
       const dir = join(rootDir, dirName);
       // A folder without a record is left from an ended session and still holds
       // its sign-in. One with a record is set up already, and a browser may have it open.
@@ -177,6 +189,14 @@ export async function createSiteProfileStore(rootDir: string | undefined, now: (
       await persist();
       if (dir) await removeProfile(dir);
       return true;
+    },
+    /** Where a website's session is kept, whether or not there is one now. */
+    dirFor(origin: string): string {
+      return rootDir ? join(rootDir, dirNameOf(origin)) : '';
+    },
+    /** Deletes a folder whose session was wiped or ended while a browser had it open. */
+    async discard(dir: string): Promise<void> {
+      if (rootDir && !holds(dir)) await removeProfile(dir);
     },
     async revokeOrigin(origin: string): Promise<boolean> {
       for (const item of profiles.values()) {

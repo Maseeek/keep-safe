@@ -6,7 +6,7 @@ import { join } from 'node:path';
 /** The public address a phone uses when it is not on the computer's own network. */
 export type TunnelState = 'starting' | 'ready' | 'failed';
 export interface Tunnel { url(): string | undefined; state(): TunnelState; ready(timeoutMs: number): Promise<boolean>; stop(): void }
-interface Stored { version: 1; pid: number; port: number; url: string; startedAt: string }
+interface Stored { version: 1; pid: number; port: number; /** Empty while it is still opening. */ url: string; startedAt: string }
 
 const addressPattern = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/;
 const stateFile = (directory: string) => join(directory, 'tunnel.json');
@@ -25,7 +25,7 @@ function isTunnelProcess(pid: number): Promise<boolean> {
 async function readStored(directory: string): Promise<Stored | undefined> {
   try {
     const value = JSON.parse(await readFile(stateFile(directory), 'utf8')) as Stored;
-    return value?.version === 1 && Number.isInteger(value.pid) && Number.isInteger(value.port) && addressPattern.test(value.url) ? value : undefined;
+    return value?.version === 1 && Number.isInteger(value.pid) && Number.isInteger(value.port) && (value.url === '' || addressPattern.test(value.url)) ? value : undefined;
   } catch { return undefined; }
 }
 
@@ -65,6 +65,8 @@ export function startTunnel(options: TunnelOptions): Tunnel {
   let url: string | undefined;
   let state: TunnelState = 'starting';
   let pid: number | undefined;
+  /** It has no address yet. */
+  let opening = false;
   let stopped = false;
   let failures = 0;
   let watch: ReturnType<typeof setTimeout> | undefined;
@@ -74,6 +76,12 @@ export function startTunnel(options: TunnelOptions): Tunnel {
     if (address) options.onAddress?.(address);
     for (const waiter of [...waiters]) waiter();
   };
+
+  async function store(address: string) {
+    const stored: Stored = { version: 1, pid: pid!, port, url: address, startedAt: new Date().toISOString() };
+    await writeFile(stateFile(directory), `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
+  }
+  const end = () => { if (pid && alive(pid)) { try { process.kill(pid); } catch { /* Already gone. */ } } };
 
   async function launch(): Promise<boolean> {
     const logFile = join(directory, 'tunnel.log');
@@ -85,12 +93,16 @@ export function startTunnel(options: TunnelOptions): Tunnel {
       pid = child.pid;
     } finally { closeSync(log); }
     if (!pid) return false;
+    opening = true;
+    // Known from its first moment, so it can be stopped before it has an address too.
+    await store('').catch(() => {});
     for (let attempt = 0; attempt < 80 && !stopped; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 500));
       const match = addressPattern.exec(await readFile(logFile, 'utf8').catch(() => ''));
       if (match) {
-        const stored: Stored = { version: 1, pid, port, url: match[0], startedAt: new Date().toISOString() };
-        await writeFile(stateFile(directory), `${JSON.stringify(stored, null, 2)}\n`, { mode: 0o600 });
+        if (stopped) break;
+        await store(match[0]);
+        opening = false;
         // Phones should not be sent to an address that does not answer yet.
         if (verify) await reachable(match[0], 25);
         if (stopped) return false;
@@ -99,14 +111,15 @@ export function startTunnel(options: TunnelOptions): Tunnel {
       }
       if (!alive(pid)) break;
     }
-    if (pid && alive(pid)) { try { process.kill(pid); } catch { /* Already gone. */ } }
-    pid = undefined;
+    end();
+    pid = undefined; opening = false;
+    await unlink(stateFile(directory)).catch(() => {});
     return false;
   }
 
   async function start() {
     const stored = await readStored(directory);
-    if (stored && stored.port === port && await isTunnelProcess(stored.pid) && (!verify || await reachable(stored.url, 4))) {
+    if (stored?.url && stored.port === port && await isTunnelProcess(stored.pid) && (!verify || await reachable(stored.url, 4))) {
       pid = stored.pid;
       settle('ready', stored.url);
     } else {
@@ -144,7 +157,8 @@ export function startTunnel(options: TunnelOptions): Tunnel {
         waiters.add(done);
       });
     },
-    // The tunnel process is left running so the address survives a restart.
-    stop() { stopped = true; clearTimeout(watch); for (const waiter of [...waiters]) waiter(); },
+    // The tunnel process is left running so the address survives a restart. One
+    // without an address has nothing to keep, and nobody would find it again.
+    stop() { stopped = true; clearTimeout(watch); if (opening) end(); for (const waiter of [...waiters]) waiter(); },
   };
 }

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { mkdtemp, stat, readFile, rm, writeFile, symlink, mkdir } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -445,6 +446,55 @@ describe('agent long polling', () => {
     expect(detail.status).toBe('completed');
     expect(detail.browser).toEqual({ cdpUrl: 'http://127.0.0.1:9333', pageUrl: 'https://example.com/login' });
     ws.ws.close();
+  });
+
+  it('never hands over a request that was declined while the handback was still arriving', async () => {
+    // Closing takes a moment, and until it has the browser is still there to hand over.
+    const browser: BrowserSession = { cdpUrl: 'http://127.0.0.1:9333', frame: async () => ({ data: 'aW1hZ2U=', width: 390, height: 720, url: 'https://example.com/login' }), input: async () => {}, close: () => new Promise(resolve => setTimeout(resolve, 400)) };
+    const bridge = await start({ browserFactory: async () => browser });
+    const item = await bridge.create();
+    await bridge.request(`/api/requests/${item.id}/approve`, ownerToken, 'POST');
+    const phone = await socket(bridge.url);
+    await phone.auth();
+    phone.send({ type: 'watch', requestId: item.id });
+    await phone.next('frame');
+    let send!: () => void;
+    const complete = new Promise<number>((resolve, reject) => {
+      const call = httpRequest(`${bridge.url}/api/requests/${item.id}/complete`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' } }, response => { response.resume(); resolve(response.statusCode!); });
+      call.once('error', reject);
+      call.write('{');
+      send = () => call.end('}');
+    });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const declined = bridge.request(`/api/requests/${item.id}/deny`, ownerToken, 'POST');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    send();
+    expect(await complete).toBe(409);
+    expect((await declined).status).toBe(200);
+    const state = await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json();
+    expect(state.status).toBe('denied');
+    expect(state.browser).toBeUndefined();
+    phone.ws.close();
+  });
+
+  it('says when a sign-in is open, so that nothing replaces the bridge under it', async () => {
+    const bridge = await start();
+    const busy = async () => (await (await bridge.request('/api/status', agentToken)).json()).busy;
+    expect(await busy()).toBe(false);
+    const item = await bridge.create();
+    expect(await busy()).toBe(true);
+    await bridge.request(`/api/requests/${item.id}/deny`, ownerToken, 'POST');
+    expect(await busy()).toBe(false);
+    // An agent that was handed a browser is still using it.
+    const next = await bridge.create();
+    await bridge.request(`/api/requests/${next.id}/approve`, ownerToken, 'POST');
+    const phone = await socket(bridge.url);
+    await phone.auth();
+    phone.send({ type: 'watch', requestId: next.id });
+    await phone.next('frame');
+    expect((await bridge.request(`/api/requests/${next.id}/complete`, ownerToken, 'POST')).status).toBe(200);
+    expect(await busy()).toBe(true);
+    phone.ws.close();
   });
 
   it('answers unchanged requests when the wait ends and changed or ended requests at once', async () => {

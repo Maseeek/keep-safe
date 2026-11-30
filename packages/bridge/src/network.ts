@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises';
-import { BlockList, isIP, connect, type Socket } from 'node:net';
+import { BlockList, isIP, connect, type LookupFunction, type Socket } from 'node:net';
 import { createServer, request as httpRequest, type IncomingHttpHeaders, type ClientRequest } from 'node:http';
 
 export type AddressResolver = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
@@ -29,9 +29,9 @@ export function validateTargetUrl(raw: unknown, allowLocalUrls = false): string 
   return url.href;
 }
 
-export async function resolveDestination(host: string, allowLocalUrls = false, resolver: AddressResolver = hostname => lookup(hostname, { all: true, verbatim: true })) {
+export async function resolveDestinations(host: string, allowLocalUrls = false, resolver: AddressResolver = hostname => lookup(hostname, { all: true, verbatim: true })) {
   const hostname = host.replace(/^\[|\]$/g, '');
-  if (allowLocalUrls && isLoopback(hostname)) return { address: hostname === '::1' ? '::1' : '127.0.0.1', family: hostname === '::1' ? 6 : 4 };
+  if (allowLocalUrls && isLoopback(hostname)) return [{ address: hostname === '::1' ? '::1' : '127.0.0.1', family: hostname === '::1' ? 6 : 4 }];
   if (isLoopback(hostname)) throw new Error('Private network destinations are disabled.');
   let timer: ReturnType<typeof setTimeout> | undefined;
   let addresses: Array<{ address: string; family: number }>;
@@ -40,7 +40,21 @@ export async function resolveDestination(host: string, allowLocalUrls = false, r
   } finally { if (timer) clearTimeout(timer); }
   // Reject mixed public/private answers too. Never silently select a public answer from a suspect set.
   if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new Error('Private or reserved network destinations are disabled.');
-  return addresses[0];
+  return addresses;
+}
+export const resolveDestination: (...input: Parameters<typeof resolveDestinations>) => Promise<{ address: string; family: number }> = async (...input) => (await resolveDestinations(...input))[0];
+
+/** Connects to a website at the addresses that were checked and at no other: the
+ * name is never looked up again. One that cannot be reached, such as an IPv6
+ * address on a network without working IPv6, gives way to the next. */
+export function checkedAddresses(addresses: Array<{ address: string; family: number }>) {
+  return {
+    autoSelectFamily: true, autoSelectFamilyAttemptTimeout: 500,
+    lookup: ((_hostname, lookupOptions, done) => {
+      if (lookupOptions.all) (done as (error: null, found: typeof addresses) => void)(null, addresses);
+      else done(null, addresses[0].address, addresses[0].family);
+    }) as LookupFunction,
+  };
 }
 
 /** Chromium's outbound HTTP proxy pins each connection to a validated DNS address.
@@ -56,11 +70,11 @@ export async function createOutboundProxy(allowLocalUrls: boolean, resolver?: Ad
     void (async () => {
       const target = new URL(validateTargetUrl(request.url, allowLocalUrls));
       if (target.protocol !== 'http:') throw new Error('HTTPS requires CONNECT.');
-      const destination = await resolveDestination(target.hostname, allowLocalUrls, resolver);
+      const destinations = await resolveDestinations(target.hostname, allowLocalUrls, resolver);
       if (request.destroyed || response.destroyed) return;
       const headers: IncomingHttpHeaders = { ...request.headers, host: target.host };
       delete headers['proxy-authorization']; delete headers['proxy-connection'];
-      const upstream = httpRequest({ host: destination.address, family: destination.family, port: Number(target.port || 80), path: `${target.pathname}${target.search}`, method: request.method, headers, timeout: 10_000 }, result => {
+      const upstream = httpRequest({ host: target.hostname.replace(/^\[|\]$/g, ''), ...checkedAddresses(destinations), port: Number(target.port || 80), path: `${target.pathname}${target.search}`, method: request.method, headers, timeout: 10_000 }, result => {
         if (!response.headersSent && !response.destroyed) response.writeHead(result.statusCode ?? 502, result.headers);
         result.pipe(response);
       });
@@ -89,9 +103,9 @@ export async function createOutboundProxy(allowLocalUrls: boolean, resolver?: Ad
     void (async () => {
       const target = new URL(validateTargetUrl(`https://${request.url}`, allowLocalUrls));
       if (target.pathname !== '/' || target.search || target.hash) throw new Error('Invalid CONNECT authority.');
-      const destination = await resolveDestination(target.hostname, allowLocalUrls, resolver);
+      const destinations = await resolveDestinations(target.hostname, allowLocalUrls, resolver);
       if (client.destroyed) return;
-      const upstream = connect({ host: destination.address, family: destination.family, port: Number(target.port || 443) });
+      const upstream = connect({ host: target.hostname.replace(/^\[|\]$/g, ''), ...checkedAddresses(destinations), port: Number(target.port || 443) });
       outbound.add(upstream);
       upstream.on('close', () => outbound.delete(upstream));
       upstream.setTimeout(10_000, () => upstream.destroy());

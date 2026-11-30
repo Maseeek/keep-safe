@@ -140,8 +140,10 @@ async function main() {
       process.exit(1);
     });
   };
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
+  // Kept for as long as it takes: Ctrl+C in a terminal reaches this process and
+  // then comes again from the command that started it, and a second signal must
+  // not cut off the cleanup the first began. A closed terminal sends the last one.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, shutdown);
 }
 
 main().catch(error => { console.error(error instanceof UsageError || error instanceof ConfigError || error instanceof RehearsalError ? error.message : 'Keep Safe could not start. Check the options, port availability, and local configuration. Use --help for setup.'); process.exitCode = 1; });

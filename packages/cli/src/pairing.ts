@@ -18,7 +18,8 @@ export async function invite(directory: string, state: DaemonState): Promise<Inv
 
 export async function pairingState(state: DaemonState, code: string): Promise<{ state: PairingState; name?: string }> {
   const result = await localJson<{ state: PairingState; name?: string }>(state.port, '/api/pair/status', { body: { code } });
-  return result.status === 200 ? result.data : { state: 'expired' };
+  // Any other answer, such as a bridge that is busy, says nothing about the code.
+  return result.status === 200 ? result.data : { state: 'waiting' };
 }
 
 export async function waitForPhone(state: DaemonState, invitation: Invitation, signal?: AbortSignal): Promise<{ state: PairingState; name?: string }> {

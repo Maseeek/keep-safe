@@ -66,10 +66,12 @@ export interface BrowserSession {
   fillField?(value: string, secret: boolean, expectedOrigin: string): Promise<{ ok: boolean; message?: string }>;
   /** Saves cookies for `origin` into an opt-in persistent profile directory (never passwords). */
   saveProfile?(targetDir: string, origin: string, expiresAtMs?: number): Promise<void>;
+  /** The owner takes over a browser that was opened without them, and gets one to sign in with. */
+  attend?(): Promise<void>;
   close(): Promise<void>;
 }
 export interface FocusState { editable: boolean; kind?: EditableKind }
-export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest; profileDir?: string }) => Promise<BrowserSession>;
+export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest; profileDir?: string; /** Nobody signs in: a saved session is checked and goes straight to the agent. */ unattended?: boolean }) => Promise<BrowserSession>;
 
 /** Reads only the focused element's type. No value, label or address leaves the page. */
 const focusStateSource = String.raw`() => {
@@ -247,15 +249,21 @@ export const openBrowser: BrowserFactory = async request => {
         const session = await openDesktopSession({
           url: request.url, viewport: request.viewport, executable: choice.executable, proxyUrl: proxy.url, tools,
           ...(request.profileDir ? { profileDir: request.profileDir } : {}),
-          handoff: async ({ env, profile, size }) => {
-            const chrome = await launchChrome({ executable: choice.executable, proxyUrl: proxy.url, ...size, profile, env, restore: true });
-            return openManaged(request, { proxy, chrome });
+          unattended: request.unattended === true,
+          handoff: async ({ env, profile, size, fresh }) => {
+            const chrome = await launchChrome({ executable: choice.executable, proxyUrl: proxy.url, ...size, profile, env, restore: !fresh });
+            return openManaged(request, { proxy, chrome, fresh });
           },
         });
         const close = session.close;
         // The proxy outlives the sign-in Chrome: the agent's Chrome uses it too.
         return Object.assign(session, { close: async () => { await close(); await proxy.close(); } });
-      } catch { await proxy.close(); /* The tools are there but did not start: use Chrome with debugging. */ }
+      } catch (error) {
+        await proxy.close();
+        // With nobody there, no window opens on the computer's own screen instead: the owner is asked.
+        if (request.unattended) throw error;
+        // The tools are there but did not start: use Chrome with debugging.
+      }
     }
   }
   return openManaged(request);
@@ -264,7 +272,7 @@ export const openBrowser: BrowserFactory = async request => {
 /** A browser this bridge controls through Chromium's debugging protocol. With
  * `handed`, it takes over a Chrome the owner signed in with and the pages that
  * Chrome reopened, instead of starting one. */
-async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess }): Promise<BrowserSession> {
+async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess; /** It was started for this, and holds no page of the owner's. */ fresh?: boolean }): Promise<BrowserSession> {
   let browser: Browser | undefined;
   let context!: BrowserContext;
   let page!: Page;
@@ -319,9 +327,11 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
           await control.send('Browser.setDownloadBehavior', { behavior: 'deny' });
           await control.detach();
           // The page the owner was last on is the newest one Chrome reopened.
-          browser = connected; context = opened; page = (handed ? opened.pages().filter(item => item.url() !== 'about:blank' && !browserInterface(item.url())).at(-1) : undefined) ?? opened.pages().find(item => !browserInterface(item.url())) ?? await opened.newPage();
+          browser = connected; context = opened; page = (handed && !handed.fresh ? opened.pages().filter(item => item.url() !== 'about:blank' && !browserInterface(item.url())).at(-1) : undefined) ?? opened.pages().find(item => !browserInterface(item.url())) ?? await opened.newPage();
           cdpUrl = `http://127.0.0.1:${started.port}`;
-          chrome = started; owned = true; restored = !!handed && page.url() !== 'about:blank';
+          chrome = started; owned = true; restored = !!handed && !handed.fresh && page.url() !== 'about:blank';
+          // Closed while it was still loading, the page comes back as Chrome's own error page.
+          if (restored && !/^https?:/.test(page.url())) restored = false;
         } catch (error) { await started.close(); throw error; }
       } catch (error) { if (handed) throw error; /* Chrome is missing a display or did not start. */ }
     }
@@ -565,7 +575,10 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       // Arm the about:blank page before any destination script can open a
       // window whose first navigation Playwright has not surfaced yet.
       await ensurePopupMonitor(initialPage);
-      if (!restored) await initialPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      if (!restored) await initialPage.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(error => {
+        // A website that cannot be reached just now must not keep the owner from handing back.
+        if (!handed || handed.fresh) throw error;
+      });
     } catch (error) { await closeSession(); throw error; }
   }
   const navigate = async (direction: NavigationDirection) => {

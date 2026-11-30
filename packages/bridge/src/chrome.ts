@@ -45,21 +45,30 @@ export async function sweepStaleProfiles(directory = tmpdir()): Promise<void> {
     for (const name of names.filter(item => item.startsWith(profilePrefix))) {
       const path = join(directory, name);
       try {
-        const owner = JSON.parse(await readFile(join(path, 'keep-safe-owner.json'), 'utf8')) as { bridge?: unknown; chrome?: unknown; display?: unknown; bus?: unknown; registry?: unknown };
-        if (alive(owner.bridge)) continue;
-        // Chrome, then the private display it was shown on, its accessibility bus and registry.
-        for (const pid of [owner.chrome, owner.display, owner.bus, owner.registry]) {
-          if (!alive(pid)) continue;
-          // Only a process that is still one of those: a reused process number is left alone.
-          // The registry's command line names no path, but its bus address, in its environment, does.
-          const command = await readFile(`/proc/${pid as number}/cmdline`, 'utf8').catch(() => '');
-          const environment = pid === owner.registry ? await readFile(`/proc/${pid as number}/environ`, 'utf8').catch(() => '') : '';
-          if (command.includes(path) || environment.includes(`AT_SPI_BUS_ADDRESS=unix:path=${path}/`)) { try { process.kill(pid as number, 'SIGKILL'); } catch { /* Already gone. */ } await new Promise<void>(resolve => { setTimeout(resolve, 300); }); }
-        }
-        await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+        if (await endLeftBrowser(path) === true) await rm(path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
       } catch { /* Not a profile this program wrote, or still starting. */ }
     }
   }
+}
+
+/** Ends the browser a killed bridge left running on a profile. False if that
+ * bridge is running after all, so the profile is in use. Undefined if no bridge
+ * has written its name there, or not all of it yet. */
+export async function endLeftBrowser(path: string): Promise<boolean | undefined> {
+  let owner: { bridge?: unknown; chrome?: unknown; display?: unknown; bus?: unknown; registry?: unknown };
+  try { owner = JSON.parse(await readFile(join(path, 'keep-safe-owner.json'), 'utf8')) as typeof owner; }
+  catch { return undefined; }
+  if (alive(owner?.bridge)) return false;
+  // Chrome, then the private display it was shown on, its accessibility bus and registry.
+  for (const pid of [owner?.chrome, owner?.display, owner?.bus, owner?.registry]) {
+    if (!alive(pid)) continue;
+    // Only a process that is still one of those: a reused process number is left alone.
+    // The registry's command line names no path, but its bus address, in its environment, does.
+    const command = await readFile(`/proc/${pid as number}/cmdline`, 'utf8').catch(() => '');
+    const environment = pid === owner.registry ? await readFile(`/proc/${pid as number}/environ`, 'utf8').catch(() => '') : '';
+    if (command.includes(path) || environment.includes(`AT_SPI_BUS_ADDRESS=unix:path=${path}/`)) { try { process.kill(pid as number, 'SIGKILL'); } catch { /* Already gone. */ } await new Promise<void>(resolve => { setTimeout(resolve, 300); }); }
+  }
+  return true;
 }
 /** Once per bridge process is enough: later leftovers belong to this process. */
 let swept: Promise<void> | undefined;

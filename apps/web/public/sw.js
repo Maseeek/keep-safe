@@ -22,6 +22,11 @@ self.addEventListener('push', (event) => {
     ? { sourceKey: intent.sourceKey, url: data.bridge, at: Date.now() } : null;
   if (moved) event.waitUntil((async () => {
     try {
+      // Only the computer these notifications were set up with can send one. It
+      // speaks for itself: an address for any other computer is not followed.
+      const key = (await self.registration.pushManager.getSubscription())?.options?.applicationServerKey;
+      const sender = key ? btoa(String.fromCharCode(...new Uint8Array(key))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '';
+      if (sender !== moved.sourceKey) return;
       const cache = await caches.open('keep-safe-link-v1');
       await cache.put('/__keep-safe/link', new Response(JSON.stringify(moved), { headers: { 'Content-Type': 'application/json' } }));
       for (const client of await self.clients.matchAll({ type: 'window', includeUncontrolled: true })) client.postMessage({ type: 'bridge-address', sourceKey: moved.sourceKey, url: moved.url });

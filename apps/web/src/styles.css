@@ -533,6 +533,9 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .welcome-step h1 { font-size: 1.875rem; text-wrap: balance; }
 .welcome-lead { font-size: 1.0625rem; display: flex; gap: 8px; align-items: center; }
 .welcome-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 18px; background: var(--accent-soft); color: var(--accent-strong); }
+.welcome-switch { display: grid; gap: 10px; margin: 0; padding: 14px 16px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); }
+.welcome-switch dt { font-size: 0.8125rem; color: var(--muted); }
+.welcome-switch dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; }
 .welcome-actions { margin-top: auto; padding-top: 16px; display: flex; flex-direction: column; gap: 8px; }
 .welcome-actions .button-quiet { width: 100%; }
 .welcome-list { display: flex; flex-direction: column; gap: 12px; counter-reset: step; }

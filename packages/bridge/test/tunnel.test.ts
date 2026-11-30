@@ -79,6 +79,31 @@ describe.skipIf(process.platform === 'win32')('secure public link', () => {
     expect(alive(process.pid)).toBe(true);
   }, 60_000);
 
+  it('ends a tunnel that has no address yet when the bridge stops, or when it is killed and Keep Safe is stopped', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'keep-safe-tunnel-'));
+    cleanup.push(async () => { await stopTunnel(directory); await rm(directory, { recursive: true, force: true }); });
+    const binary = join(directory, 'cloudflared');
+    await writeFile(binary, `#!/usr/bin/env node\nrequire('fs').writeFileSync(__dirname + '/pid', String(process.pid));\nsetInterval(() => {}, 1000);\n`);
+    await chmod(binary, 0o755);
+    const opening = async () => {
+      await rm(join(directory, 'pid'), { force: true });
+      const tunnel = startTunnel({ binary, port: 4999, directory, verify: false });
+      cleanup.push(async () => tunnel.stop());
+      await expect.poll(() => readFile(join(directory, 'pid'), 'utf8').catch(() => ''), { timeout: 10_000 }).not.toBe('');
+      const pid = Number(await readFile(join(directory, 'pid'), 'utf8'));
+      cleanup.push(async () => { if (alive(pid)) process.kill(pid, 'SIGKILL'); });
+      return { tunnel, pid };
+    };
+    const first = await opening();
+    first.tunnel.stop();
+    // At once: the bridge's process is about to end, so nothing can wait for it.
+    await expect.poll(() => alive(first.pid), { timeout: 300, interval: 20 }).toBe(false);
+    // A killed bridge runs none of that. The tunnel it left is recorded all the same.
+    const second = await opening();
+    await stopTunnel(directory);
+    await expect.poll(() => alive(second.pid), { timeout: 2000 }).toBe(false);
+  }, 30_000);
+
   it('reports failure when the program never gives an address', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'keep-safe-tunnel-'));
     cleanup.push(() => rm(directory, { recursive: true, force: true }));

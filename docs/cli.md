@@ -36,13 +36,13 @@ keep-safe down
 keep-safe status [--json]
 ```
 
-`up` starts the bridge as a background process and records it in `daemon.json`. It reuses a running bridge unless `--restart` is given, the route or port differs, or the bridge was started by an older Keep Safe release. A restart keeps the route you chose unless you pass `--route`. When several agents start it at the same moment, one bridge runs and all of them use it.
+`up` starts the bridge as a background process and records it in `daemon.json`. It reuses a running bridge unless `--restart` is given, the route or port differs, `--allow-local-urls` is new, or the bridge was started by an older Keep Safe release and no sign-in is open. A newer bridge is never replaced by an older release. The route and port you choose with `--route` and `--port` are kept, also after `down`, until you choose others. `--allow-local-urls` is kept until `down`. When several agents start it at the same moment, one bridge runs and all of them use it.
 
 Routes: `auto` (the default) opens a secure public link through a Cloudflare quick tunnel, fetching `cloudflared` into `~/.keep-safe/bin` the first time. `tailscale` keeps the connection inside your tailnet. `local` serves this computer only. `KEEP_SAFE_ROUTE` sets the default, and `KEEP_SAFE_CLOUDFLARED` points at a `cloudflared` program to use instead of fetching one. The [connection guide](connection.md#routes) compares them.
 
 The tunnel runs as its own process and is left running across `up --restart`, so the phone's address survives restarts and updates. The bridge replaces it if it ends.
 
-`down` stops the bridge, the tunnel, and the Tailscale Serve entry Keep Safe created. Stopping closes managed browsers and clears the in-memory request queue, so finish any active handoff first. Only a process that really is a background bridge is stopped: after a reboot the recorded process number can belong to another program, which is left alone.
+`down` stops the bridge, the tunnel, and the Tailscale Serve entry Keep Safe created. Stopping closes managed browsers and clears the in-memory request queue, so finish any active handoff first. An agent that was waiting for a sign-in is told, and does not start Keep Safe again. Its next `request_login` does. Only a process that really is a background bridge is stopped: after a reboot the recorded process number can belong to another program, which is left alone.
 
 `up` clears a lock left by a crashed bridge when the process named in the lock is gone or its number now belongs to a program that is not Keep Safe, the lock was written on this computer, and nothing answers on the port. Any other lock is left alone.
 
@@ -62,7 +62,7 @@ Installs, checks, or removes a user login service (`systemd --user` on Linux, `l
 keep-safe mcp
 ```
 
-Runs the MCP server over standard input and output. It starts the background bridge when a tool call finds none. See [integrations](integrations.md).
+Runs the MCP server over standard input and output. It starts the background bridge when an agent asks for a sign-in and finds none. See [integrations](integrations.md).
 
 ## doctor and rehearse
 
@@ -115,6 +115,7 @@ A running bridge holds `bridge.lock` in its configuration directory. If a bridge
 | `devices.json` | Paired phones: names, dates and key digests. No raw keys. |
 | `subscriptions.json` | Notification enrollments. |
 | `daemon.json` | The background bridge's process id, port and route. |
+| `settings.json` | The route and port you chose by name. |
 | `bridge.log`, `tunnel.log` | Startup and tunnel output. No keys, typed input or page content. |
 | `bridge.lock` | Held while a bridge or key operation uses this directory. |
 
