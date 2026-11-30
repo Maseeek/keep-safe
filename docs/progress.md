@@ -750,3 +750,7 @@ The owner asked how to open the sign-in form, and for it to be the default, then
 Not verified: a complete Google or GitHub sign-in with a connected account on the owner's phone.
 
 Found, not fixed: starting an agent session whose Keep Safe release differs replaces the running bridge, older or newer, and ends its sign-ins. This closed the owner's signed-in Supabase browser at 00:41.
+
+It happened again at 07:58: resuming the agent session started 0.11.0 from the main checkout in place of the 0.12.0 bridge. The GitHub sign-in request the owner opened at 01:00 was lost with it, so its result is unknown. Before that, at 01:02:49, systemd killed the Cloudflare tunnel because it had been started inside an agent session's scope and that session closed. The tunnel reopened at a new address while the request was open. A bridge or tunnel started from an agent session does not outlive it.
+
+Two real-Chrome checks in `desktop.test.ts` fail now and then. The password-focus check failed 3 of 14 runs on `main` and 1 of 14 on this branch. Once, `/proc/<pid>/cmdline` of the new Chrome read as empty; it did not recur in 17 further runs and the launch code is the same as `main`. Neither cause is proven.
