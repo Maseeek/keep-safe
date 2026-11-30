@@ -99,6 +99,8 @@ const inspectFormSource = String.raw`(() => {
     }
     const otpPattern = /(one[- ]?time|2fa|two[- ]?factor|totp|\botp\b|authenticator|verification code|security code|passcode|6[- ]?digit|confirmation code|\bcode\b|\bpin\b)/i;
     const emailPattern = /e-?mail/i;
+    // "Username or email address" takes either, so it is not an email box.
+    const eitherPattern = /\b(user\s*(name|id)|phone|mobile|member|handle)\b/i;
     const userPattern = /(user(name)?|login|account|identifier|handle|phone|mobile|member)/i;
     const submitPattern = /^(sign in|log in|login|next|continue|verify|submit|confirm|unlock|go)$/i;
 
@@ -109,7 +111,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Continue with Google',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+google\b|^google\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:accounts\.google\.com\/(?:o\/oauth2|gsi\/)|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*google\b|[?&](?:provider|connection|idp)=google\b)/i,
-        bare: /^google$/i,
+        bare: /^(?:google(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bgoogle\b/i,
       },
       {
@@ -117,7 +119,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Continue with GitHub',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+github\b|^github\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:github\.com\/login\/oauth|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*github\b|[?&](?:provider|connection|idp)=github\b)/i,
-        bare: /^github$/i,
+        bare: /^(?:github(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bgithub\b/i,
       },
       {
@@ -125,7 +127,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Sign in with Apple',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+apple(?:\s+(?:id|account))?\b|^apple(?:\s+(?:id|account))?\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:appleid\.apple\.com\/auth\/authorize|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*apple\b|[?&](?:provider|connection|idp)=apple\b)/i,
-        bare: /^apple(?:\s+(?:id|account))?$/i,
+        bare: /^(?:apple(?:\s+(?:id|account))?(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bapple(?:id)?\b/i,
       },
     ];
@@ -200,7 +202,7 @@ const inspectFormSource = String.raw`(() => {
         kind = 'password';
       } else if (item.ac.includes('one-time-code') || ((item.im === 'numeric' || item.type === 'number' || (item.maxLength >= 4 && item.maxLength <= 8)) && otpPattern.test(clue)) || otpPattern.test(item.label)) {
         kind = 'otp';
-      } else if (item.type === 'email' || item.ac.includes('email') || emailPattern.test(clue)) {
+      } else if (item.type === 'email' || (!eitherPattern.test(item.label) && (item.ac.includes('email') || emailPattern.test(clue)))) {
         kind = 'email';
       } else if (item.ac.includes('username') || userPattern.test(clue) || (hasPassword && (item.type === 'text' || item.type === 'tel'))) {
         kind = 'username';

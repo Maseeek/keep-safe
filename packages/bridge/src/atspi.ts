@@ -244,8 +244,8 @@ const scrollAnywhere = 6;
  * boxes (79) and links (88): any of these roles, whatever their state. */
 const controlRule = [[0, 0], 1, [], 1, (() => { const words = [0, 0, 0, 0]; for (const role of [40, 43, 79, 88]) words[role >> 5] |= 1 << (role & 31); return words; })(), 2, [], 1, false];
 
-const ssoNames: Array<{ provider: SsoProvider; name: string; pattern: RegExp }> = ([['google', 'Google', 'google'], ['github', 'GitHub', 'github'], ['apple', 'Apple', 'apple(?:\\s+(?:id|account))?']] as const)
-  .map(([provider, name, word]) => ({ provider, name, pattern: new RegExp(`(?:\\b(?:sign\\s*in|log\\s*in|login|continue|sign\\s*up|connect|auth(?:enticate)?|use)\\s+(?:with|via|using)\\s+${word}\\b|^${word}\\s+(?:sign\\s*in|log\\s*in|login|sso)$)`, 'i') }));
+const ssoNames: Array<{ provider: SsoProvider; name: string; bare: RegExp; pattern: RegExp }> = ([['google', 'Google', 'google'], ['github', 'GitHub', 'github'], ['apple', 'Apple', 'apple(?:\\s+(?:id|account))?']] as const)
+  .map(([provider, name, word]) => ({ provider, name, bare: new RegExp(`^(?:${word}(?:\\s+(?:logo|icon))?(?:\\s+|$)){1,2}$`, 'i'), pattern: new RegExp(`(?:\\b(?:sign\\s*in|log\\s*in|login|continue|sign\\s*up|connect|auth(?:enticate)?|use)\\s+(?:with|via|using)\\s+${word}\\b|^${word}\\s+(?:sign\\s*in|log\\s*in|login|sso)$)`, 'i') }));
 const providerSites: Record<string, SsoProvider> = { 'https://accounts.google.com': 'google', 'https://github.com': 'github', 'https://appleid.apple.com': 'apple', 'https://idmsa.apple.com': 'apple' };
 /** Words that make a button something other than a sign-in, such as "Connect with GitHub support". */
 const ssoReject = /\b(privacy|terms|policy|app\s*store|play\s*store|download|source|repo|repository|star|docs|documentation|status|blog|support|help|follow|community|license)\b/i;
@@ -258,13 +258,27 @@ export function ssoFromName(name: string, origin: string): SsoProvider | undefin
   return found && providerSites[origin] !== found ? found : undefined;
 }
 
+/** The provider a button names with nothing else, such as "GitHub", or
+ * "GitHub GitHub" when its logo is named too. That says little on its own, so
+ * it counts only for a button on a page that asks for a login. */
+export function ssoFromBareName(name: string, origin: string): SsoProvider | undefined {
+  const text = name.replace(/\s+/g, ' ').trim();
+  const found = ssoNames.find(item => item.bare.test(text))?.provider;
+  return found && providerSites[origin] !== found ? found : undefined;
+}
+
+/** A field for a verification code. Sites make these plain text boxes, so the
+ * type alone looks like a username's. Reads the field's label and id, never its text. */
+const codePattern = /one[- ]?time|2fa|two[- ]?factor|(?:^|[^a-z])t?otp(?:[^a-z]|$)|authenticat(?:ion|or)(?:\s+app)?\s+code|verification[-_ ]?code|security[-_ ]?code|confirmation[-_ ]?code|recovery[-_ ]?code|6[- ]?digit/i;
+export const asksForCode = (name: string, id = '') => codePattern.test(name) || codePattern.test(id);
+
 /** What a page asks for. Names of buttons and links are only compared with the
  * supported providers; no field's text is read and no page text is kept. */
 export interface PageControls {
   /** A password box is showing. */
   password: boolean;
-  /** An email or username box is showing. */
-  account: boolean;
+  /** An email or username box is showing. Only an email box turns a username away. */
+  account?: 'email' | 'username';
   providers: FormSsoOption[];
   /** Where a provider's button is on the display, scrolled into view. Empty
    * when it is gone or something covers it. */
@@ -282,6 +296,8 @@ export function focusFrom(role: string, attributes: Record<string, string>, stat
 /** The field the keyboard types into now, and the website it belongs to. */
 export interface FocusTarget {
   state: FocusState;
+  /** The field asks for a verification code. */
+  code: boolean;
   /** Scheme, host and port shared by every document from the field up to its
    * window. Empty when they differ or any has no web address, as in another
    * site's frame, Chrome's own address bar or an error page. */
@@ -410,14 +426,15 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
     /** Walks from a focused object up to its window. Chrome names a page's
      * root "document web"; no page content can give itself that role. */
     const climb = async (sender: string, path: string) => {
-      const ancestors: string[] = []; const documents: Array<{ path: string; address: string }> = [];
+      const ancestors: string[] = []; const landmarks: string[] = []; const documents: Array<{ path: string; address: string }> = [];
       let at = path;
       for (let depth = 0; depth < 250; depth++) {
         const [[role], parent] = await Promise.all([bridge.call(sender, at, 'org.a11y.atspi.Accessible', 'GetRoleName'), property(sender, at, 'Parent')]);
         if (role === 'document web') documents.push({ path: at, address: await addressOf(sender, at) });
+        if (role === 'landmark' || role === 'footer') landmarks.push(at);
         const [, above] = parent as [string, string];
         // The window is the last object before the application itself.
-        if (above === '/org/a11y/atspi/accessible/root') return { ancestors, documents, window: at };
+        if (above === '/org/a11y/atspi/accessible/root') return { ancestors, landmarks, documents, window: at };
         if (!above || above.endsWith('/null')) return undefined;
         ancestors.push(above); at = above;
       }
@@ -430,9 +447,24 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
         const [[role], name, states] = await Promise.all([object('GetRoleName'), property(owner, path, 'Name'), statesOf(owner, path)]);
         return { owner, path, role: role as string, name: String(name ?? ''), states };
       }));
-      let password = false; let account = false;
+      let password = false; let account: PageControls['account'];
       const providers: FormSsoOption[] = [];
       const buttons = new Map<SsoProvider, { owner: string; path: string }>();
+      const bare: Array<{ owner: string; path: string; name: string; provider: SsoProvider }> = [];
+      const offer = (provider: SsoProvider, { owner, path, name }: { owner: string; path: string; name: string }) => {
+        buttons.set(provider, { owner, path });
+        providers.push({ provider, label: name.replace(/\s+/g, ' ').trim().slice(0, 48) });
+      };
+      /** Site navigation and footers link to a project's GitHub page under the same bare name. */
+      const inNavigation = async (path: string) => {
+        const landmarks = (await climb(sender, path).catch(() => undefined))?.landmarks;
+        if (!landmarks) return true;
+        for (const landmark of landmarks) {
+          const attributes = Object.fromEntries((await bridge.call(sender, landmark, 'org.a11y.atspi.Accessible', 'GetAttributes'))[0] as Array<[string, string]>);
+          if (/\b(?:navigation|contentinfo)\b/.test(attributes['xml-roles'] ?? '') || ['nav', 'footer'].includes(attributes.tag ?? '')) return true;
+        }
+        return false;
+      };
       /** Whether the page itself holds a control. Google draws its own button
        * in a frame; no other site's frame can offer a sign-in. */
       const belongs = async (path: string, provider?: SsoProvider) => {
@@ -450,14 +482,19 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
           const [attributes] = await bridge.call(owner, path, 'org.a11y.atspi.Accessible', 'GetAttributes') as [Array<[string, string]>];
           const type = Object.fromEntries(attributes)['text-input-type'];
           if (type === 'search' || !(type === 'email' || /e-?mail|user\s*name|\blog\s?in\b/i.test(name))) continue;
-          if (await belongs(path)) account = true;
+          if (await belongs(path)) account = type === 'email' ? 'email' : 'username';
         } else {
           const provider = ssoFromName(name, origin);
-          if (!provider || buttons.has(provider) || !await belongs(path, provider)) continue;
-          buttons.set(provider, { owner, path });
-          providers.push({ provider, label: name.replace(/\s+/g, ' ').trim().slice(0, 48) });
+          if (provider) { if (!buttons.has(provider) && await belongs(path, provider)) offer(provider, { owner, path, name }); continue; }
+          const named = role === 'link' ? undefined : ssoFromBareName(name, origin);
+          if (named) bare.push({ owner, path, name, provider: named });
         }
       }
+      // Only once the whole page is known to ask for a login.
+      if (password || account) for (const item of bare) {
+        if (!buttons.has(item.provider) && await belongs(item.path) && !await inNavigation(item.path)) offer(item.provider, item);
+      }
+      providers.sort((a, b) => ssoNames.findIndex(item => item.provider === a.provider) - ssoNames.findIndex(item => item.provider === b.provider));
       return {
         password, account, providers,
         async locate(provider) {
@@ -508,10 +545,14 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
       // Two unrelated focused objects: which one takes keys is not certain.
       if (!inner || found.some(item => item !== inner && (item.sender !== inner.sender || !inner.ancestors.includes(item.path)))) return undefined;
       const state = await describe(inner.sender, inner.path);
+      const code = state.editable && state.kind !== 'password' && await (async () => {
+        const [name, [attributes]] = await Promise.all([property(inner.sender, inner.path, 'Name'), bridge.call(inner.sender, inner.path, 'org.a11y.atspi.Accessible', 'GetAttributes')]);
+        return asksForCode(String(name ?? ''), Object.fromEntries(attributes as Array<[string, string]>).id);
+      })();
       const origins = new Set(inner.documents.map(item => webOrigin(item.address)));
       const { sender, path, window, documents } = inner;
       return {
-        state,
+        state, code,
         origin: origins.size === 1 ? [...origins][0] : '',
         async holds() {
           try {

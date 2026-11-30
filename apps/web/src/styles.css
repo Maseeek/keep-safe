@@ -710,6 +710,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .guided-site-pill { display: inline-flex; align-items: center; align-self: flex-start; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font-size: 0.8125rem; font-weight: 600; max-width: 100%; overflow-wrap: anywhere; }
 .guided-warn { color: var(--warn) !important; background: var(--warn-soft); padding: 8px 10px; border-radius: 10px; }
 .guided-vault-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--r-m); background: var(--surface-2); border: 1px solid var(--line); }
+.guided-vault-box > strong { font-size: 0.9375rem; overflow-wrap: anywhere; }
 .guided-pm-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); font-size: 0.8125rem; color: var(--muted); }
 .guided-pm-bar span { min-width: 0; overflow-wrap: anywhere; }
 .guided-pm-bar strong { color: var(--text); }
@@ -785,6 +786,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .guided-sso-divider { margin: 4px 0 0; text-align: center; font-size: 0.8125rem; color: var(--muted); }
 .sso-add-form { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .guided-sso-prompt { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: var(--r-m); background: var(--accent-soft); border: 1px solid var(--accent); }
+.guided-sso-prompt.is-secondary { background: var(--surface-2); border-color: var(--line); }
 .guided-sso-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .guided-sso-head > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .guided-sso-head strong { font-size: 0.9375rem; color: var(--text); }

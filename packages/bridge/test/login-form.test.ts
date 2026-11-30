@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createBridge } from '../src/server';
 import { BridgeClient } from '../../mcp/src/client';
 import type { FormState, ServerMessage } from '../../shared/src/protocol';
+import { createLoginFormController } from '../src/login-form';
 
 const ownerToken = 'form-test-owner';
 const agentToken = 'form-test-agent';
@@ -423,5 +424,30 @@ describe('guided form-first sign-in over bridge WebSocket', () => {
     owner.send({ type: 'inspect-form' });
     const finalState = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-state' }> => m.type === 'form-state' && m.requestId === ssoReq.id && m.state.stage === 'signed-in', 10_000);
     expect(finalState.state.origin).toBe(siteOrigin);
+  }, 60_000);
+
+  it('reads a box that takes a username or an email as a username box, and a logo with a name as one provider', async () => {
+    const browser = await chromium.launch();
+    cleanups.push(() => browser.close());
+    const page = await browser.newPage();
+    const forms: Record<string, string> = {
+      '/github': '<label for=u>Username or email address</label><input id=u name=login autocomplete=username><input type=password>',
+      '/phone': '<label for=u>Email or phone</label><input id=u type=text name=identifier><input type=password>',
+      '/email': '<label for=u>Email</label><input id=u name=login_email autocomplete=username><input type=password>',
+      '/named': '<label for=u>Email</label><input id=u type=email><input type=password><button type=button><svg><title>GitHub</title></svg>GitHub</button><button type=button>SSO</button>',
+      '/none': '<button type=button>GitHub</button>',
+    };
+    await page.route('https://forms.example/**', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><form>${forms[new URL(route.request().url()).pathname]}</form>` }));
+    const inspect = async (path: string) => {
+      await page.goto(`https://forms.example${path}`);
+      return createLoginFormController(() => page, page.url()).inspect();
+    };
+    const kinds = async (path: string) => (await inspect(path)).fields.map(item => item.kind);
+    expect(await kinds('/github')).toEqual(['username', 'password']);
+    expect(await kinds('/phone')).toEqual(['username', 'password']);
+    expect(await kinds('/email')).toEqual(['email', 'password']);
+    expect(await kinds('/named')).toEqual(['email', 'password']);
+    expect((await inspect('/named')).providers?.map(item => item.provider)).toEqual(['github']);
+    expect((await inspect('/none')).providers).toBeUndefined();
   }, 60_000);
 });

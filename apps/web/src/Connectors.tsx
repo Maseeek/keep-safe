@@ -114,7 +114,7 @@ export function Connectors({ isDemo }: { isDemo: boolean }) {
           <form className="sso-add-form" method="post" action={`#connect-${provider}`} autoComplete="on" onSubmit={event => { void submit(event, provider); }}>
             <div className="guided-field">
               <label htmlFor={`sso-user-${provider}`}>{meta.usernameLabel}</label>
-              <input ref={userInput} id={`sso-user-${provider}`} name="username" type={meta.usernameInputType} inputMode={meta.usernameInputType === "email" ? "email" : "text"}
+              <input ref={userInput} id={`sso-user-${provider}`} name="username" type="text" inputMode={meta.usernameInputMode}
                 autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder={meta.usernamePlaceholder} required />
             </div>
             <div className="guided-field">

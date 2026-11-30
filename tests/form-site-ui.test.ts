@@ -19,14 +19,16 @@ describe('the site a sign-in form is for', () => {
   beforeAll(async () => { browser = await chromium.launch(); });
   afterAll(async () => { await browser?.close(); });
 
-  async function open(initial: FormState, results: Array<{ ok: boolean; message?: string; state: FormState }> = []) {
+  async function open(initial: FormState, results: Array<{ ok: boolean; message?: string; state: FormState }> = [], connected = false) {
     const submitted: Array<{ values: unknown; expectedOrigin?: string }> = [];
     let push: (state: FormState) => void = () => {};
+    // The bridge asks again by itself, and the page is still where it last was.
+    let current = initial;
     const pressed: Array<{ provider: string; expectedOrigin?: string }> = [];
     const session = {
       cdpUrl: undefined, pageUrl: undefined,
       async frame() { return { data: image, width: 500, height: 720, url: `${requested}/login`, addressInView: true, navigationAvailable: true }; },
-      async input() {}, async inspectForm() { return initial; },
+      async input() {}, async inspectForm() { return current; },
       onFormState(listener: (state: FormState) => void) { push = listener; return () => {}; },
       async submitForm(values: unknown, expectedOrigin?: string) { submitted.push({ values, expectedOrigin }); return results.shift() ?? { ok: true, state: ready(requested) }; },
       async clickSso(provider: string, expectedOrigin?: string) { pressed.push({ provider, expectedOrigin }); return { ok: true, state: ready('https://github.com') }; },
@@ -37,10 +39,29 @@ describe('the site a sign-in form is for', () => {
     await client.create({ agent: 'Site test', title: 'Sign in to Example', url: `${requested}/login`, ttlSeconds: 120 });
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const page = await context.newPage();
-    await page.goto(`${bridge.url}/#${new URLSearchParams({ bridge: bridge.url, token: 'site-owner' })}`);
+    // Passkeys need a named host.
+    const app = connected ? bridge.url.replace('127.0.0.1', 'localhost') : bridge.url;
+    if (connected) {
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('WebAuthn.enable');
+      await cdp.send('WebAuthn.addVirtualAuthenticator', { options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true } });
+    }
+    await page.goto(`${app}/#${new URLSearchParams({ bridge: app, token: 'site-owner' })}`);
+    if (connected) {
+      const tabs = page.getByRole('navigation', { name: 'Mobile navigation' });
+      await tabs.getByRole('button', { name: 'Connectors' }).click();
+      for (const [name, username, password] of [['Google', 'owner@gmail.invalid', 'synthetic-google-8'], ['GitHub', 'octo-owner', 'synthetic-github-8']]) {
+        await page.getByRole('button', { name: `Connect ${name}`, exact: true }).click();
+        await page.locator(`#sso-user-${name.toLowerCase()}`).fill(username);
+        await page.locator(`#sso-pass-${name.toLowerCase()}`).fill(password);
+        await page.getByRole('button', { name: `Save ${name} with passkey`, exact: true }).click();
+        await page.getByText(`${name} connected on this phone.`).waitFor();
+      }
+      await tabs.getByRole('button', { name: 'Inbox' }).click();
+    }
     await page.getByRole('button', { name: /Sign in to Example/ }).click();
     await page.getByRole('button', { name: 'Approve & open', exact: true }).click();
-    return { page, submitted, pressed, push: (state: FormState) => push(state), async close() { await context.close(); await bridge.close(); } };
+    return { page, submitted, pressed, push: (state: FormState) => { current = state; push(state); }, fail: (result: { ok: boolean; message?: string; state: FormState }) => { results.push(result); }, async close() { await context.close(); await bridge.close(); } };
   }
 
   it('opens at once but sends nothing until the site is known, keeping what was typed', async () => {
@@ -123,6 +144,83 @@ describe('the site a sign-in form is for', () => {
       await form.waitFor();
     } finally { await test.close(); }
   });
+
+  it('takes a username that is not an email address, whichever box the page has', async () => {
+    for (const kind of ['username', 'email'] as const) {
+      const test = await open({ ...ready(requested), fields: [{ kind, label: 'Email or username' }, fields[1]] });
+      try {
+        await test.page.locator('#guided-username').fill('octo-owner');
+        await test.page.locator('#guided-password').fill('synthetic-site-form-7');
+        await test.page.getByRole('button', { name: 'Sign in', exact: true }).click();
+        await expect.poll(() => test.submitted).toEqual([{ values: [{ kind, value: 'octo-owner' }, { kind: 'password', value: 'synthetic-site-form-7' }], expectedOrigin: requested }]);
+      } finally { await test.close(); }
+    }
+  });
+
+  it('puts the login saved for this site first, fills the boxes with it on request, and sends it nowhere else', async () => {
+    const github: FormState = { stage: 'credentials', origin: 'https://github.com', fields: [{ kind: 'username', label: 'Email or username' }, fields[1]], providers: [{ provider: 'google', label: 'Continue with Google' }, { provider: 'apple', label: 'Continue with Apple' }], canSubmit: true };
+    const test = await open({ ...ready(requested), origin: requested }, [{ ok: false, message: 'Check the live browser.', state: github }], true);
+    const { page } = test;
+    try {
+      const user = page.locator('#guided-username'); const pass = page.locator('#guided-password');
+      const fill = page.getByRole('button', { name: 'Only fill the boxes below' });
+      await user.waitFor();
+      expect(await fill.count()).toBe(0);
+      test.push(github);
+      const own = page.getByRole('button', { name: 'Sign in with saved GitHub', exact: true });
+      const google = page.getByRole('button', { name: 'Sign in with saved Google', exact: true });
+      await own.waitFor();
+      expect((await own.boundingBox())!.y).toBeLessThan((await google.boundingBox())!.y);
+      expect(await user.inputValue()).toBe('');
+      await fill.click();
+      await expect.poll(() => user.inputValue()).toBe('octo-owner');
+      expect(await pass.inputValue()).toBe('synthetic-github-8');
+      expect(await pass.getAttribute('type')).toBe('password');
+      // The boxes are below the saved login, and Sign in is brought into view with them.
+      const signIn = page.getByRole('button', { name: 'Sign in', exact: true });
+      expect(await signIn.evaluate(button => { const card = button.closest('.guided-card')!.getBoundingClientRect(); return button.getBoundingClientRect().bottom <= card.bottom + 1; })).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      // Nothing is sent until the owner says so.
+      expect(test.submitted).toEqual([]);
+      // Another site never gets to see what was filled, even sent in the moment
+      // the form already names the new site and the boxes are not yet empty.
+      await page.evaluate(() => {
+        const pill = document.querySelector('.guided-site-pill')!;
+        const form = document.querySelector<HTMLFormElement>('form.guided-login-form')!;
+        const watch = new MutationObserver(() => {
+          if (pill.textContent?.includes('github.com')) return;
+          watch.disconnect();
+          (window as Window & { heldAtSend?: boolean }).heldAtSend = !!form.querySelector<HTMLInputElement>('#guided-password')!.value;
+          form.requestSubmit();
+        });
+        watch.observe(pill, { subtree: true, childList: true, characterData: true });
+      });
+      test.push(ready(elsewhere));
+      await page.locator('.guided-warn').waitFor();
+      await page.locator('.guided-error').filter({ hasText: 'your saved login was not sent' }).waitFor();
+      expect(await page.evaluate(() => (window as Window & { heldAtSend?: boolean }).heldAtSend)).toBe(true);
+      await expect.poll(() => pass.inputValue()).toBe('');
+      expect(await fill.count()).toBe(0);
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await page.locator('.guided-error').filter({ hasText: 'Enter your sign-in details' }).waitFor();
+      expect(test.submitted).toEqual([]);
+      test.push(github);
+      await fill.click();
+      await expect.poll(() => user.inputValue()).toBe('octo-owner');
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      const sent = { values: [{ kind: 'username', value: 'octo-owner' }, { kind: 'password', value: 'synthetic-github-8' }], expectedOrigin: 'https://github.com' };
+      await expect.poll(() => test.submitted).toEqual([sent]);
+      expect(await pass.inputValue()).toBe('');
+      // One tap does both, and a failure is said beside the button that caused it.
+      test.fail({ ok: false, message: 'The field changed before typing finished.', state: github });
+      await own.click();
+      await expect.poll(() => test.submitted).toEqual([sent, sent]);
+      const error = page.locator('.guided-error');
+      await error.filter({ hasText: 'The field changed' }).waitFor();
+      expect((await error.boundingBox())!.y).toBeLessThan((await own.boundingBox())!.y);
+      expect(await page.locator('body').innerText()).not.toContain('synthetic-github-8');
+    } finally { await test.close(); }
+  }, 60_000);
 
   it('offers the page\'s own sign-in buttons without a saved account, even with no password box', async () => {
     const test = await open({ stage: 'credentials', origin: requested, fields: [], providers: [{ provider: 'github', label: 'Continue with GitHub' }], canSubmit: false });

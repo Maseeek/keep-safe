@@ -2,6 +2,14 @@
 
 ## 30 November 2026
 
+### GitHub sign-in on Render, saved logins that fill, and usernames (0.12.1)
+
+- A button that holds only a provider's name, such as Render's **GitHub** and **Google**, is now offered in desktop sign-in. 0.12.0 knew only wordings such as **Continue with GitHub**, so it showed none of them. A bare name counts only for a button, on a page that itself has a login box, and never in site navigation or a footer. A logo that is named too (**GitHub GitHub**) no longer hides the button, in either kind of browser.
+- The form's username box takes a username. It was an email box whenever a site was in a Chrome window, and on any site whose label mentions email, such as GitHub's **Username or email address**, so the phone refused a name without an `@`. The same goes for the boxes in **Passwords** and **Connectors**.
+- A login saved for the site on screen comes first and says which it is (**Sign in with saved GitHub**), above signing in through another provider. **Only fill the boxes below** puts it in the form, to check before sending. Filled values are cleared after two minutes, when the app is hidden and when the page changes, and are never sent to another site.
+- When a saved login or a provider's button fails, the reason is beside it instead of below the form.
+- In desktop sign-in, a plain text box for a verification code, such as GitHub's, opens the code card. It was taken for a username box. It is known by its label and id, never by its text.
+
 ### Connectors, and the sign-in form by default (0.12.0)
 
 - **Connectors** is a page of its own for the accounts that sign in to other websites. Google and GitHub are supported; Apple is listed with its limits. It replaces the list in **Settings → Saved logins**. The demo never asks for a login there. The **Connect** tab is now **Devices**.

@@ -32,7 +32,7 @@ export interface SsoProviderMeta {
   readonly allowedOrigins: readonly string[];
   readonly usernameLabel: string;
   readonly usernamePlaceholder: string;
-  readonly usernameInputType: "email" | "text";
+  readonly usernameInputMode: "email" | "text";
 }
 
 export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
@@ -43,7 +43,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://accounts.google.com"],
     usernameLabel: "Google email",
     usernamePlaceholder: "you@gmail.com",
-    usernameInputType: "email",
+    usernameInputMode: "email",
   },
   github: {
     id: "github",
@@ -52,7 +52,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://github.com"],
     usernameLabel: "GitHub username or email",
     usernamePlaceholder: "Username or email",
-    usernameInputType: "text",
+    usernameInputMode: "text",
   },
   apple: {
     id: "apple",
@@ -61,7 +61,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://appleid.apple.com", "https://idmsa.apple.com"],
     usernameLabel: "Apple Account email",
     usernamePlaceholder: "you@icloud.com",
-    usernameInputType: "email",
+    usernameInputMode: "email",
   },
 };
 

@@ -933,7 +933,7 @@ export function BrowserPanel({
                     ref={credentialUser}
                     id="credential-username"
                     name="username"
-                    type={target?.kind === "email" ? "email" : "text"}
+                    type="text"
                     inputMode={target?.kind === "email" ? "email" : "text"}
                     autoComplete="username"
                     autoCapitalize="none"

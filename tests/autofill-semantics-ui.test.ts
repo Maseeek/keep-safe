@@ -52,7 +52,7 @@ describe('Android / Pixel 7 password manager autofill semantics (#23)', () => {
         method: 'post',
         action: '#sign-in',
         autocomplete: 'on',
-        user: { visible: true, disabled: false, readOnly: false, autocomplete: 'username', type: 'email' },
+        user: { visible: true, disabled: false, readOnly: false, autocomplete: 'username', type: 'text' },
         pass: { visible: true, disabled: false, readOnly: false, autocomplete: 'current-password', type: 'password' },
       });
       expect(await page.getByRole('button', { name: /Copy site/ }).isVisible()).toBe(true);

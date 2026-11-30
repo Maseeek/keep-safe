@@ -197,6 +197,44 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools?.accessibil
     expect(other.requests).not.toContain('/frame-pressed');
   }, 90_000);
 
+  it('offers buttons that only name the provider, where the page itself asks for a login', async () => {
+    const provider = await startSite(() => field('user', 'text', 'aria-label="Username or email address" autofocus') + field('pass', 'password'));
+    const logo = `<svg role=img aria-label=GitHub width=20 height=20></svg>`;
+    const site = await startSite(path => {
+      const named = button(`${logo} GitHub`, provider.origin + '/') + button('Google', '/google') + button('SSO', '/sso');
+      return path === '/login' ? `<nav>${button('Apple', '/nav-pressed')}</nav>${field('email', 'email', 'aria-label=Email')}${field('pass', 'password')}${named}<footer>${button('Apple', '/footer-pressed')}</footer><a href="/link-pressed">Apple</a>`
+        : `<h1>Integrations</h1>${named}`;
+    });
+    let session = await open(site.origin + '/login');
+    await offers(session, ['google', 'github']);
+    expect((await session.inspectForm!()).fields[0]).toEqual({ kind: 'email', label: 'Email' });
+    expect((await session.clickSso!('apple', site.origin)).ok).toBe(false);
+    // A username box is never reported as an email box.
+    expect(await session.clickSso!('github', site.origin)).toMatchObject({ ok: true, state: { origin: provider.origin, fields: [{ kind: 'username' }, { kind: 'password' }] } });
+    expect((await session.submitForm!([{ kind: 'username', value: 'octo-owner' }, login[1]], provider.origin)).ok).toBe(true);
+    await expect.poll(() => provider.typed.at(-1), { timeout: 5000 }).toBe(`pass=${secret}`);
+    expect(provider.typed).toContain('user=octo-owner');
+    expect(site.typed).toEqual([]);
+    expect(site.requests.filter(path => path.includes('pressed'))).toEqual([]);
+    await session.close();
+    // The same buttons where nothing asks for a login are not a way to sign in.
+    session = await open(site.origin + '/integrations');
+    await reaches(session, site.origin);
+    await pause(3000);
+    expect((await session.inspectForm!()).providers).toBeUndefined();
+  }, 90_000);
+
+  it('asks for a code, not a login, when a plain box is for a verification code', async () => {
+    const site = await startSite(() => `<label for=otp>Device verification code</label>${field('otp', 'text', 'inputmode=numeric autocomplete=one-time-code autofocus')}`);
+    const session = await open(site.origin + '/');
+    await expect.poll(async () => (await session.inspectForm!()).stage, { timeout: 20_000, interval: 250 }).toBe('otp');
+    // A saved login is not typed into it.
+    expect((await session.submitForm!(login, site.origin)).ok).toBe(false);
+    expect(site.typed).toEqual([]);
+    expect((await session.submitForm!([{ kind: 'otp', value: '135790' }], site.origin)).ok).toBe(true);
+    await expect.poll(() => site.typed.at(-1), { timeout: 5000 }).toBe('otp=135790');
+  }, 60_000);
+
   it('gives way to the live browser on a page that asks for nothing', async () => {
     const site = await startSite(() => '<h1>Dashboard</h1><p>Nothing to fill in</p>');
     const session = await open(site.origin + '/');

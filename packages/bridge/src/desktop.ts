@@ -227,7 +227,7 @@ export async function openDesktopSession(input: {
   };
   /** Until Chrome has loaded the page, the form waits instead of giving way to the live browser. */
   const loadingUntil = Date.now() + 15_000;
-  const bothFields = (): FormState['fields'] => [{ kind: 'email', label: 'Email or username' }, { kind: 'password', label: 'Password' }];
+  const bothFields = (account: 'email' | 'username' = 'username'): FormState['fields'] => [{ kind: account, label: account === 'email' ? 'Email' : 'Email or username' }, { kind: 'password', label: 'Password' }];
   const liveBrowser = (origin = ''): FormState => ({ stage: 'browser', origin, fields: [] });
   const unknownSite = (): FormState => formSubmitted || Date.now() > loadingUntil ? liveBrowser()
     : { stage: 'credentials', origin: '', fields: bothFields(), canSubmit: false, hint: 'Waiting for the website to load.' };
@@ -237,12 +237,12 @@ export async function openDesktopSession(input: {
     if (!target?.origin) return unknownSite();
     const { state, origin } = target;
     if (state.editable && state.kind === 'password') return { stage: 'credentials', origin, fields: [{ kind: 'password', label: 'Password' }], canSubmit: true };
-    if (state.editable && state.kind === 'numeric') return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
+    if (state.editable && (state.kind === 'numeric' || target.code)) return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
     const typing = state.editable && (state.kind === 'email' || state.kind === 'text');
     const page = await target.page();
     const providers = page?.providers.length ? { providers: page.providers } : {};
     // Once something was submitted, an email box alone may be a newsletter's.
-    if (typing || page?.password || (page?.account && !formSubmitted)) return { stage: 'credentials', origin, fields: bothFields(), ...providers, canSubmit: true };
+    if (typing || page?.password || (page?.account && !formSubmitted)) return { stage: 'credentials', origin, fields: bothFields(typing ? (state.kind === 'email' ? 'email' : 'username') : page?.account), ...providers, canSubmit: true };
     if (page?.providers.length) return { stage: 'credentials', origin, fields: [], ...providers, canSubmit: false };
     // A page still loading, or one that cannot be read, is taken for a sign-in
     // until something was submitted. A page that asks for nothing is not.
@@ -536,7 +536,7 @@ export async function openDesktopSession(input: {
           await typeValue(password, true); await enter();
           return { ok: true, state: await settleAfterSubmit() };
         }
-        if (first.state.kind === 'numeric') {
+        if (first.state.kind === 'numeric' || first.code) {
           const code = pick('otp', 'text');
           if (!code) return { ok: false, message: 'Enter the verification code first.', state: await formFrom(first) };
           await typeValue(code, false); await enter();
