@@ -374,6 +374,10 @@ export async function openDesktopSession(input: {
       } else throw new Error('This browser takes taps, scrolling, drags and typing.');
     },
     releasePointers() { if (managed) return managed.releasePointers?.(); return release(); },
+    async clickSso(provider: import('../../shared/src/protocol').SsoProvider, expectedOrigin?: string) {
+      if (managed?.clickSso) return managed.clickSso(provider, expectedOrigin);
+      return { ok: false, message: 'Switch to the live browser to use that sign-in button here.', state: await (managed?.inspectForm ? managed.inspectForm() : Promise.resolve({ stage: 'browser' as const, origin: '', fields: [] })) };
+    },
     async inspectForm() {
       if (managed?.inspectForm) return managed.inspectForm();
       signIn();

@@ -759,6 +759,29 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   margin-bottom: 8px;
 }
 
+/* Saved Google / GitHub / Apple SSO settings and contextual form prompt */
+.provider-icon { flex: none; display: inline-block; }
+.sso-settings-group { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.sso-settings-group h3 { font-size: 0.9375rem; font-weight: 600; margin: 0; }
+.sso-provider-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.sso-provider-item { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border-radius: var(--r-m); background: var(--surface-2); border: 1px solid var(--line); }
+.sso-provider-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.sso-provider-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sso-provider-info > div { display: flex; flex-direction: column; min-width: 0; }
+.sso-provider-info strong { font-size: 0.9375rem; line-height: 1.25; }
+.sso-provider-info small { font-size: 0.8125rem; color: var(--muted); }
+.sso-provider-badge { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--text); }
+.sso-provider-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.sso-add-form { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.guided-sso-prompt { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: var(--r-m); background: var(--accent-soft); border: 1px solid var(--accent); }
+.guided-sso-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.guided-sso-head > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.guided-sso-head strong { font-size: 0.9375rem; color: var(--text); }
+.guided-sso-head p { font-size: 0.8125rem; color: var(--muted); margin: 0; }
+.guided-sso-head .button { flex: none; }
+.guided-sso-actions { display: flex; flex-direction: column; gap: 8px; }
+.guided-sso-button { width: 100%; justify-content: center; }
+
 .site-profile-row {
   align-items: flex-start;
   justify-content: space-between;

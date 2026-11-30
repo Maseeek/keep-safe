@@ -7,7 +7,7 @@ import { createLoginFormController } from './login-form';
 import { chooseBrowser, launchChrome, type ChromeProcess } from './chrome';
 import { findDesktopTools, openDesktopSession } from './desktop';
 import { randomUUID } from 'node:crypto';
-import type { BrowserTab, EditableKind, FormState, FormSubmitValue, NavigationDirection, PageControlsSnapshot, ViewportRequest } from '../../shared/src/protocol';
+import type { BrowserTab, EditableKind, FormState, FormSubmitValue, NavigationDirection, PageControlsSnapshot, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 export { validateTargetUrl } from './network';
 
 export interface BrowserFrame {
@@ -54,6 +54,8 @@ export interface BrowserSession {
   onFormState?(listener: (state: FormState) => void): () => void;
   /** Fills and submits the current login/2FA step with trusted input. Never logs or returns values. */
   submitForm?(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
+  /** Clicks a detected social sign-in button (Google, GitHub, Apple) and reports the resulting page state. */
+  clickSso?(provider: SsoProvider, expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
   navigate?(direction: NavigationDirection): Promise<void>;
   prepareHandoff?(): Promise<void>;
   /** Saves cookies for `origin` into an opt-in persistent profile directory (never passwords). */
@@ -655,36 +657,45 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
     selectActivePage();
     if (closed || page.isClosed()) throw new Error('This browser page is closed.');
     const target = page; const source = target.url(); const generation = documentGeneration; const popups = popupGeneration;
-    const monitor = await ensurePopupMonitor(target);
-    // Captured as the page is: the text caret stays visible and animations
-    // keep running. Chromium's own capture is used directly because a
-    // Playwright screenshot of a Chrome window can stall while the page navigates.
-    // A capture asked for at the instant a page is replaced may never be
-    // answered. Ask once more after a moment and take whichever answers,
-    // so a busy computer is not mistaken for a broken view.
-    const session = monitor.session!;
-    const image = await new Promise<{ data: string }>((resolve, reject) => {
-      let settled = false;
-      const finish = (work: () => void) => { if (settled) return; settled = true; clearTimeout(again); clearTimeout(limit); work(); };
-      const ask = () => {
-        session.send('Page.captureScreenshot', { format: 'jpeg', quality, optimizeForSpeed }).then(result => finish(() => resolve(result)), error => {
-          // Chromium says the first when the page has nothing painted yet, such as just after
-          // opening, and the second while one page replaces another. Neither ends the view.
-          if (!settled && /Unable to capture screenshot|Not attached to an active page/.test(String((error as Error | null)?.message))) setTimeout(() => { if (!settled) ask(); }, 100);
-          else finish(() => reject(error));
-        });
-      };
-      const again = setTimeout(ask, 1200);
-      const limit = setTimeout(() => finish(() => reject(new Error('The browser did not produce an image.'))), 5000);
-      ask();
-    }).catch((error: unknown) => {
-      // A window that closed or gave way during the capture is a change of
+    let image: { data: string };
+    let shown: { width: number; height: number };
+    try {
+      const monitor = await ensurePopupMonitor(target);
+      // Captured as the page is: the text caret stays visible and animations
+      // keep running. Chromium's own capture is used directly because a
+      // Playwright screenshot of a Chrome window can stall while the page navigates.
+      // A capture asked for at the instant a page is replaced may never be
+      // answered. Ask once more after a moment and take whichever answers,
+      // so a busy computer is not mistaken for a broken view.
+      const session = monitor.session!;
+      image = await new Promise<{ data: string }>((resolve, reject) => {
+        let settled = false;
+        const finish = (work: () => void) => { if (settled) return; settled = true; clearTimeout(again); clearTimeout(limit); work(); };
+        const ask = () => {
+          session.send('Page.captureScreenshot', { format: 'jpeg', quality, optimizeForSpeed }).then(result => finish(() => resolve(result)), error => {
+            // Chromium says the first when the page has nothing painted yet, such as just after
+            // opening, and the second while one page replaces another. Neither ends the view.
+            if (!settled && /Unable to capture screenshot|Not attached to an active page/.test(String((error as Error | null)?.message))) setTimeout(() => { if (!settled) ask(); }, 100);
+            else finish(() => reject(error));
+          });
+        };
+        const again = setTimeout(ask, 1200);
+        const limit = setTimeout(() => finish(() => reject(new Error('The browser did not produce an image.'))), 5000);
+        ask();
+      });
+      shown = chrome ? { ...size } : target.viewportSize() ?? await target.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    } catch (error) {
+      // A window that closed (e.g. an OAuth popup) or gave way during the capture is a change of
       // page, and the next capture shows the new one. The view has not failed.
       selectActivePage();
-      if (!closed && !page.isClosed() && (target !== page || target.url() !== source || generation !== documentGeneration || popups !== popupGeneration)) throw new BrowserFrameChangedError();
+      const message = error instanceof Error ? error.message : String(error);
+      const transientTarget = /(Target closed|Session closed|has been closed|Connection closed|Not attached to an active page|Execution context was destroyed)/i.test(message);
+      const hasOtherLiveTab = pageStack.some(item => item !== target && !item.isClosed());
+      if (!closed && ((transientTarget && (hasOtherLiveTab || !page.isClosed())) || (!page.isClosed() && (target !== page || target.isClosed() || target.url() !== source || generation !== documentGeneration || popups !== popupGeneration)))) {
+        throw new BrowserFrameChangedError();
+      }
       throw error;
-    });
-    const shown = chrome ? { ...size } : target.viewportSize() ?? await target.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight }));
+    }
     selectActivePage();
     if (target !== page || target.isClosed() || target.url() !== source || generation !== documentGeneration || popups !== popupGeneration) throw new BrowserFrameChangedError();
     return { data: image.data, ...shown, url: source, navigationAvailable: owned, gestures: true };
@@ -761,7 +772,13 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       // code boxes and similar widgets listen for. Longer text is inserted whole.
       else if (input.type === 'text') { if ([...(input.text as string)].length === 1 && input.text !== '\n' && input.text !== '\r') await page.keyboard.type(input.text as string); else await page.keyboard.insertText(input.text as string); }
       else if (input.type === 'key') {
-        await page.keyboard.press(input.key as string);
+        const target = page;
+        try { await target.keyboard.press(input.key as string); }
+        catch (error) {
+          selectActivePage();
+          const popupClosed = !closed && (target.isClosed() || (error instanceof Error && /Target closed|Session closed|has been closed/i.test(error.message))) && pageStack.some(item => item !== target && !item.isClosed());
+          if (!popupClosed) throw error;
+        }
         if (['Tab', 'Shift+Tab', 'Enter'].includes(input.key as string)) { selectActivePage(); return focusState(page); }
       }
       else if (input.type === 'touch') {
@@ -847,6 +864,13 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       await ensureActivePageMonitor();
       await releasePointers();
       return loginForm.submit(values, expectedOrigin);
+    },
+    async clickSso(provider, expectedOrigin) {
+      selectActivePage();
+      if (closed || page.isClosed()) throw new Error('This browser page is closed.');
+      await ensureActivePageMonitor();
+      await releasePointers();
+      return loginForm.clickSso(provider, expectedOrigin);
     },
     ...(owned ? { navigate } : {}),
     releasePointers() { if (!closed && (held.touch || held.mouse)) return releasePointers(); },

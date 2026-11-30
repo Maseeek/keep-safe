@@ -136,11 +136,11 @@ function connectOwner(bridgeUrl: string) {
     received.push(message);
     for (const listener of [...listeners]) listener(message);
   });
-  const waitFor = <T extends ServerMessage>(predicate: (message: ServerMessage) => message is T, timeoutMs = 10_000) =>
+  const waitFor = <T extends ServerMessage>(predicate: (message: ServerMessage) => message is T, timeoutMs = 10_000, label = 'socket message') =>
     new Promise<T>((resolve, reject) => {
       const existing = received.find(predicate);
       if (existing) { resolve(existing); return; }
-      const timer = setTimeout(() => { listeners.delete(onMessage); reject(new Error(`Timed out waiting for socket message. Received: ${received.filter(m => m.type !== 'frame').map(m => m.type + ('state' in m ? `:${m.state.stage}[${m.state.fields.map(f => f.kind)}]` : '')).join(' ')}`)); }, timeoutMs);
+      const timer = setTimeout(() => { listeners.delete(onMessage); reject(new Error(`Timed out waiting for ${label}. Received: ${received.filter(m => m.type !== 'frame').map(m => m.type + ('state' in m ? `:${m.state.stage}[${m.state.fields.map(f => f.kind)}]` : '')).join(' ')}`)); }, timeoutMs);
       const onMessage = (message: ServerMessage) => {
         if (!predicate(message)) return;
         clearTimeout(timer);
@@ -255,5 +255,173 @@ describe('guided form-first sign-in over bridge WebSocket', () => {
     // Generic guidance only: never leaks raw page content like the number 42 in the state metadata.
     expect(result.state.hint).not.toContain('42');
     expect(JSON.stringify(result.state)).not.toContain('synthetic-secret-99');
+  }, 60_000);
+
+  it('detects Google, GitHub, and Apple sign-in buttons only when present and completes a popup OAuth flow', async () => {
+    let idpSignedIn = false;
+    let siteCompleted = false;
+
+    const idpServer = createServer((req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      const parsed = new URL(req.url ?? '/', 'http://localhost');
+      const ret = parsed.searchParams.get('returnTo') || '';
+      if (parsed.pathname === '/oauth') {
+        res.end(`<!doctype html><html><head><title>Google Sign-In</title></head><body>
+          <h1>Sign in with Google</h1>
+          <form id="f1" method="post" action="/oauth-pass">
+            <label for="email">Email</label>
+            <input id="email" name="email" type="email" autocomplete="username" required>
+            <button type="submit">Next</button>
+          </form>
+          <script>document.getElementById('f1').addEventListener('submit', e => { e.preventDefault(); location.href = '/oauth-pass?returnTo=' + encodeURIComponent(${JSON.stringify(ret)}); });</script>
+        </body></html>`);
+        return;
+      }
+      if (parsed.pathname === '/oauth-pass') {
+        res.end(`<!doctype html><html><head><title>Google Password</title></head><body>
+          <h1>Enter password</h1>
+          <form id="f2" method="post" action="/oauth-consent">
+            <label for="pw">Password</label>
+            <input id="pw" name="password" type="password" autocomplete="current-password" required>
+            <button type="submit">Next</button>
+          </form>
+          <script>document.getElementById('f2').addEventListener('submit', e => { e.preventDefault(); location.href = '/oauth-consent?returnTo=' + encodeURIComponent(${JSON.stringify(ret)}); });</script>
+        </body></html>`);
+        return;
+      }
+      if (parsed.pathname === '/oauth-consent') {
+        idpSignedIn = true;
+        res.end(`<!doctype html><html><head><title>Consent</title></head><body>
+          <h1>Continue to Example App?</h1>
+          <button id="allow" type="button">Allow</button>
+          <script>
+            document.getElementById('allow').addEventListener('click', () => {
+              const target = ${JSON.stringify(ret)};
+              if (window.opener) { window.opener.location.href = target; window.close(); }
+              else { location.href = target; }
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      res.statusCode = 404;
+      res.end('not found');
+    });
+    await new Promise<void>(resolve => idpServer.listen(0, '127.0.0.1', resolve));
+    const idpOrigin = `http://127.0.0.1:${(idpServer.address() as AddressInfo).port}`;
+    cleanups.push(() => new Promise<void>((resolve, reject) => idpServer.close(err => err ? reject(err) : resolve())));
+
+    const siteServer = createServer((req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      if (req.url === '/plain-login') {
+        res.end(`<!doctype html><html><head><title>Plain login</title></head><body>
+          <form method="post" action="/account">
+            <label for="u">Email</label><input id="u" type="email" required>
+            <label for="p">Password</label><input id="p" type="password" required>
+            <button type="submit">Sign in</button>
+          </form>
+          <footer>
+            <a href="https://policies.google.com/privacy">Google Privacy Policy</a>
+            <a href="https://github.com/example/repo">Follow us on GitHub</a>
+            <a href="https://apps.apple.com/app/example">Download on the Apple App Store</a>
+          </footer>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/sso-login') {
+        const callbackUrl = `http://127.0.0.1:${(siteServer.address() as AddressInfo).port}/callback`;
+        const oauthUrl = `${idpOrigin}/oauth?returnTo=${encodeURIComponent(callbackUrl)}`;
+        res.end(`<!doctype html><html><head><title>SSO login</title></head><body>
+          <h1>Sign in</h1>
+          <button id="google-sso" type="button">Continue with Google</button>
+          <a href="/auth/github">Sign in with GitHub</a>
+          <form method="post" action="/account">
+            <label for="u">Email</label><input id="u" type="email" required>
+            <label for="p">Password</label><input id="p" type="password" required>
+            <button type="submit">Sign in</button>
+          </form>
+          <footer>
+            <a href="https://apps.apple.com/app/example">Download on the Apple App Store</a>
+          </footer>
+          <script>
+            document.getElementById('google-sso').addEventListener('click', () => {
+              window.open(${JSON.stringify(oauthUrl)}, 'oauth', 'width=420,height=640');
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+      if (req.url === '/callback') {
+        siteCompleted = true;
+        res.writeHead(303, { Location: '/account', 'Set-Cookie': 'sso_ok=1; HttpOnly; Path=/' });
+        res.end();
+        return;
+      }
+      if (req.url === '/account' && req.headers.cookie?.includes('sso_ok=1')) {
+        res.end('<!doctype html><html><head><title>Dashboard</title></head><body><h1>SSO Dashboard</h1></body></html>');
+        return;
+      }
+      res.statusCode = 404;
+      res.end('not found');
+    });
+    await new Promise<void>(resolve => siteServer.listen(0, '127.0.0.1', resolve));
+    const siteOrigin = `http://127.0.0.1:${(siteServer.address() as AddressInfo).port}`;
+    cleanups.push(() => new Promise<void>((resolve, reject) => siteServer.close(err => err ? reject(err) : resolve())));
+
+    const bridge = await createBridge({ ownerToken, agentToken, port: 0, allowLocalUrls: true }); cleanups.push(() => bridge.close());
+    const client = new BridgeClient({ url: bridge.url, token: agentToken });
+
+    // 1) Plain login with footer Google/GitHub/Apple links must NOT report any SSO providers.
+    const plainReq = await client.create({ agent: 'SSO Test', title: 'Plain login', url: `${siteOrigin}/plain-login`, ttlSeconds: 120 });
+    await fetch(`${bridge.url}/api/requests/${plainReq.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+    const owner = connectOwner(bridge.url); cleanups.push(async () => owner.close());
+    await owner.ready();
+    owner.send({ type: 'watch', requestId: plainReq.id });
+    const plainState = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-state' }> => m.type === 'form-state' && m.requestId === plainReq.id && m.state.stage === 'credentials');
+    expect(plainState.state.providers).toBeUndefined();
+    owner.send({ type: 'unwatch' });
+    await fetch(`${bridge.url}/api/requests/${plainReq.id}/deny`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+
+    // 2) SSO login page reports ONLY Google + GitHub (not footer Apple link), opens OAuth popup, and completes handback.
+    const ssoReq = await client.create({ agent: 'SSO Test', title: 'SSO login', url: `${siteOrigin}/sso-login`, ttlSeconds: 120 });
+    await fetch(`${bridge.url}/api/requests/${ssoReq.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+    owner.send({ type: 'watch', requestId: ssoReq.id });
+    const ssoState = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-state' }> => m.type === 'form-state' && m.requestId === ssoReq.id && m.state.stage === 'credentials');
+    expect(ssoState.state.providers?.map(p => p.provider)).toEqual(['google', 'github']);
+
+    // Origin mismatch on form-sso must be rejected without clicking.
+    const badSsoId = '55555555-5555-4555-8555-555555555555';
+    owner.send({ type: 'form-sso', submitId: badSsoId, provider: 'google', expectedOrigin: 'https://wrong.example' });
+    const badSsoResult = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-result' }> => m.type === 'form-result' && m.submitId === badSsoId);
+    expect(badSsoResult.ok).toBe(false);
+    expect(badSsoResult.message).toContain('address changed');
+
+    // Click Google SSO -> opens popup on idpOrigin with email field.
+    const ssoId = '66666666-6666-4666-8666-666666666666';
+    owner.send({ type: 'form-sso', submitId: ssoId, provider: 'google', expectedOrigin: siteOrigin });
+    const afterSso = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-result' }> => m.type === 'form-result' && m.submitId === ssoId, 15_000);
+    expect(afterSso.ok).toBe(true);
+    expect(afterSso.state.origin).toBe(idpOrigin);
+    expect(afterSso.state.stage).toBe('credentials');
+    expect(afterSso.state.fields.map(f => f.kind)).toEqual(['email']);
+
+    // Fill 2-step credentials on IdP -> lands on consent page (must NOT falsely report signed-in!).
+    const idpSubmitId = '77777777-7777-4777-8777-777777777777';
+    owner.send({ type: 'form-submit', submitId: idpSubmitId, expectedOrigin: idpOrigin, values: [{ kind: 'email', value: 'me@gmail.invalid' }, { kind: 'password', value: 'synthetic-google-pass' }] });
+    const afterIdp = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-result' }> => m.type === 'form-result' && m.submitId === idpSubmitId, 15_000);
+    expect(afterIdp.ok).toBe(true);
+    expect(idpSignedIn).toBe(true);
+    expect(afterIdp.state.stage).toBe('browser');
+    expect(afterIdp.state.origin).toBe(idpOrigin);
+
+    // Click Allow button in consent popup via Enter/Tab or click -> popup closes -> opener navigates to /account -> signed-in!
+    owner.send({ type: 'key', key: 'Tab' });
+    owner.send({ type: 'key', key: 'Enter' });
+    await expect.poll(() => siteCompleted, { timeout: 10_000 }).toBe(true);
+    owner.send({ type: 'inspect-form' });
+    const finalState = await owner.waitFor((m): m is Extract<ServerMessage, { type: 'form-state' }> => m.type === 'form-state' && m.requestId === ssoReq.id && m.state.stage === 'signed-in', 10_000);
+    expect(finalState.state.origin).toBe(siteOrigin);
   }, 60_000);
 });

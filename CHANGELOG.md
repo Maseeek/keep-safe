@@ -1,5 +1,13 @@
 # Change history
 
+## 30 November 2026
+
+### Saved Google, GitHub & Apple logins with contextual 1-tap SSO sign-in (0.11.0)
+
+- **Save Google, GitHub & Apple accounts on your phone:** Added a passkey-locked **Google, GitHub & Apple sign-in** section in **Settings → Saved logins** (and canonical origin saving during direct provider sign-in) encrypted in the phone's WebAuthn PRF vault under their exact origins (`https://accounts.google.com`, `https://github.com`, `https://appleid.apple.com`).
+- **Contextual SSO prompt only when present:** The bridge's login scanner now detects visible **Sign in with Google**, **Continue with GitHub**, and **Sign in with Apple** buttons (including OAuth links, Google GSI iframes, and Apple sign-in elements while ignoring unrelated footer/privacy/repo/App Store links). When a login page offers a provider you saved, **Sign-in form** pops up a 1-tap prompt (**Sign in with your saved Google?** / GitHub / Apple) and stays hidden on pages without that option.
+- **Two-phase phishing-safe auto sign-in:** Approving with your passkey first clicks the provider button (`form-sso`), waits for navigation or an OAuth popup window (including embedded `idmsa.apple.com` frames), and **strictly verifies** the destination origin belongs to that provider before sending any credentials to `form-submit`. If a page redirects elsewhere, credentials are never sent and a warning is shown. OAuth consent screens on external providers stay in the live browser instead of falsely marking signed-in, and 2FA OTP / push challenges escalate as usual.
+
 ## 29 November 2026
 
 ### The Sign-in form types only into the site it names (0.10.1)

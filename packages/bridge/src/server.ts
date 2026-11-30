@@ -5,7 +5,7 @@ import { readFile, stat, realpath } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import webpush, { type PushSubscription } from 'web-push';
-import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, ViewportRequest } from '../../shared/src/protocol';
+import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 import { findDesktopTools } from './desktop';
 import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
 import { chooseBrowser } from './chrome';
@@ -127,6 +127,7 @@ const pairingCodeLifetimeMs = 10 * 60 * 1000;
 const pairingAlphabet = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 const editableKinds = new Set<EditableKind>(['text', 'password', 'email', 'numeric', 'tel', 'url', 'search']);
 const formFieldKinds = new Set<FormFieldKind>(['email', 'username', 'password', 'otp', 'text']);
+const ssoProviders = new Set<SsoProvider>(['google', 'github', 'apple']);
 const allowedKeys = new Set(['Enter', 'Tab', 'Shift+Tab', 'Backspace', 'Delete', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown', 'Space', 'ControlOrMeta+A']);
 
 function equalToken(actual: string | undefined, expected: string) {
@@ -240,7 +241,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: '0.10.1', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: '0.11.0', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -854,6 +855,26 @@ export async function createBridge(options: BridgeOptions) {
       // Older phone pages left it out for a Chrome window.
       operation = (expectedOrigin ? browser.submitForm!(values, expectedOrigin)
         : Promise.resolve(browser.inspectForm?.() ?? { stage: 'browser' as const, origin: '', fields: [] }).then(state => ({ ok: false, message: 'Nothing was typed, because this page did not say which website it is for. Reload Keep Safe on your phone and try again.', state }))
+      ).then(result => {
+        if (!active(entry, client)) return;
+        client.lastFormState = JSON.stringify(result.state);
+        client.lastFormUrl = entry.browser?.pageUrl;
+        send(client, { type: 'form-result', requestId: entry.request.id, submitId, ok: result.ok, ...(result.message ? { message: result.message } : {}), state: result.state });
+      });
+    } else if (message.type === 'form-sso') {
+      if (typeof message.submitId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(message.submitId) ||
+          typeof message.provider !== 'string' || !ssoProviders.has(message.provider as SsoProvider) ||
+          (message.expectedOrigin !== undefined && (typeof message.expectedOrigin !== 'string' || message.expectedOrigin.length > 2048)) ||
+          Object.keys(message).some(key => !['type', 'submitId', 'provider', 'expectedOrigin'].includes(key))) {
+        throw new Error('Choose a supported sign-in provider.');
+      }
+      if (!entry.browser.clickSso) throw new Error('This browser does not support automatic social sign-in.');
+      const submitId = message.submitId;
+      const provider = message.provider as SsoProvider;
+      const expectedOrigin = message.expectedOrigin;
+      const browser = entry.browser;
+      operation = (expectedOrigin ? browser.clickSso!(provider, expectedOrigin)
+        : Promise.resolve(browser.inspectForm?.() ?? { stage: 'browser' as const, origin: '', fields: [] }).then(state => ({ ok: false, message: 'Could not continue, because this page did not say which website it is for. Reload Keep Safe on your phone and try again.', state }))
       ).then(result => {
         if (!active(entry, client)) return;
         client.lastFormState = JSON.stringify(result.state);

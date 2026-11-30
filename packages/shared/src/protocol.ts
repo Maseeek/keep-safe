@@ -68,11 +68,18 @@ export interface BridgeInfo {
 
 export type FormStage = 'credentials' | 'otp' | 'challenge' | 'signed-in' | 'browser';
 export type FormFieldKind = 'email' | 'username' | 'password' | 'otp' | 'text';
+export type SsoProvider = 'google' | 'github' | 'apple';
 
 export interface FormField {
   kind: FormFieldKind;
   label: string;
   required?: boolean;
+}
+
+export interface FormSsoOption {
+  provider: SsoProvider;
+  /** Short visible button label from the page, bounded and value-free. */
+  label: string;
 }
 
 /** Value-free description of the login step currently visible in the browser. */
@@ -82,6 +89,8 @@ export interface FormState {
   origin: string;
   /** Fillable fields visible on this step (never includes values). */
   fields: FormField[];
+  /** Visible social sign-in buttons detected on this step (Google, GitHub, Apple), only when actually present. */
+  providers?: FormSsoOption[];
   /** Generic guidance for the current step (never raw page secrets). */
   hint?: string;
   /** False while the site is not known yet: nothing can be submitted. */
@@ -225,6 +234,7 @@ export type ClientMessage =
   | { type: 'inspect-controls'; inspectionId: string; includeFrames?: boolean }
   | { type: 'inspect-form' }
   | { type: 'form-submit'; submitId: string; values: FormSubmitValue[]; expectedOrigin?: string }
+  | { type: 'form-sso'; submitId: string; provider: SsoProvider; expectedOrigin?: string }
   | { type: 'focus'; snapshotId: string; controlId: string }
   | { type: 'navigate'; direction: NavigationDirection; navigationId: string }
   | { type: 'click'; x: number; y: number }

@@ -227,4 +227,167 @@ describe('form-first mobile sign-in with Pixel 7 autofill semantics and 2FA esca
       await simpleSite.close();
     }
   }, 90_000);
+
+  it('saves Google & GitHub logins in Settings, pops up saved SSO ONLY when the page offers that provider, signs in automatically, and blocks phishing redirects', async () => {
+    const googleEmail = 'owner-sso@gmail.invalid';
+    const googleSecret = 'synthetic-google-vault-secret-42';
+    const githubUser = 'owner-gh-handle';
+    const githubSecret = 'synthetic-github-vault-secret-99';
+    const submitted: Array<{ origin?: string; values: Array<{ kind: string; value: string }> }> = [];
+    const clickedSso: Array<{ provider: string; expectedOrigin?: string }> = [];
+    const tinyJpeg = Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==', 'base64').toString('base64');
+
+    let scenario: 'no-sso' | 'google-and-apple' | 'phishing-google' = 'no-sso';
+    const bridge = await createBridge({
+      ownerToken,
+      agentToken,
+      port: 0,
+      staticDir: resolve('apps/web/dist'),
+      browserFactory: async ({ url }) => {
+        let currentUrl = url;
+        let currentOrigin = new URL(url).origin;
+        let stage: 'credentials' | 'signed-in' = 'credentials';
+        const makeState = () => {
+          if (stage === 'signed-in') {
+            return { stage: 'signed-in' as const, origin: currentOrigin, fields: [], hint: 'Looks like you’re signed in.' };
+          }
+          if (currentOrigin === 'https://accounts.google.com') {
+            return { stage: 'credentials' as const, origin: 'https://accounts.google.com', fields: [{ kind: 'email' as const, label: 'Email' }], canSubmit: true };
+          }
+          if (currentOrigin === 'https://evil-phish.example') {
+            return { stage: 'credentials' as const, origin: 'https://evil-phish.example', fields: [{ kind: 'email' as const, label: 'Email' }, { kind: 'password' as const, label: 'Password' }], canSubmit: true };
+          }
+          return {
+            stage: 'credentials' as const,
+            origin: currentOrigin,
+            fields: [{ kind: 'email' as const, label: 'Email' }, { kind: 'password' as const, label: 'Password' }],
+            ...(scenario === 'no-sso'
+              ? {}
+              : { providers: [{ provider: 'google' as const, label: 'Continue with Google' }, { provider: 'apple' as const, label: 'Sign in with Apple' }] }),
+            canSubmit: true,
+          };
+        };
+        return {
+          get pageUrl() { return currentUrl; },
+          frame: async () => ({ data: tinyJpeg, width: 390, height: 720, url: currentUrl, navigationAvailable: true }),
+          input: async () => {},
+          inspectForm: async () => makeState(),
+          clickSso: async (provider, expectedOrigin) => {
+            clickedSso.push({ provider, expectedOrigin });
+            if (scenario === 'phishing-google') {
+              currentOrigin = 'https://evil-phish.example';
+              currentUrl = 'https://evil-phish.example/fake-google';
+            } else {
+              currentOrigin = 'https://accounts.google.com';
+              currentUrl = 'https://accounts.google.com/v3/signin';
+            }
+            return { ok: true, state: makeState() };
+          },
+          submitForm: async (values, expectedOrigin) => {
+            submitted.push({ origin: expectedOrigin, values });
+            stage = 'signed-in';
+            currentOrigin = new URL(url).origin;
+            currentUrl = `${currentOrigin}/dashboard`;
+            return { ok: true, state: makeState() };
+          },
+          close: async () => {},
+        };
+      },
+    });
+    const client = new BridgeClient({ url: bridge.url, token: agentToken });
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+    const page = await context.newPage();
+    const app = bridge.url.replace('127.0.0.1', 'localhost');
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    await cdp.send('WebAuthn.addVirtualAuthenticator', {
+      options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true },
+    });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(`${app}/#${new URLSearchParams({ bridge: app, token: ownerToken })}`);
+      await expect.poll(() => page.getByText('Bridge connected', { exact: true }).count()).toBeGreaterThan(0);
+
+      // 1) Save Google and GitHub logins in Settings -> Saved logins (leave Apple unsaved).
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Settings' }).click();
+      await page.getByRole('button', { name: 'Save Google', exact: true }).click();
+      await page.locator('#sso-user-google').fill(googleEmail);
+      await page.locator('#sso-pass-google').fill(googleSecret);
+      await page.getByRole('button', { name: 'Save Google login with passkey', exact: true }).click();
+      await page.getByText(/Saved Google login on this phone/).waitFor({ state: 'visible' });
+
+      await page.getByRole('button', { name: 'Save GitHub', exact: true }).click();
+      await page.locator('#sso-user-github').fill(githubUser);
+      await page.locator('#sso-pass-github').fill(githubSecret);
+      await page.getByRole('button', { name: 'Save GitHub login with passkey', exact: true }).click();
+      await page.getByText(/Saved GitHub login on this phone/).waitFor({ state: 'visible' });
+
+      // Storage holds only canonical origins and ciphertext, never plaintext credentials.
+      const stored = await page.evaluate(() => localStorage.getItem('keep-safe.vault.v1') ?? '');
+      expect(stored).toContain('https://accounts.google.com');
+      expect(stored).toContain('https://github.com');
+      expect(stored).not.toContain(googleEmail);
+      expect(stored).not.toContain(googleSecret);
+      expect(stored).not.toContain(githubUser);
+      expect(stored).not.toContain(githubSecret);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Inbox' }).click();
+
+      // 2) On a page with NO Google/GitHub/Apple buttons, NO saved SSO prompt pops up.
+      scenario = 'no-sso';
+      const plainReq = await client.create({ agent: 'SSO UI Agent', title: 'Plain form site', url: 'https://plain.example/login', ttlSeconds: 120 });
+      await page.getByRole('button', { name: /Plain form site/ }).click();
+      await page.getByRole('button', { name: 'Approve & open', exact: true }).click();
+      await page.locator('form.guided-login-form').waitFor({ state: 'visible' });
+      expect(await page.locator('.guided-sso-prompt').count()).toBe(0);
+      await page.getByRole('button', { name: /Done, hand back/ }).click();
+      await expect.poll(async () => (await client.get(plainReq.id)).status).toBe('completed');
+      await page.getByRole('button', { name: 'Back to requests', exact: true }).click();
+
+      // 3) On a page with Google + Apple buttons: ONLY saved Google pops up (not unsaved Apple, not absent GitHub).
+      scenario = 'google-and-apple';
+      const ssoReq = await client.create({ agent: 'SSO UI Agent', title: 'Vercel workspace', url: 'https://vercel.example/login', ttlSeconds: 120 });
+      await page.getByRole('button', { name: /Vercel workspace/ }).click();
+      await page.getByRole('button', { name: 'Approve & open', exact: true }).click();
+      const ssoPrompt = page.locator('.guided-sso-prompt');
+      await ssoPrompt.waitFor({ state: 'visible' });
+      const promptText = await ssoPrompt.innerText();
+      expect(promptText).toContain('Sign in with your saved Google?');
+      expect(promptText).not.toContain('GitHub');
+      expect(promptText).not.toContain('Apple');
+
+      // 1-tap automatic sign-in with saved Google!
+      await page.getByRole('button', { name: 'Sign in with saved Google', exact: true }).click();
+      await page.getByRole('heading', { name: /Looks like you’re signed in/ }).waitFor({ state: 'visible', timeout: 15_000 });
+      expect(clickedSso).toEqual([{ provider: 'google', expectedOrigin: 'https://vercel.example' }]);
+      expect(submitted).toEqual([
+        { origin: 'https://accounts.google.com', values: [{ kind: 'email', value: googleEmail }, { kind: 'password', value: googleSecret }] },
+      ]);
+      expect(await page.locator('body').innerText()).not.toContain(googleSecret);
+      await page.locator('.guided-card').getByRole('button', { name: /Done, hand back/ }).click();
+      await expect.poll(async () => (await client.get(ssoReq.id)).status).toBe('completed');
+      await page.getByRole('button', { name: 'Back to requests', exact: true }).click();
+
+      // 4) Phishing protection: fake "Continue with Google" redirecting to evil-phish.example must NEVER receive Google credentials.
+      scenario = 'phishing-google';
+      submitted.length = 0;
+      const phishReq = await client.create({ agent: 'SSO UI Agent', title: 'Suspicious site', url: 'https://suspicious.example/login', ttlSeconds: 120 });
+      await page.getByRole('button', { name: /Suspicious site/ }).click();
+      await page.getByRole('button', { name: 'Approve & open', exact: true }).click();
+      await page.getByRole('button', { name: 'Sign in with saved Google', exact: true }).click();
+      const alert = page.locator('.guided-error');
+      await alert.waitFor({ state: 'visible', timeout: 15_000 });
+      expect(await alert.innerText()).toContain('Your saved Google login was not sent');
+      expect(submitted).toEqual([]);
+      await page.getByRole('button', { name: /Done, hand back/ }).click();
+      await expect.poll(async () => (await client.get(phishReq.id)).status).toBe('completed');
+      expect(errors).toEqual([]);
+    } finally {
+      await cdp.detach().catch(() => {});
+      await context.close();
+      await bridge.close();
+    }
+  }, 90_000);
 });

@@ -19,7 +19,78 @@
  *   when the owner leaves the sign-in or the app is hidden.
  */
 
+import type { SsoProvider } from "../../../packages/shared/src/protocol";
+
 export interface SavedLogin { username: string; password: string }
+
+export interface SsoProviderMeta {
+  readonly id: SsoProvider;
+  readonly name: string;
+  /** Canonical origin stored as AES-GCM additional data for this provider's saved logins. */
+  readonly origin: string;
+  /** Exact origins accepted when signing in with this provider (never substrings or HTTP). */
+  readonly allowedOrigins: readonly string[];
+  readonly usernameLabel: string;
+  readonly usernamePlaceholder: string;
+  readonly usernameInputType: "email" | "text";
+}
+
+export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
+  google: {
+    id: "google",
+    name: "Google",
+    origin: "https://accounts.google.com",
+    allowedOrigins: ["https://accounts.google.com"],
+    usernameLabel: "Google email",
+    usernamePlaceholder: "you@gmail.com",
+    usernameInputType: "email",
+  },
+  github: {
+    id: "github",
+    name: "GitHub",
+    origin: "https://github.com",
+    allowedOrigins: ["https://github.com"],
+    usernameLabel: "GitHub username or email",
+    usernamePlaceholder: "Username or email",
+    usernameInputType: "text",
+  },
+  apple: {
+    id: "apple",
+    name: "Apple",
+    origin: "https://appleid.apple.com",
+    allowedOrigins: ["https://appleid.apple.com", "https://idmsa.apple.com"],
+    usernameLabel: "Apple Account email",
+    usernamePlaceholder: "you@icloud.com",
+    usernameInputType: "email",
+  },
+};
+
+export const SSO_PROVIDER_LIST: readonly SsoProvider[] = ["google", "github", "apple"];
+
+export function isProviderOrigin(provider: SsoProvider, origin: string | null | undefined): boolean {
+  if (!origin) return false;
+  return SSO_PROVIDERS[provider].allowedOrigins.includes(origin);
+}
+
+export function providerForOrigin(origin: string | null | undefined): SsoProvider | null {
+  if (!origin) return null;
+  for (const provider of SSO_PROVIDER_LIST) {
+    if (SSO_PROVIDERS[provider].allowedOrigins.includes(origin)) return provider;
+  }
+  return null;
+}
+
+export function canonicalSaveOrigin(origin: string): string {
+  const provider = providerForOrigin(origin);
+  return provider ? SSO_PROVIDERS[provider].origin : origin;
+}
+
+export function originMatchesLogin(savedOrigin: string, targetOrigin: string | null | undefined): boolean {
+  if (!targetOrigin) return false;
+  if (savedOrigin === targetOrigin) return true;
+  const provider = providerForOrigin(savedOrigin);
+  return provider !== null && isProviderOrigin(provider, targetOrigin);
+}
 /** What can be listed without unlocking: the site, never the account. */
 export interface VaultEntrySummary { id: string; origin: string; createdAt: string; updatedAt: string }
 interface StoredEntry extends VaultEntrySummary { data: string }
@@ -151,7 +222,13 @@ export function listLogins(store: VaultStore = browserStore()): VaultEntrySummar
 }
 export function loginsFor(origin: string | null, store: VaultStore = browserStore()): VaultEntrySummary[] {
   if (!origin) return [];
-  try { return listLogins(store).filter(entry => entry.origin === origin); } catch { return []; }
+  const provider = providerForOrigin(origin);
+  const allowed = provider ? SSO_PROVIDERS[provider].allowedOrigins : [origin];
+  try { return listLogins(store).filter(entry => allowed.includes(entry.origin)); } catch { return []; }
+}
+export function providerLogins(provider: SsoProvider, store: VaultStore = browserStore()): VaultEntrySummary[] {
+  const allowed = SSO_PROVIDERS[provider].allowedOrigins;
+  try { return listLogins(store).filter(entry => allowed.includes(entry.origin)); } catch { return []; }
 }
 
 function checkUnlocked(vault: StoredVault, unlocked: UnlockedVault) {

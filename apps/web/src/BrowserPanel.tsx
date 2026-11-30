@@ -39,7 +39,7 @@ import { RemoteSurface } from "./RemoteSurface";
 import { LiveKeyboard, type LiveKeyboardHandle } from "./LiveKeyboard";
 import { LoginFormCard } from "./LoginFormCard";
 import { SavedLogins } from "./SavedLogins";
-import { loginOrigin } from "./vault";
+import { isProviderOrigin, loginOrigin, providerLogins } from "./vault";
 
 export function AgentMark({
   name,
@@ -174,9 +174,17 @@ export function BrowserPanel({
 
   const live = active && !isDemo;
   const activeForm = live && workspace.formState?.requestId === request.id ? workspace.formState.state : null;
+  const hasSavedMatchingProvider = !!activeForm?.origin && !!activeForm?.providers?.some(option =>
+    !isProviderOrigin(option.provider, activeForm.origin) &&
+    providerLogins(option.provider).length > 0,
+  );
   // A form names its site, or says it is still loading. An older bridge that
   // does neither cannot check where it types, so the live page is used.
-  const hasGuidedForm = !!activeForm && ["credentials", "otp", "signed-in"].includes(activeForm.stage) && (!!activeForm.origin || activeForm.canSubmit === false);
+  const hasGuidedForm = !!activeForm && (!!activeForm.origin || activeForm.canSubmit === false) && (
+    activeForm.stage === "otp" ||
+    activeForm.stage === "signed-in" ||
+    (activeForm.stage === "credentials" && (activeForm.fields.length > 0 || hasSavedMatchingProvider))
+  );
   const showingForm = live && !finished && !expired && !workspace.browserPaused && !workspace.navigationBusy && hasGuidedForm && !manualBrowser;
   const challengeHint = live && activeForm?.stage === "challenge" ? activeForm.hint : undefined;
   // Measure the space the website gets, before the browser is opened, so it
@@ -715,6 +723,11 @@ export function BrowserPanel({
             disabled={!canInput || busy}
             onSubmit={async (values, expectedOrigin) => {
               const result = await workspace.submitForm(values, expectedOrigin);
+              if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
+              return result;
+            }}
+            onSso={async (provider, expectedOrigin) => {
+              const result = await workspace.startSso(provider, expectedOrigin);
               if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
               return result;
             }}

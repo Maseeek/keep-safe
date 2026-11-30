@@ -25,6 +25,7 @@ import type {
   PairedDevice,
   PageControlsSnapshot,
   ServerMessage,
+  SsoProvider,
 } from "../../../packages/shared/src/protocol";
 
 export interface ConnectionE2ee {
@@ -1237,7 +1238,7 @@ export function useWorkspace(onError: (message: string) => void) {
   const send = useCallback((message: ClientMessage) => {
     // Navigation must use its correlated intent/epoch lifecycle below.
     if (message.type === "navigate") return false;
-    const remoteAction = ["click", "scroll", "touch", "mouse", "tab", "close-tab", "copy-selection", "text", "key", "inspect-controls", "inspect-form", "form-submit", "focus", "resize"].includes(message.type);
+    const remoteAction = ["click", "scroll", "touch", "mouse", "tab", "close-tab", "copy-selection", "text", "key", "inspect-controls", "inspect-form", "form-submit", "form-sso", "focus", "resize"].includes(message.type);
     if (remoteAction && (navigationAttempt.current || paused.current || !visible() || !watchId.current ||
       transportWatchId.current !== watchId.current || !activeRequest(watchId.current) ||
       freshFrame.current?.socket !== socket.current || freshFrame.current?.requestId !== watchId.current ||
@@ -1292,6 +1293,21 @@ export function useWorkspace(onError: (message: string) => void) {
       }, 15000),
     };
     const sent = send({ type: "form-submit", submitId: id, values, ...(expectedOrigin ? { expectedOrigin } : {}) });
+    if (!sent) endForm({ ok: false, message: "The browser is not ready yet. Wait a moment and try again." });
+  }), [endForm, send]);
+  /** Clicks a detected Google, GitHub, or Apple sign-in button and waits for the resulting page state. */
+  const startSso = useCallback((provider: SsoProvider, expectedOrigin?: string) => new Promise<{ ok: boolean; message?: string; state?: FormState }>(resolve => {
+    endForm({ ok: false, message: "Replaced by a newer submission." });
+    const id = crypto.randomUUID();
+    setFormBusy(true);
+    formAttempt.current = {
+      id,
+      resolve,
+      timer: setTimeout(() => {
+        if (formAttempt.current?.id === id) endForm({ ok: false, message: "The browser took too long to open the sign-in page. Check the live browser." });
+      }, 15000),
+    };
+    const sent = send({ type: "form-sso", submitId: id, provider, ...(expectedOrigin ? { expectedOrigin } : {}) });
     if (!sent) endForm({ ok: false, message: "The browser is not ready yet. Wait a moment and try again." });
   }), [endForm, send]);
   const inspectForm = useCallback(() => {
@@ -1481,7 +1497,7 @@ export function useWorkspace(onError: (message: string) => void) {
     screen: screen.current,
     /** The windows of the live session. More than one only after the website opened another. */
     tabs, copySelection,
-    formState, formBusy, submitForm, inspectForm,
+    formState, formBusy, submitForm, startSso, inspectForm,
     navigationBusy, navigationError, navigationAvailable, navigationUncertain, navigateBrowser,
     browserPaused, browserVisible, resumeBrowser,
     pageControls, focusedControl, controlsBusy, focusBusy, focusBlocked, controlsError, inspectControls, focusControl,

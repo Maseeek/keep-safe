@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  createVault, deleteLogin, forgetVault, fromBase64url, hasVault, listLogins, loginOrigin, loginsFor, readLogin, saveLogin, unlockVault,
+  canonicalSaveOrigin, createVault, deleteLogin, forgetVault, fromBase64url, hasVault, isProviderOrigin, listLogins, loginOrigin, loginsFor, originMatchesLogin, providerForOrigin, providerLogins, readLogin, saveLogin, SSO_PROVIDERS, unlockVault,
   VaultError, type PrfAuthenticator, type VaultStore,
 } from '../apps/web/src/vault';
 
@@ -92,5 +92,37 @@ describe('saved logins on the phone', () => {
     expect(() => listLogins(store)).toThrow(VaultError);
     expect(loginsFor('https://a.example', store)).toEqual([]);
     expect(fromBase64url('AQID')).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('strictly binds saved Google, GitHub, and Apple accounts to their authentic origins', async () => {
+    const store = memoryStore(); const passkey = fakePasskey();
+    const unlocked = await createVault(passkey.authenticator, store);
+
+    expect(isProviderOrigin('google', 'https://accounts.google.com')).toBe(true);
+    expect(isProviderOrigin('google', 'http://accounts.google.com')).toBe(false);
+    expect(isProviderOrigin('google', 'https://accounts.google.com.evil.test')).toBe(false);
+    expect(isProviderOrigin('github', 'https://github.com')).toBe(true);
+    expect(isProviderOrigin('github', 'https://github.com.evil.test')).toBe(false);
+    expect(isProviderOrigin('apple', 'https://appleid.apple.com')).toBe(true);
+    expect(isProviderOrigin('apple', 'https://idmsa.apple.com')).toBe(true);
+    expect(isProviderOrigin('apple', 'https://apple.evil.test')).toBe(false);
+
+    expect(providerForOrigin('https://accounts.google.com')).toBe('google');
+    expect(providerForOrigin('https://idmsa.apple.com')).toBe('apple');
+    expect(providerForOrigin('https://vercel.com')).toBeNull();
+    expect(canonicalSaveOrigin('https://idmsa.apple.com')).toBe('https://appleid.apple.com');
+    expect(canonicalSaveOrigin('https://vercel.com')).toBe('https://vercel.com');
+
+    await saveLogin(unlocked, SSO_PROVIDERS.google.origin, { username: 'me@gmail.com', password: 'google-secret' }, store);
+    await saveLogin(unlocked, SSO_PROVIDERS.apple.origin, { username: 'me@icloud.com', password: 'apple-secret' }, store);
+
+    expect(providerLogins('google', store)).toHaveLength(1);
+    expect(providerLogins('github', store)).toHaveLength(0);
+    expect(providerLogins('apple', store)).toHaveLength(1);
+    expect(loginsFor('https://idmsa.apple.com', store)).toHaveLength(1);
+    expect(originMatchesLogin('https://appleid.apple.com', 'https://idmsa.apple.com')).toBe(true);
+    expect(originMatchesLogin('https://accounts.google.com', 'https://evil.example')).toBe(false);
+    expect(store.text).not.toContain('google-secret');
+    expect(store.text).not.toContain('apple-secret');
   });
 });
