@@ -1,20 +1,33 @@
 import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
-import type { FormField, FormFieldKind, FormStage, FormState, FormSubmitValue } from '../../shared/src/protocol';
+import type { FormField, FormFieldKind, FormSsoOption, FormState, FormSubmitValue, SsoProvider } from '../../shared/src/protocol';
 
 interface DetectedField extends FormField {
   index: number;
 }
 
+interface DetectedProvider extends FormSsoOption {
+  index: number;
+}
+
 interface DetectedForm {
   fields: DetectedField[];
+  providers: DetectedProvider[];
   hasSubmit: boolean;
   challenge: 'none' | 'push' | 'captcha';
 }
 
+const KNOWN_IDP_ORIGINS = new Set([
+  'https://accounts.google.com',
+  'https://github.com',
+  'https://appleid.apple.com',
+  'https://idmsa.apple.com',
+]);
+
 /**
- * Plain-JavaScript page scanner for login and 2FA form steps.
- * Kept free of TypeScript/tsx helpers so CDP can evaluate it cleanly even under
- * strict CSP without unsafe-eval. Never reads input values or exports page text.
+ * Plain-JavaScript page scanner for login, social sign-in (Google/GitHub/Apple),
+ * and 2FA form steps. Kept free of TypeScript/tsx helpers so CDP can evaluate it
+ * cleanly even under strict CSP without unsafe-eval. Never reads input values or
+ * exports raw page text.
  */
 const inspectFormSource = String.raw`(() => {
   return (args) => {
@@ -53,6 +66,14 @@ const inspectFormSource = String.raw`(() => {
       }
       return false;
     }
+    function inLandmark(element, selector) {
+      let current = element; let depth = 0;
+      while (current && depth++ < 32) {
+        if (current instanceof Element && current.matches(selector)) return true;
+        current = parent(current);
+      }
+      return false;
+    }
     function labelOf(element) {
       const root = element.getRootNode();
       const ids = (element.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean).slice(0, 4);
@@ -81,8 +102,46 @@ const inspectFormSource = String.raw`(() => {
     const userPattern = /(user(name)?|login|account|identifier|handle|phone|mobile|member)/i;
     const submitPattern = /^(sign in|log in|login|next|continue|verify|submit|confirm|unlock|go)$/i;
 
+    const ssoReject = /\b(privacy|terms|policy|app\s*store|play\s*store|download|source|repo|repository|star|docs|documentation|status|blog|careers|pay|support|help|follow|community|license)\b/i;
+    const ssoSpecs = [
+      {
+        provider: 'google',
+        fallback: 'Continue with Google',
+        explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+google\b|^google\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
+        href: /(?:accounts\.google\.com\/(?:o\/oauth2|gsi\/)|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*google\b|[?&](?:provider|connection|idp)=google\b)/i,
+        bare: /^google$/i,
+        metaName: /\bgoogle\b/i,
+      },
+      {
+        provider: 'github',
+        fallback: 'Continue with GitHub',
+        explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+github\b|^github\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
+        href: /(?:github\.com\/login\/oauth|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*github\b|[?&](?:provider|connection|idp)=github\b)/i,
+        bare: /^github$/i,
+        metaName: /\bgithub\b/i,
+      },
+      {
+        provider: 'apple',
+        fallback: 'Sign in with Apple',
+        explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+apple(?:\s+(?:id|account))?\b|^apple(?:\s+(?:id|account))?\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
+        href: /(?:appleid\.apple\.com\/auth\/authorize|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*apple\b|[?&](?:provider|connection|idp)=apple\b)/i,
+        bare: /^apple(?:\s+(?:id|account))?$/i,
+        metaName: /\bapple(?:id)?\b/i,
+      },
+    ];
+    const authMetaPattern = /(oauth|sso|signin|sign-in|sign_in|login|log-in|social|provider|idp|appleid)/i;
+
+    const currentOrigin = (() => {
+      try { return new URL(location.href).origin; } catch { return ''; }
+    })();
+    const ownProvider = currentOrigin === 'https://accounts.google.com' ? 'google'
+      : currentOrigin === 'https://github.com' ? 'github'
+      : (currentOrigin === 'https://appleid.apple.com' || currentOrigin === 'https://idmsa.apple.com') ? 'apple'
+      : null;
+
     const rawInputs = [];
     const submitButtons = [];
+    const ssoCandidates = [];
     const stack = [{ next: document.documentElement, depth: 0, shadows: 0 }];
     let visited = 0;
     while (stack.length && visited < 4000 && budget()) {
@@ -92,6 +151,8 @@ const inspectFormSource = String.raw`(() => {
       frame.next = node.nextSibling;
       visited++;
       if (!(node instanceof Element)) continue;
+
+      const role = (node.getAttribute('role') || '').toLowerCase();
       if (node instanceof HTMLInputElement) {
         const type = (node.type || 'text').toLowerCase();
         if (['text', 'email', 'password', 'tel', 'number'].includes(type) && !node.readOnly && visible(node) && !disabled(node)) {
@@ -99,12 +160,27 @@ const inspectFormSource = String.raw`(() => {
         } else if (['submit', 'button'].includes(type) && visible(node) && !disabled(node)) {
           const text = norm(node.value || node.getAttribute('aria-label'));
           if (type === 'submit' || submitPattern.test(text)) submitButtons.push({ el: node, primary: type === 'submit' || submitPattern.test(text) });
+          ssoCandidates.push({ el: node, kind: 'button', text, aria: norm(node.getAttribute('aria-label') || node.getAttribute('title')), href: '' });
         }
-      } else if ((node instanceof HTMLButtonElement || node.getAttribute('role') === 'button') && visible(node) && !disabled(node)) {
+      } else if ((node instanceof HTMLButtonElement || role === 'button') && visible(node) && !disabled(node)) {
         const type = node instanceof HTMLButtonElement ? (node.getAttribute('type') || 'submit').toLowerCase() : 'button';
         const text = norm(node.textContent || node.getAttribute('aria-label'));
         if (type === 'submit' || submitPattern.test(text)) submitButtons.push({ el: node, primary: (type === 'submit' && submitPattern.test(text)) || submitPattern.test(text) });
+        ssoCandidates.push({ el: node, kind: 'button', text, aria: norm(node.getAttribute('aria-label') || node.getAttribute('title')), href: '' });
+      } else if ((node instanceof HTMLAnchorElement || role === 'link') && visible(node) && !disabled(node)) {
+        const href = node instanceof HTMLAnchorElement ? (node.getAttribute('href') || '') : '';
+        const text = norm(node.textContent || node.getAttribute('aria-label') || node.getAttribute('title'));
+        ssoCandidates.push({ el: node, kind: 'link', text, aria: norm(node.getAttribute('aria-label') || node.getAttribute('title')), href });
+      } else if (node instanceof HTMLIFrameElement && visible(node)) {
+        const src = node.getAttribute('src') || '';
+        if (/^https:\/\/accounts\.google\.com\/gsi\/button\b/i.test(src)) {
+          ssoCandidates.push({ el: node, kind: 'gsi-iframe', text: 'Continue with Google', aria: norm(node.getAttribute('title') || 'Sign in with Google'), href: src });
+        }
+      } else if ((node.id === 'appleid-signin' || node.hasAttribute('data-apple-signin')) && visible(node) && !disabled(node)) {
+        const text = norm(node.textContent || node.getAttribute('aria-label') || 'Sign in with Apple');
+        ssoCandidates.push({ el: node, kind: 'button', text, aria: norm(node.getAttribute('aria-label') || ''), href: '' });
       }
+
       const shadow = node.shadowRoot;
       if (frame.depth < 48) {
         if (node.firstChild) stack.push({ next: node.firstChild, depth: frame.depth + 1, shadows: frame.shadows });
@@ -155,15 +231,77 @@ const inspectFormSource = String.raw`(() => {
     const effectiveFields = usable ? fields : [];
     const effectiveElements = usable ? elements : [];
 
+    // Match visible Google, GitHub, and Apple sign-in buttons only when genuinely present.
+    const bestProvider = new Map();
+    if (!hasOtp) {
+      for (const item of ssoCandidates) {
+        const el = item.el;
+        const inFooter = inLandmark(el, 'footer');
+        if (inFooter) continue;
+        const inNav = inLandmark(el, 'nav');
+        const combinedText = [item.text, item.aria].filter(Boolean).join(' ');
+        if (combinedText && ssoReject.test(combinedText)) continue;
+
+        if (item.kind === 'gsi-iframe') {
+          if (ownProvider !== 'google') {
+            const existing = bestProvider.get('google');
+            if (!existing || existing.score < 3) bestProvider.set('google', { provider: 'google', label: 'Continue with Google', el, score: 3 });
+          }
+          continue;
+        }
+
+        const meta = [
+          el.id || '',
+          el.getAttribute('name') || '',
+          el.getAttribute('data-provider') || '',
+          el.getAttribute('data-oauth') || '',
+          el.getAttribute('data-testid') || '',
+          el.getAttribute('data-action') || '',
+        ].join(' ').toLowerCase();
+        const labelCandidate = item.text || item.aria;
+
+        for (const spec of ssoSpecs) {
+          if (spec.provider === ownProvider) continue;
+          let score = 0;
+          if (spec.explicit.test(item.text) || spec.explicit.test(item.aria)) {
+            score = 4;
+          } else if (item.href && spec.href.test(item.href)) {
+            score = 3;
+          } else if (!inNav && authMetaPattern.test(meta) && spec.metaName.test(meta)) {
+            score = 3;
+          } else if (!inNav && item.kind === 'button' && effectiveFields.length > 0 && (spec.bare.test(item.text) || spec.bare.test(item.aria))) {
+            score = 2;
+          }
+          if (score > 0) {
+            const existing = bestProvider.get(spec.provider);
+            if (!existing || score > existing.score) {
+              const cleanLabel = labelCandidate && labelCandidate.length <= 48 ? labelCandidate : spec.fallback;
+              bestProvider.set(spec.provider, { provider: spec.provider, label: cleanLabel, el, score });
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const providers = [];
+    const providerElements = [];
+    for (const provider of ['google', 'github', 'apple']) {
+      const hit = bestProvider.get(provider);
+      if (!hit) continue;
+      providers.push({ provider: hit.provider, label: hit.label, index: providerElements.length });
+      providerElements.push(hit.el);
+    }
+
     // Detect 2FA push approval or CAPTCHA hints without ever exporting raw page text.
     let challenge = 'none';
-    if (effectiveFields.length === 0) {
+    if (effectiveFields.length === 0 && providers.length === 0) {
       const sample = (document.body?.innerText || '').slice(0, 4000);
       if (/(captcha|i['’]m not a robot|verify you are human|complete the puzzle)/i.test(sample)) challenge = 'captcha';
       else if (/(check your phone|approve (the )?sign[- ]?in|tap yes|authenticator app|verify it['’]s you|confirm on your device|security key|passkey|push notification|number matching)/i.test(sample)) challenge = 'push';
     }
 
-    return { fields: effectiveFields, elements: effectiveElements, submitEl, hasSubmit: !!submitEl, challenge };
+    return { fields: effectiveFields, elements: effectiveElements, providers, providerElements, submitEl, hasSubmit: !!submitEl, challenge };
   };
 })()`;
 
@@ -205,6 +343,7 @@ interface ScanResult {
   url: string;
   detected: DetectedForm;
   elements: ElementHandle<Element>[];
+  providerElements: ElementHandle<Element>[];
   submitEl: ElementHandle<Element> | null;
   dispose(): Promise<void>;
 }
@@ -215,6 +354,7 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
   if (!origin || frame.isDetached()) return null;
   const handles: JSHandle[] = [];
   let retained: ElementHandle<Element>[] = [];
+  let retainedProviders: ElementHandle<Element>[] = [];
   let submitEl: ElementHandle<Element> | null = null;
   let kept = false;
   try {
@@ -222,10 +362,13 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
     const result = await runner.evaluateHandle((run: (a: { deadline: number }) => unknown, args) => run(args), { deadline }); handles.push(result);
     const fieldsHandle = await result.getProperty('fields'); handles.push(fieldsHandle);
     const fields = await fieldsHandle.jsonValue() as DetectedField[];
+    const providersHandle = await result.getProperty('providers'); handles.push(providersHandle);
+    const providers = await providersHandle.jsonValue() as DetectedProvider[];
     const hasSubmitHandle = await result.getProperty('hasSubmit'); handles.push(hasSubmitHandle);
     const hasSubmit = await hasSubmitHandle.jsonValue() as boolean;
     const challengeHandle = await result.getProperty('challenge'); handles.push(challengeHandle);
     const challenge = await challengeHandle.jsonValue() as DetectedForm['challenge'];
+
     const elementsHandle = await result.getProperty('elements'); handles.push(elementsHandle);
     const props = await elementsHandle.getProperties();
     const elements: ElementHandle<Element>[] = [];
@@ -234,20 +377,33 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
       if (el) elements.push(el);
     }
     for (const handle of props.values()) if (!elements.includes(handle as ElementHandle<Element>)) handles.push(handle);
+
+    const providerElementsHandle = await result.getProperty('providerElements'); handles.push(providerElementsHandle);
+    const providerProps = await providerElementsHandle.getProperties();
+    const providerElements: ElementHandle<Element>[] = [];
+    for (let i = 0; i < providers.length; i++) {
+      const el = providerProps.get(String(i))?.asElement() as ElementHandle<Element> | null | undefined;
+      if (el) providerElements.push(el);
+    }
+    for (const handle of providerProps.values()) if (!providerElements.includes(handle as ElementHandle<Element>)) handles.push(handle);
+
     const submitHandle = await result.getProperty('submitEl');
     submitEl = submitHandle.asElement() as ElementHandle<Element> | null;
     if (!submitEl) handles.push(submitHandle);
     retained = elements;
+    retainedProviders = providerElements;
     kept = true;
     return {
       origin,
       url,
-      detected: { fields, hasSubmit, challenge },
+      detected: { fields, providers, hasSubmit, challenge },
       elements,
+      providerElements,
       submitEl,
       async dispose() {
         await Promise.allSettled([
           ...retained.map(el => el.dispose()),
+          ...retainedProviders.map(el => el.dispose()),
           ...(submitEl ? [submitEl.dispose()] : []),
         ]);
       },
@@ -257,7 +413,7 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
   } finally {
     await Promise.allSettled([
       ...handles.map(h => h.dispose()),
-      ...(!kept ? [...retained.map(el => el.dispose()), ...(submitEl ? [submitEl.dispose()] : [])] : []),
+      ...(!kept ? [...retained.map(el => el.dispose()), ...retainedProviders.map(el => el.dispose()), ...(submitEl ? [submitEl.dispose()] : [])] : []),
     ]);
   }
 }
@@ -265,34 +421,49 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
 export interface LoginFormController {
   inspect(): Promise<FormState>;
   submit(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
+  clickSso(provider: SsoProvider, expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
 }
 
 /**
- * Tracks login form stages and performs trusted, human-like form filling on a
- * CDP-controlled browser page without ever exposing values to the agent.
+ * Tracks login form stages (including Google, GitHub, and Apple SSO buttons) and
+ * performs trusted, human-like form filling on a CDP-controlled browser page
+ * without ever exposing values to the agent.
  */
 export function createLoginFormController(activePage: () => Page, initialUrl: string): LoginFormController {
+  const initialOrigin = originOf(initialUrl);
   const initialPath = pathOf(initialUrl);
   let sawLoginForm = false;
   let submittedOnce = false;
+  let ssoTargetOrigin: string | null = null;
+  let sawExternalIdp = false;
+
+  const isExternalIdp = (origin: string): boolean => {
+    if (!origin || origin === initialOrigin) return false;
+    return KNOWN_IDP_ORIGINS.has(origin) || (ssoTargetOrigin !== null && origin === ssoTargetOrigin);
+  };
 
   const toFormState = (scan: ScanResult | null, fallbackUrl: string): FormState => {
     const url = scan?.url ?? fallbackUrl;
     const origin = scan?.origin ?? originOf(fallbackUrl);
     if (!scan || !origin) return { stage: 'browser', origin, fields: [] };
-    const { fields, challenge } = scan.detected;
+    const { fields, providers, challenge } = scan.detected;
+    const providerList: FormSsoOption[] | undefined = providers.length
+      ? providers.map(({ provider, label }) => ({ provider, label }))
+      : undefined;
+
     if (fields.some(f => f.kind === 'otp')) {
       sawLoginForm = true;
       const otpFields = fields.filter(f => f.kind === 'otp').map(({ kind, label, required }) => ({ kind, label, ...(required ? { required } : {}) }));
       return { stage: 'otp', origin, fields: otpFields, hint: 'Enter the verification code sent to you.', canSubmit: true };
     }
-    if (fields.length > 0) {
+    if (fields.length > 0 || (providerList && providerList.length > 0)) {
       sawLoginForm = true;
       return {
         stage: 'credentials',
         origin,
         fields: fields.map(({ kind, label, required }) => ({ kind, label, ...(required ? { required } : {}) })),
-        canSubmit: true,
+        ...(providerList ? { providers: providerList } : {}),
+        canSubmit: fields.length > 0,
       };
     }
     if (challenge === 'push') {
@@ -301,7 +472,10 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     if (challenge === 'captcha') {
       return { stage: 'browser', origin, fields: [], hint: 'Complete the verification in the live browser.' };
     }
-    if ((sawLoginForm || submittedOnce) && pathOf(url) !== initialPath) {
+    if (isExternalIdp(origin)) {
+      return { stage: 'browser', origin, fields: [], hint: 'Finish approving sign-in in the live browser.' };
+    }
+    if ((sawLoginForm || submittedOnce) && (pathOf(url) !== initialPath || sawExternalIdp)) {
       return { stage: 'signed-in', origin, fields: [], hint: 'Looks like you\u2019re signed in. Check or hand back to your agent.' };
     }
     return { stage: 'browser', origin, fields: [] };
@@ -310,8 +484,24 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
   async function scanActive(): Promise<{ page: Page; scan: ScanResult | null }> {
     const page = activePage();
     if (page.isClosed()) return { page, scan: null };
-    const scan = await scanFrame(page.mainFrame(), Date.now() + 2500);
-    return { page, scan };
+    const deadline = Date.now() + 2500;
+    const main = await scanFrame(page.mainFrame(), deadline);
+    if (main && (main.detected.fields.length > 0 || main.detected.providers.length > 0 || main.detected.challenge !== 'none')) {
+      return { page, scan: main };
+    }
+    // Check embedded OAuth provider frames (e.g., Sign in with Apple's idmsa.apple.com iframe)
+    // without hijacking arbitrary embedded iframes that rely on live-browser frame controls.
+    const childFrames = page.frames().slice(1, 7).filter(child => KNOWN_IDP_ORIGINS.has(originOf(child.url())));
+    for (const child of childFrames) {
+      if (Date.now() >= deadline) break;
+      const childScan = await scanFrame(child, deadline);
+      if (childScan && (childScan.detected.fields.length > 0 || childScan.detected.challenge !== 'none')) {
+        await main?.dispose();
+        return { page, scan: childScan };
+      }
+      await childScan?.dispose();
+    }
+    return { page, scan: main };
   }
 
   async function inspect(): Promise<FormState> {
@@ -323,10 +513,27 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     }
   }
 
+  async function clickElement(page: Page, element: ElementHandle<Element>): Promise<boolean> {
+    try {
+      const box = await element.boundingBox().catch(() => null);
+      if (box && box.width > 0 && box.height > 0) {
+        const jitterX = (Math.random() - 0.5) * Math.min(8, box.width * 0.2);
+        const jitterY = (Math.random() - 0.5) * Math.min(4, box.height * 0.2);
+        await page.mouse.click(box.x + box.width / 2 + jitterX, box.y + box.height / 2 + jitterY);
+        return true;
+      }
+      await element.click({ timeout: 2500 });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, expectedOrigin: string): Promise<boolean> {
     try {
-      // An earlier field on this form may have taken the page elsewhere.
-      if (originOf(page.url()) !== expectedOrigin) return false;
+      // An earlier field on this form may have taken the page or frame elsewhere.
+      const frameOrigin = originOf((await element.ownerFrame().catch(() => null))?.url() ?? page.url());
+      if (frameOrigin !== expectedOrigin) return false;
       // Verify password values ONLY land in an actual type="password" input.
       if (isPassword) {
         const valid = await element.evaluate(el => el instanceof HTMLInputElement && el.type === 'password' && !el.disabled && !el.readOnly).catch(() => false);
@@ -334,7 +541,6 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       }
       const box = await element.boundingBox().catch(() => null);
       if (box && box.width > 0 && box.height > 0) {
-        // Aim near center with slight natural offset.
         const jitterX = (Math.random() - 0.5) * Math.min(8, box.width * 0.2);
         const jitterY = (Math.random() - 0.5) * Math.min(4, box.height * 0.2);
         await page.mouse.click(box.x + box.width / 2 + jitterX, box.y + box.height / 2 + jitterY);
@@ -361,14 +567,58 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     await page.keyboard.press('Enter');
   }
 
-  async function waitForTransition(page: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
+  async function waitForTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
     const end = Date.now() + timeoutMs;
-    while (Date.now() < end && !page.isClosed()) {
+    while (Date.now() < end) {
       await sleep(180);
+      const current = activePage();
+      if (previousPage.isClosed() || current !== previousPage) {
+        // An OAuth popup opened or closed: let the newly active window settle briefly.
+        await sleep(260);
+        return inspect();
+      }
+      if (current.isClosed()) break;
       const next = await inspect();
       const kinds = next.fields.map(f => f.kind).join(',');
-      if (page.url() !== previousUrl || kinds !== previousKinds) {
+      if (current.url() !== previousUrl || kinds !== previousKinds) {
         // Let immediate post-navigation DOM settle briefly.
+        await sleep(160);
+        return inspect();
+      }
+    }
+    return inspect();
+  }
+
+  async function waitForSsoTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
+    const end = Date.now() + timeoutMs;
+    let navigatedAt: number | null = null;
+    while (Date.now() < end) {
+      await sleep(180);
+      const current = activePage();
+      if (current.isClosed()) continue;
+      const currentUrl = current.url();
+      const currentOrigin = originOf(currentUrl);
+      const switchedPage = current !== previousPage;
+      const urlChanged = currentUrl !== previousUrl && currentOrigin !== '';
+
+      if (switchedPage || urlChanged) {
+        if (!currentOrigin) continue; // Wait for popup to move off about:blank.
+        if (navigatedAt === null) {
+          navigatedAt = Date.now();
+          await current.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
+          await sleep(200);
+        }
+        const next = await inspect();
+        // Wait briefly for SPA login forms (Google/Apple/GitHub) to finish rendering inputs.
+        if (next.fields.length > 0 || next.stage === 'otp' || next.stage === 'challenge' || next.stage === 'signed-in' || Date.now() - navigatedAt >= 2200) {
+          return next;
+        }
+        continue;
+      }
+
+      const next = await inspect();
+      const kinds = next.fields.map(f => f.kind).join(',');
+      if (kinds !== previousKinds && next.fields.length > 0) {
         await sleep(160);
         return inspect();
       }
@@ -410,7 +660,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
       submittedOnce = true;
       await triggerSubmit(page, scan.submitEl).catch(() => {});
-      const nextState = await waitForTransition(page, previousUrl, previousKinds, 2500);
+      const nextState = await waitForTransition(page, previousUrl, previousKinds, 3500);
       return { filledKinds, submitted: true, state: nextState };
     } finally {
       await scan.dispose();
@@ -445,5 +695,37 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     return { ok: true, state: first.state ?? await inspect() };
   }
 
-  return { inspect, submit };
+  async function clickSso(provider: SsoProvider, expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }> {
+    const { page, scan } = await scanActive();
+    if (!scan || page.isClosed()) {
+      return { ok: false, message: 'The browser page is not ready. Switch to the live browser to continue.', state: await inspect() };
+    }
+    try {
+      if (!expectedOrigin || scan.origin !== expectedOrigin) {
+        return { ok: false, message: 'The website address changed before continuing. Check the address and try again.', state: toFormState(scan, page.url()) };
+      }
+      const match = scan.detected.providers.find(item => item.provider === provider);
+      const el = match ? scan.providerElements[match.index] : undefined;
+      if (!match || !el) {
+        return { ok: false, message: 'That sign-in option is no longer visible on this page. Switch to the live browser to continue.', state: toFormState(scan, page.url()) };
+      }
+      const previousUrl = page.url();
+      const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
+      submittedOnce = true;
+      const clicked = await clickElement(page, el);
+      if (!clicked) {
+        return { ok: false, message: 'Could not tap that sign-in button. Switch to the live browser to continue.', state: toFormState(scan, page.url()) };
+      }
+      const nextState = await waitForSsoTransition(page, previousUrl, previousKinds, 7500);
+      if (nextState.origin && initialOrigin && nextState.origin !== initialOrigin) {
+        ssoTargetOrigin = nextState.origin;
+        sawExternalIdp = true;
+      }
+      return { ok: true, state: nextState };
+    } finally {
+      await scan.dispose();
+    }
+  }
+
+  return { inspect, submit, clickSso };
 }

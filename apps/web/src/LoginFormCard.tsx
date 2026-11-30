@@ -14,15 +14,22 @@ import {
   LockKeyhole,
   ShieldCheck,
 } from "lucide-react";
-import type { FormState, FormSubmitValue } from "../../../packages/shared/src/protocol";
+import type { FormState, FormSubmitValue, SsoProvider } from "../../../packages/shared/src/protocol";
+import { ProviderIcon } from "./SavedLogins";
 import {
   browserAuthenticator,
+  canonicalSaveOrigin,
   createVault,
   hasVault,
+  isProviderOrigin,
   loginOrigin,
   loginsFor,
+  originMatchesLogin,
+  providerForOrigin,
+  providerLogins,
   readLogin,
   saveLogin,
+  SSO_PROVIDERS,
   unlockVault,
   vaultSupport,
   VaultError,
@@ -42,6 +49,7 @@ interface Props {
   busy: boolean;
   disabled: boolean;
   onSubmit: (values: FormSubmitValue[], expectedOrigin?: string) => Promise<{ ok: boolean; message?: string; state?: FormState }>;
+  onSso?: (provider: SsoProvider, expectedOrigin?: string) => Promise<{ ok: boolean; message?: string; state?: FormState }>;
   onOpenBrowser: () => void;
   onHandBack: (keepSignedIn?: { ttlHours: number }) => void;
   canKeepSignedIn?: boolean;
@@ -52,9 +60,10 @@ interface Props {
 /**
  * Form-first sign-in card. Renders standard visible HTML login/OTP forms so
  * mobile password managers (including Android / Pixel 7 Gboard autofill and
- * iOS AutoFill) surface reliably, and pairs them with 1-tap passkey vault fill.
- * Secret values stay strictly in uncontrolled DOM inputs and are wiped on
- * submit, navigation, hide, or unmount.
+ * iOS AutoFill) surface reliably, pairs them with 1-tap passkey vault fill, and
+ * prompts for saved Google, GitHub, or Apple sign-in only when the current page
+ * offers that option. Secret values stay strictly in uncontrolled DOM inputs
+ * and are wiped on submit, navigation, hide, or unmount.
  */
 export function LoginFormCard({
   formState,
@@ -62,6 +71,7 @@ export function LoginFormCard({
   busy,
   disabled,
   onSubmit,
+  onSso,
   onOpenBrowser,
   onHandBack,
   canKeepSignedIn = false,
@@ -73,9 +83,10 @@ export function LoginFormCard({
   // The site the bridge read from the browser. The bridge types nothing if the
   // page is anywhere else by then. Until it is known, nothing can be sent.
   const expectedOrigin = formState.origin || undefined;
-  const waiting = !expectedOrigin || formState.canSubmit === false;
+  const waiting = !expectedOrigin || (formState.fields.length > 0 && formState.canSubmit === false);
   const requestedOrigin = loginOrigin(requestUrl);
   const otherSite = !!expectedOrigin && !!requestedOrigin && expectedOrigin !== requestedOrigin;
+  const ownProvider = providerForOrigin(origin);
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -98,6 +109,10 @@ export function LoginFormCard({
   const [unlocked, setUnlocked] = useState<UnlockedVault | null>(null);
   const [names, setNames] = useState<Record<string, string>>({});
   const [vaultBusy, setVaultBusy] = useState(false);
+  const [ssoBusy, setSsoBusy] = useState<SsoProvider | null>(null);
+  const [ssoDismissed, setSsoDismissed] = useState(false);
+  const [ssoPicker, setSsoPicker] = useState<{ provider: SsoProvider; entries: VaultEntrySummary[]; names: Record<string, string> } | null>(null);
+  const [vaultVersion, setVaultVersion] = useState(0);
   const live = useRef(true);
 
   const clearInputs = useCallback(() => {
@@ -110,20 +125,30 @@ export function LoginFormCard({
   useEffect(() => {
     live.current = true;
     void vaultSupport().then(value => { if (live.current) setSupport(value); });
-    return () => { live.current = false; clearInputs(); };
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key.startsWith("keep-safe.vault")) setVaultVersion(version => version + 1);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      live.current = false;
+      window.removeEventListener("storage", onStorage);
+      clearInputs();
+    };
   }, [clearInputs]);
 
   useEffect(() => {
     setEntries(loginsFor(origin || null));
     setUnlocked(null);
     setNames({});
+    setSsoDismissed(false);
+    setSsoPicker(null);
     setNotice("");
     clearInputs();
-  }, [origin, formState.stage, clearInputs]);
+  }, [origin, formState.stage, vaultVersion, clearInputs]);
 
   useEffect(() => {
     if (!unlocked) return;
-    const timer = setTimeout(() => { setUnlocked(null); setNames({}); }, unlockedForMs);
+    const timer = setTimeout(() => { setUnlocked(null); setNames({}); setSsoPicker(null); }, unlockedForMs);
     return () => clearTimeout(timer);
   }, [unlocked]);
 
@@ -132,6 +157,7 @@ export function LoginFormCard({
       clearInputs();
       setUnlocked(null);
       setNames({});
+      setSsoPicker(null);
     };
     const onVisibility = () => { if (document.visibilityState === "hidden") clearOnHide(); };
     document.addEventListener("visibilitychange", onVisibility);
@@ -168,7 +194,7 @@ export function LoginFormCard({
   };
 
   const runVaultSignIn = async (entryId?: string) => {
-    if (busy || vaultBusy || disabled || waiting) return;
+    if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
     setVaultBusy(true);
     setError("");
     setNotice("");
@@ -184,7 +210,7 @@ export function LoginFormCard({
       }
       const chosen = entryId ?? matching[0].id;
       const login = await readLogin(vault, chosen);
-      if (login.origin !== origin) throw new VaultError("This login belongs to another website.", "damaged");
+      if (!originMatchesLogin(login.origin, origin)) throw new VaultError("This login belongs to another website.", "damaged");
       const values: FormSubmitValue[] = [];
       if (login.username) values.push({ kind: "email", value: login.username });
       if (login.password) values.push({ kind: "password", value: login.password });
@@ -198,9 +224,75 @@ export function LoginFormCard({
     }
   };
 
+  const runSsoSignIn = async (provider: SsoProvider, entryId?: string) => {
+    if (busy || vaultBusy || ssoBusy || disabled || !onSso || !expectedOrigin) return;
+    const meta = SSO_PROVIDERS[provider];
+    setSsoBusy(provider);
+    setError("");
+    setNotice("");
+    try {
+      const matching = providerLogins(provider);
+      if (matching.length === 0) throw new VaultError(`No saved ${meta.name} login on this phone.`, "missing");
+      const vault = unlocked ?? await unlockVault(authenticator);
+      if (!entryId && matching.length > 1) {
+        const loaded: Record<string, string> = {};
+        for (const item of matching) loaded[item.id] = (await readLogin(vault, item.id).catch(() => null))?.username ?? "";
+        if (live.current) {
+          setUnlocked(vault);
+          setSsoPicker({ provider, entries: matching, names: loaded });
+        }
+        return;
+      }
+      const chosen = entryId ?? matching[0].id;
+      const login = await readLogin(vault, chosen);
+      if (!isProviderOrigin(provider, login.origin)) {
+        throw new VaultError(`This saved login does not belong to ${meta.name}.`, "damaged");
+      }
+      const values: FormSubmitValue[] = [];
+      if (login.username) values.push({ kind: provider === "github" ? "username" : "email", value: login.username });
+      if (login.password) values.push({ kind: "password", value: login.password });
+      if (values.length === 0) throw new VaultError(`This saved ${meta.name} login has no values.`, "damaged");
+
+      // Phase 1: click the detected provider sign-in button on this site and wait for the destination page.
+      const clickResult = await onSso(provider, expectedOrigin);
+      if (!clickResult.ok || !clickResult.state) {
+        if (live.current) {
+          setError(clickResult.message || `Could not open ${meta.name} sign-in. Switch to the live browser to continue.`, clickResult.state);
+        }
+        return;
+      }
+
+      const next = clickResult.state;
+      if (next.stage !== "credentials" || next.fields.length === 0) {
+        // Already signed in, escalated to OTP/challenge, or waiting on an OAuth consent/account picker.
+        return;
+      }
+
+      // Phase 2: strictly verify the browser actually landed on the authentic provider origin before sending credentials.
+      if (!isProviderOrigin(provider, next.origin)) {
+        if (live.current) {
+          const actual = next.origin ? hostOf(next.origin) : "another website";
+          setError(`This page moved to ${actual} instead of ${meta.name}. Your saved ${meta.name} login was not sent.`, next);
+        }
+        return;
+      }
+
+      const submitResult = await onSubmit(values, next.origin);
+      if (live.current && !submitResult.ok && submitResult.message) {
+        setError(submitResult.message, submitResult.state);
+      }
+    } catch (reason) {
+      if (live.current) {
+        setError(reason instanceof VaultError ? reason.message : `Could not sign in with saved ${meta.name}.`);
+      }
+    } finally {
+      if (live.current) setSsoBusy(null);
+    }
+  };
+
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || vaultBusy || disabled || waiting) return;
+    if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
     const username = usernameRef.current?.value.trim() ?? "";
     const password = passwordRef.current?.value ?? "";
     const values: FormSubmitValue[] = [];
@@ -216,7 +308,7 @@ export function LoginFormCard({
     if (saveToVault && origin && password && support !== "no") {
       try {
         const vault = unlocked ?? (hasVault() ? await unlockVault(authenticator) : await createVault(authenticator));
-        await saveLogin(vault, origin, { username, password });
+        await saveLogin(vault, canonicalSaveOrigin(origin), { username, password });
         if (live.current) setEntries(loginsFor(origin));
       } catch {
         // Saving to vault is optional; still proceed with sign-in.
@@ -238,11 +330,23 @@ export function LoginFormCard({
     if (live.current && !result.ok && result.message) setError(result.message, result.state);
   };
 
+  const hasFields = formState.fields.length > 0;
   const wantsEmail = formState.fields.some(field => field.kind === "email") || !formState.fields.some(field => field.kind === "username");
   const passwordOnlyStep = formState.fields.length === 1 && formState.fields[0].kind === "password";
   const userLabel = formState.fields.find(field => field.kind === "email" || field.kind === "username")?.label || (wantsEmail ? "Email" : "Username or email");
   const passLabel = formState.fields.find(field => field.kind === "password")?.label || "Password";
   const otpLabel = formState.fields.find(field => field.kind === "otp")?.label || "Verification code";
+
+  // Contextual SSO prompt: only shown when the page itself has a visible Google/GitHub/Apple button
+  // AND the user has saved that provider on this phone (and we aren't already on that provider's own site).
+  const matchedSso = support === "no" || !onSso || ssoDismissed
+    ? []
+    : (formState.providers ?? [])
+        .filter(option => !isProviderOrigin(option.provider, origin))
+        .map(option => ({ ...option, meta: SSO_PROVIDERS[option.provider], saved: providerLogins(option.provider) }))
+        .filter(item => item.saved.length > 0);
+  const singleSso = matchedSso.length === 1 ? matchedSso[0] : null;
+  const working = busy || vaultBusy || ssoBusy !== null;
 
   if (formState.stage === "signed-in") {
     return (
@@ -331,10 +435,73 @@ export function LoginFormCard({
         )}
       </div>
 
-      {support !== "no" && entries.length > 0 ? (
+      {matchedSso.length > 0 ? (
+        <div className="guided-sso-prompt" role="region" aria-label="Saved sign-in option detected on this page">
+          <div className="guided-sso-head">
+            <div>
+              <strong>
+                {singleSso
+                  ? `Sign in with your saved ${singleSso.meta.name}?`
+                  : "Sign in with a saved account?"}
+              </strong>
+              <p>
+                {singleSso
+                  ? `This page has a ${singleSso.meta.name} sign-in button. Approve with your passkey to continue automatically.`
+                  : "This page offers these sign-in options saved on your phone."}
+              </p>
+            </div>
+            {hasFields ? (
+              <button type="button" className="button button-quiet button-small" disabled={working} onClick={() => setSsoDismissed(true)}>
+                Not now
+              </button>
+            ) : null}
+          </div>
+
+          {ssoPicker ? (
+            <ul className="saved-login-list">
+              {ssoPicker.entries.map(entry => (
+                <li key={entry.id}>
+                  <span>{ssoPicker.names[entry.id] || SSO_PROVIDERS[ssoPicker.provider].name}</span>
+                  <button
+                    type="button"
+                    className="button button-accent button-small"
+                    disabled={working || disabled || !expectedOrigin}
+                    onClick={() => { void runSsoSignIn(ssoPicker.provider, entry.id); }}
+                  >
+                    <ProviderIcon provider={ssoPicker.provider} size={14} /> Sign in
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="guided-sso-actions">
+              {matchedSso.map(item => (
+                <button
+                  key={item.provider}
+                  type="button"
+                  className="button button-accent button-large guided-sso-button"
+                  disabled={working || disabled || !expectedOrigin}
+                  onClick={() => { void runSsoSignIn(item.provider); }}
+                >
+                  {ssoBusy === item.provider
+                    ? <LoaderCircle size={17} className="spin" aria-hidden="true" />
+                    : <ProviderIcon provider={item.provider} size={17} />}
+                  {ssoBusy === item.provider
+                    ? `Signing in with ${item.meta.name}…`
+                    : item.saved.length > 1
+                      ? `Choose saved ${item.meta.name} (${item.saved.length})`
+                      : `Sign in with saved ${item.meta.name}`}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {support !== "no" && entries.length > 0 && hasFields ? (
         <div className="guided-vault-box">
           {!unlocked ? (
-            <button type="button" className="button button-accent button-large" disabled={busy || vaultBusy || disabled || waiting} onClick={() => { void runVaultSignIn(); }}>
+            <button type="button" className="button button-accent button-large" disabled={working || disabled || waiting} onClick={() => { void runVaultSignIn(); }}>
               {vaultBusy || busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <Fingerprint size={18} aria-hidden="true" />}
               {entries.length === 1 ? "Unlock with passkey & sign in" : `Unlock ${entries.length} saved logins`}
             </button>
@@ -343,7 +510,7 @@ export function LoginFormCard({
               {entries.map(entry => (
                 <li key={entry.id}>
                   <span>{names[entry.id] || siteHost}</span>
-                  <button type="button" className="button button-accent button-small" disabled={busy || vaultBusy || disabled || waiting} onClick={() => { void runVaultSignIn(entry.id); }}>
+                  <button type="button" className="button button-accent button-small" disabled={working || disabled || waiting} onClick={() => { void runVaultSignIn(entry.id); }}>
                     <KeyRound size={14} aria-hidden="true" /> Sign in
                   </button>
                 </li>
@@ -353,93 +520,104 @@ export function LoginFormCard({
         </div>
       ) : null}
 
-      <div className="guided-pm-bar">
-        <span>Use your phone’s password manager above the keyboard — search <strong>{siteHost}</strong></span>
-        <button type="button" className="button button-light button-small" onClick={() => { void copySiteHost(); }}>
-          {copiedSite ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-          {copiedSite ? "Copied" : "Copy site"}
-        </button>
-      </div>
-
-      {/* Standard login form semantics (method="post", both username + current-password
-          mounted and visible) so Android / Pixel 7 Gboard and iOS AutoFill always
-          surface the password manager strip on focus. */}
-      <form
-        className="guided-login-form"
-        method="post"
-        action="#sign-in"
-        autoComplete="on"
-        onFocus={onFocusForm}
-        onBlur={onBlurForm}
-        onSubmit={event => { void submitCredentials(event); }}
-      >
-        <div className={passwordOnlyStep ? "guided-field is-secondary" : "guided-field"}>
-          <label htmlFor="guided-username">{passwordOnlyStep ? `${userLabel} (optional)` : userLabel}</label>
-          <input
-            ref={usernameRef}
-            id="guided-username"
-            name="username"
-            type={wantsEmail ? "email" : "text"}
-            inputMode={wantsEmail ? "email" : "text"}
-            autoComplete="username"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            enterKeyHint="next"
-            placeholder={wantsEmail ? "you@example.com" : "Username or email"}
-            aria-busy={busy}
-            onKeyDown={event => {
-              if (event.key === "Enter" && passwordRef.current && !passwordRef.current.value) {
-                event.preventDefault();
-                passwordRef.current.focus({ preventScroll: true });
-              }
-            }}
-          />
-        </div>
-
-        <div className="guided-field">
-          <label htmlFor="guided-password">{passLabel}</label>
-          <div className="input-with-button">
-            <input
-              ref={passwordRef}
-              id="guided-password"
-              name="password"
-              type={showPassword ? "text" : "password"}
-              autoComplete="current-password"
-              autoCapitalize="none"
-              autoCorrect="off"
-              spellCheck={false}
-              enterKeyHint="go"
-              placeholder="Password"
-              aria-busy={busy}
-            />
-            <button
-              type="button"
-              className="icon-button guided-eye"
-              aria-label={showPassword ? "Hide password" : "Show password"}
-              aria-pressed={showPassword}
-              onClick={() => setShowPassword(value => !value)}
-            >
-              {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+      {hasFields ? (
+        <>
+          <div className="guided-pm-bar">
+            <span>Use your phone’s password manager above the keyboard — search <strong>{siteHost}</strong></span>
+            <button type="button" className="button button-light button-small" onClick={() => { void copySiteHost(); }}>
+              {copiedSite ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+              {copiedSite ? "Copied" : "Copy site"}
             </button>
           </div>
-        </div>
 
-        {support !== "no" && entries.length === 0 && origin ? (
-          <label className="checkbox-label guided-save-check">
-            <input type="checkbox" checked={saveToVault} onChange={event => setSaveToVault(event.target.checked)} disabled={busy || disabled} />
-            Save login on this phone (passkey-locked)
-          </label>
-        ) : null}
+          {/* Standard login form semantics (method="post", both username + current-password
+              mounted and visible) so Android / Pixel 7 Gboard and iOS AutoFill always
+              surface the password manager strip on focus. */}
+          <form
+            className="guided-login-form"
+            method="post"
+            action="#sign-in"
+            autoComplete="on"
+            onFocus={onFocusForm}
+            onBlur={onBlurForm}
+            onSubmit={event => { void submitCredentials(event); }}
+          >
+            <div className={passwordOnlyStep ? "guided-field is-secondary" : "guided-field"}>
+              <label htmlFor="guided-username">{passwordOnlyStep ? `${userLabel} (optional)` : userLabel}</label>
+              <input
+                ref={usernameRef}
+                id="guided-username"
+                name="username"
+                type={wantsEmail ? "email" : "text"}
+                inputMode={wantsEmail ? "email" : "text"}
+                autoComplete="username"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                enterKeyHint="next"
+                placeholder={wantsEmail ? "you@example.com" : "Username or email"}
+                aria-busy={working}
+                onKeyDown={event => {
+                  if (event.key === "Enter" && passwordRef.current && !passwordRef.current.value) {
+                    event.preventDefault();
+                    passwordRef.current.focus({ preventScroll: true });
+                  }
+                }}
+              />
+            </div>
 
-        {error ? <p className="guided-error" role="alert">{error}</p> : null}
-        {notice ? <p className="guided-note" role="status">{notice}</p> : null}
+            <div className="guided-field">
+              <label htmlFor="guided-password">{passLabel}</label>
+              <div className="input-with-button">
+                <input
+                  ref={passwordRef}
+                  id="guided-password"
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete="current-password"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  enterKeyHint="go"
+                  placeholder="Password"
+                  aria-busy={working}
+                />
+                <button
+                  type="button"
+                  className="icon-button guided-eye"
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  aria-pressed={showPassword}
+                  onClick={() => setShowPassword(value => !value)}
+                >
+                  {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+                </button>
+              </div>
+            </div>
 
-        <button type="submit" className="button button-dark button-large" disabled={busy || vaultBusy || disabled || waiting}>
-          {busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <LockKeyhole size={16} aria-hidden="true" />}
-          {busy ? "Signing in…" : waiting ? "Waiting for the website…" : "Sign in"}
-        </button>
-      </form>
+            {support !== "no" && entries.length === 0 && expectedOrigin ? (
+              <label className="checkbox-label guided-save-check">
+                <input type="checkbox" checked={saveToVault} onChange={event => setSaveToVault(event.target.checked)} disabled={working || disabled || waiting} />
+                {ownProvider
+                  ? `Save ${SSO_PROVIDERS[ownProvider].name} login on this phone (passkey-locked)`
+                  : "Save login on this phone (passkey-locked)"}
+              </label>
+            ) : null}
+
+            {error ? <p className="guided-error" role="alert">{error}</p> : null}
+            {notice ? <p className="guided-note" role="status">{notice}</p> : null}
+
+            <button type="submit" className="button button-dark button-large" disabled={working || disabled || waiting}>
+              {busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <LockKeyhole size={16} aria-hidden="true" />}
+              {busy ? "Signing in…" : waiting ? "Waiting for the website…" : "Sign in"}
+            </button>
+          </form>
+        </>
+      ) : (
+        <>
+          {error ? <p className="guided-error" role="alert">{error}</p> : null}
+          {notice ? <p className="guided-note" role="status">{notice}</p> : null}
+        </>
+      )}
 
       <button type="button" className="button button-quiet guided-switch-link" onClick={onOpenBrowser}>
         <Globe size={15} aria-hidden="true" /> Switch to live browser (CAPTCHA, Google sign-in, or OAuth)
