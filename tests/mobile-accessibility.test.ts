@@ -134,7 +134,7 @@ describe('mobile readability and keyboard access', () => {
     const page = await context.newPage();
     try {
       await page.goto(`${bridge.url}/#${new URLSearchParams({ bridge: bridge.url, token: 'forget-owner' })}`);
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByRole('button', { name: 'Remember this phone', exact: true }).click();
       await page.getByLabel('Name this phone', { exact: true }).fill('Narrow phone');
       await page.getByRole('button', { name: 'Keep this phone paired', exact: true }).click();

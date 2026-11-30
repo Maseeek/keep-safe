@@ -90,7 +90,7 @@ The [connection guide](docs/connection.md) covers each route, pairing, and troub
 
 `keep-safe pair` asks the local bridge for an eight-character code and shows it as a QR code, together with the computer's address. The code works once and expires after ten minutes. The phone trades it for its own key. Only a digest of that key is stored on your computer.
 
-A paired phone stays paired while you use it and for 30 days after its last use. Revoke any phone from **Connect** in the app. The owner key never leaves your computer in this flow.
+A paired phone stays paired while you use it and for 30 days after its last use. Revoke any phone from **Devices** in the app. The owner key never leaves your computer in this flow.
 
 ## Commands
 

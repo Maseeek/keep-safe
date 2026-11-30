@@ -228,7 +228,7 @@ describe('form-first mobile sign-in with Pixel 7 autofill semantics and 2FA esca
     }
   }, 90_000);
 
-  it('saves Google & GitHub logins in Settings, pops up saved SSO ONLY when the page offers that provider, signs in automatically, and blocks phishing redirects', async () => {
+  it('connects Google & GitHub under Connectors, pops up saved SSO ONLY when the page offers that provider, signs in automatically, and blocks phishing redirects', async () => {
     const googleEmail = 'owner-sso@gmail.invalid';
     const googleSecret = 'synthetic-google-vault-secret-42';
     const githubUser = 'owner-gh-handle';
@@ -309,19 +309,19 @@ describe('form-first mobile sign-in with Pixel 7 autofill semantics and 2FA esca
       await page.goto(`${app}/#${new URLSearchParams({ bridge: app, token: ownerToken })}`);
       await expect.poll(() => page.getByText('Bridge connected', { exact: true }).count()).toBeGreaterThan(0);
 
-      // 1) Save Google and GitHub logins in Settings -> Saved logins (leave Apple unsaved).
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Settings' }).click();
-      await page.getByRole('button', { name: 'Save Google', exact: true }).click();
+      // 1) Connect Google and GitHub (leave Apple unconnected).
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connectors' }).click();
+      await page.getByRole('button', { name: 'Connect Google', exact: true }).click();
       await page.locator('#sso-user-google').fill(googleEmail);
       await page.locator('#sso-pass-google').fill(googleSecret);
-      await page.getByRole('button', { name: 'Save Google login with passkey', exact: true }).click();
-      await page.getByText(/Saved Google login on this phone/).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: 'Save Google with passkey', exact: true }).click();
+      await page.getByText('Google connected on this phone.').waitFor({ state: 'visible' });
 
-      await page.getByRole('button', { name: 'Save GitHub', exact: true }).click();
+      await page.getByRole('button', { name: 'Connect GitHub', exact: true }).click();
       await page.locator('#sso-user-github').fill(githubUser);
       await page.locator('#sso-pass-github').fill(githubSecret);
-      await page.getByRole('button', { name: 'Save GitHub login with passkey', exact: true }).click();
-      await page.getByText(/Saved GitHub login on this phone/).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: 'Save GitHub with passkey', exact: true }).click();
+      await page.getByText('GitHub connected on this phone.').waitFor({ state: 'visible' });
 
       // Storage holds only canonical origins and ciphertext, never plaintext credentials.
       const stored = await page.evaluate(() => localStorage.getItem('keep-safe.vault.v1') ?? '');
@@ -357,6 +357,9 @@ describe('form-first mobile sign-in with Pixel 7 autofill semantics and 2FA esca
       expect(promptText).toContain('Sign in with your saved Google?');
       expect(promptText).not.toContain('GitHub');
       expect(promptText).not.toContain('Apple');
+      // An account that is not connected can still be used, without the passkey.
+      expect(await page.getByRole('button', { name: 'Continue with Apple', exact: true }).isVisible()).toBe(true);
+      expect(await page.getByRole('button', { name: 'Continue with GitHub', exact: true }).count()).toBe(0);
 
       // 1-tap automatic sign-in with saved Google!
       await page.getByRole('button', { name: 'Sign in with saved Google', exact: true }).click();

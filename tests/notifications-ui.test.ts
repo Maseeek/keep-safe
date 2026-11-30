@@ -107,7 +107,7 @@ async function connected(page: Page, bridge: Bridge, token = ownerToken) {
   await page.getByText('Bridge connected', { exact: true }).waitFor();
 }
 async function rememberForm(page: Page, name: string) {
-  await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
   await page.getByRole('button', { name: 'Remember this phone', exact: true }).click();
   await page.getByLabel('Name this phone', { exact: true }).fill(name);
 }
@@ -177,7 +177,7 @@ describe('notification enrollment on a phone', () => {
     const { context, page, external, errors } = await phone(browser, width, [bridge.url]);
     try {
       await connected(page, bridge);
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByRole('button', { name: 'Remember this phone', exact: true }).click();
       await page.getByLabel('Name this phone', { exact: true }).fill('Notification test phone');
       await page.getByRole('button', { name: 'Keep this phone paired', exact: true }).click();
@@ -273,7 +273,7 @@ describe('notification enrollment on a phone', () => {
       await page.getByText('Bridge connected', { exact: true }).waitFor();
       await on(await settings(page));
       expect(await pairing(page)).toEqual(stored);
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByText(`${name} is remembered`, { exact: true }).waitFor();
       await page.getByRole('button', { name: 'Forget this phone', exact: true }).click();
       await page.getByRole('dialog', { name: 'Forget this phone?' }).getByRole('button', { name: 'Forget this phone', exact: true }).click();
@@ -522,7 +522,7 @@ describe('notification enrollment on a phone', () => {
       await started;
       const subscription = await subscriptionOn(page);
       await post(second, nextOwner, 'subscribe', subscription);
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByRole('button', { name: 'Update pairing', exact: true }).click();
       await page.getByLabel('Bridge address', { exact: true }).fill(second.url);
       await page.getByLabel('Owner token from your bridge terminal', { exact: true }).fill(nextOwner);
@@ -573,7 +573,7 @@ describe('notification enrollment on a phone', () => {
       });
       await card.getByRole('button', { name: action === 'subscribe' ? 'Enable notifications' : 'Turn off notifications', exact: true }).click();
       await started;
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByRole('button', { name: 'Update pairing', exact: true }).click();
       await page.getByLabel('Bridge address', { exact: true }).fill(second.url);
       await page.getByLabel('Owner token from your bridge terminal', { exact: true }).fill(nextOwner);

@@ -138,12 +138,13 @@ dialog::backdrop { background: rgb(10 12 14 / 55%); }
 .section-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
 .section-title h1 span, .section-title h2 span { color: var(--muted); font-weight: 500; margin-left: 4px; }
 .mobile-nav {
-  position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: grid; grid-template-columns: repeat(4, 1fr);
-  padding: 6px 8px calc(var(--safe-bottom) + 6px);
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 6px 4px calc(var(--safe-bottom) + 6px);
   background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
   border-top: 1px solid var(--line);
 }
 .mobile-nav button { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 48px; padding: 4px 0; border: 0; background: none; color: var(--muted); font-size: 0.75rem; font-weight: 600; border-radius: 12px; }
+@media (max-width: 359px) { .mobile-nav button { font-size: 0.6875rem; letter-spacing: -0.01em; } }
 .mobile-nav button.active { color: var(--accent); }
 .mobile-nav button:active { transform: scale(0.94); }
 .mobile-nav button > span { position: relative; display: grid; place-items: center; height: 26px; }
@@ -772,6 +773,16 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .sso-provider-info small { font-size: 0.8125rem; color: var(--muted); }
 .sso-provider-badge { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--text); }
 .sso-provider-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.panel-form-button { flex: none; display: inline-flex; align-items: center; gap: 5px; min-width: 44px; min-height: 44px; padding: 0 10px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent-soft); color: var(--accent-strong); font-size: 0.8125rem; font-weight: 600; }
+.connectors-intro { color: var(--muted); font-size: 0.9375rem; margin: 0; }
+.connectors-group { font-size: 1rem; margin: 0; }
+.sso-provider-info small.connector-on { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-strong); }
+.connector-accounts { list-style: none; margin: 0; padding: 4px 0 0; border-top: 1px solid var(--line); }
+.connector-accounts li { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; flex-wrap: wrap; font-size: 0.875rem; color: var(--muted); }
+.connector-accounts .text-link { min-height: 44px; min-width: 44px; }
+.connector-confirm { display: flex; gap: 6px; }
+.guided-sso-others { display: flex; flex-direction: column; gap: 8px; }
+.guided-sso-divider { margin: 4px 0 0; text-align: center; font-size: 0.8125rem; color: var(--muted); }
 .sso-add-form { display: flex; flex-direction: column; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
 .guided-sso-prompt { display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: var(--r-m); background: var(--accent-soft); border: 1px solid var(--accent); }
 .guided-sso-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }

@@ -4,7 +4,7 @@ import { access, mkdir, writeFile } from 'node:fs/promises';
 import { connect, type Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import type { Readable } from 'node:stream';
-import type { EditableKind } from '../../shared/src/protocol';
+import type { EditableKind, FormSsoOption, SsoProvider } from '../../shared/src/protocol';
 import type { FocusState } from './browser';
 
 /** Programs that let the bridge learn which kind of field has focus in a
@@ -236,6 +236,41 @@ const activeBit = 1 << 1;
 const focusedRule = [[focusedBit, 0], 1, [], 1, [], 1, [], 1, false];
 const kinds: Record<string, EditableKind> = { password: 'password', email: 'email', tel: 'tel', url: 'url', search: 'search', number: 'numeric' };
 
+/** SHOWING, bit 25, VISIBLE, bit 30, and ENABLED, bit 8: a control that can be pressed. */
+const pressable = (states: number[]) => { const usable = (1 << 25) | (1 << 30) | (1 << 8); return ((states[0] ?? 0) & usable) === usable; };
+/** SCROLL_ANYWHERE: the least scrolling that shows an object. */
+const scrollAnywhere = 6;
+/** A Collection rule that matches password boxes (40), buttons (43), text
+ * boxes (79) and links (88): any of these roles, whatever their state. */
+const controlRule = [[0, 0], 1, [], 1, (() => { const words = [0, 0, 0, 0]; for (const role of [40, 43, 79, 88]) words[role >> 5] |= 1 << (role & 31); return words; })(), 2, [], 1, false];
+
+const ssoNames: Array<{ provider: SsoProvider; name: string; pattern: RegExp }> = ([['google', 'Google', 'google'], ['github', 'GitHub', 'github'], ['apple', 'Apple', 'apple(?:\\s+(?:id|account))?']] as const)
+  .map(([provider, name, word]) => ({ provider, name, pattern: new RegExp(`(?:\\b(?:sign\\s*in|log\\s*in|login|continue|sign\\s*up|connect|auth(?:enticate)?|use)\\s+(?:with|via|using)\\s+${word}\\b|^${word}\\s+(?:sign\\s*in|log\\s*in|login|sso)$)`, 'i') }));
+const providerSites: Record<string, SsoProvider> = { 'https://accounts.google.com': 'google', 'https://github.com': 'github', 'https://appleid.apple.com': 'apple', 'https://idmsa.apple.com': 'apple' };
+/** Words that make a button something other than a sign-in, such as "Connect with GitHub support". */
+const ssoReject = /\b(privacy|terms|policy|app\s*store|play\s*store|download|source|repo|repository|star|docs|documentation|status|blog|support|help|follow|community|license)\b/i;
+
+/** The provider whose sign-in a button or link names, unless the page is that provider's own. */
+export function ssoFromName(name: string, origin: string): SsoProvider | undefined {
+  const text = name.replace(/\s+/g, ' ').trim();
+  if (!text || text.length > 80 || ssoReject.test(text)) return undefined;
+  const found = ssoNames.find(item => item.pattern.test(text))?.provider;
+  return found && providerSites[origin] !== found ? found : undefined;
+}
+
+/** What a page asks for. Names of buttons and links are only compared with the
+ * supported providers; no field's text is read and no page text is kept. */
+export interface PageControls {
+  /** A password box is showing. */
+  password: boolean;
+  /** An email or username box is showing. */
+  account: boolean;
+  providers: FormSsoOption[];
+  /** Where a provider's button is on the display, scrolled into view. Empty
+   * when it is gone or something covers it. */
+  locate(provider: SsoProvider): Promise<{ x: number; y: number } | undefined>;
+}
+
 /** What a focused accessible object means for the phone keyboard. Reads the
  * field's role, type and state, never its text. */
 export function focusFrom(role: string, attributes: Record<string, string>, states: number[]): FocusState {
@@ -254,6 +289,8 @@ export interface FocusTarget {
   /** Whether the same field still has focus, in the same window and on the
    * same pages. Cheap enough to ask before each key press. */
   holds(): Promise<boolean>;
+  /** The controls of the page that field is on. Undefined when they could not be read. */
+  page(timeoutMs?: number): Promise<PageControls | undefined>;
 }
 
 /** The web origin of an address, or empty for anything that is not a website. */
@@ -386,6 +423,73 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
       }
       return undefined;
     };
+    const readControls = async (sender: string, page: string, origin: string): Promise<PageControls | undefined> => {
+      const [matches] = await bridge.call(sender, page, 'org.a11y.atspi.Collection', 'GetMatches', '(aiia{ss}iaiiasib)uib', [controlRule, 1, 200, true]) as [Array<[string, string]>];
+      const controls = await Promise.all(matches.map(async ([owner, path]) => {
+        const object = (member: string) => bridge.call(owner, path, 'org.a11y.atspi.Accessible', member);
+        const [[role], name, states] = await Promise.all([object('GetRoleName'), property(owner, path, 'Name'), statesOf(owner, path)]);
+        return { owner, path, role: role as string, name: String(name ?? ''), states };
+      }));
+      let password = false; let account = false;
+      const providers: FormSsoOption[] = [];
+      const buttons = new Map<SsoProvider, { owner: string; path: string }>();
+      /** Whether the page itself holds a control. Google draws its own button
+       * in a frame; no other site's frame can offer a sign-in. */
+      const belongs = async (path: string, provider?: SsoProvider) => {
+        const documents = (await climb(sender, path).catch(() => undefined))?.documents;
+        if (!documents?.length || documents.at(-1)!.path !== page) return false;
+        return documents.every(item => webOrigin(item.address) === origin
+          || (provider === 'google' && item.path !== page && item.address.startsWith('https://accounts.google.com/gsi/button')));
+      };
+      for (const { owner, path, role, name, states } of controls) {
+        // A control further down the page is not showing, but still there.
+        if (!(states[0] & (1 << 30)) || !(states[0] & (1 << 8))) continue;
+        if (role === 'password text') { if (!password && await belongs(path)) password = true; }
+        else if (role === 'entry') {
+          if (account || !(states[0] & editableBit)) continue;
+          const [attributes] = await bridge.call(owner, path, 'org.a11y.atspi.Accessible', 'GetAttributes') as [Array<[string, string]>];
+          const type = Object.fromEntries(attributes)['text-input-type'];
+          if (type === 'search' || !(type === 'email' || /e-?mail|user\s*name|\blog\s?in\b/i.test(name))) continue;
+          if (await belongs(path)) account = true;
+        } else {
+          const provider = ssoFromName(name, origin);
+          if (!provider || buttons.has(provider) || !await belongs(path, provider)) continue;
+          buttons.set(provider, { owner, path });
+          providers.push({ provider, label: name.replace(/\s+/g, ' ').trim().slice(0, 48) });
+        }
+      }
+      return {
+        password, account, providers,
+        async locate(provider) {
+          const button = buttons.get(provider);
+          if (!button) return undefined;
+          const component = (member: string, signature: string, body: unknown[], path = button.path) => bridge.call(button.owner, path, 'org.a11y.atspi.Component', member, signature, body);
+          // Screen coordinates: the private display starts at 0,0.
+          const place = async () => {
+            const [[x, y, width, height]] = await component('GetExtents', 'u', [0]) as [[number, number, number, number]];
+            return { x: x + width / 2, y: y + height / 2, width, height };
+          };
+          const frame = async () => (await component('GetExtents', 'u', [0], page) as [[number, number, number, number]])[0];
+          const inside = async () => {
+            const [at, [left, top, width, height], states] = await Promise.all([place(), frame(), statesOf(button.owner, button.path)]);
+            return at.width > 1 && at.height > 1 && at.x >= left && at.x < left + width && at.y >= top && at.y < top + height && pressable(states) ? at : undefined;
+          };
+          try {
+            let at = await inside();
+            if (!at) {
+              await component('ScrollTo', 'u', [scrollAnywhere]);
+              await new Promise(resolve => setTimeout(resolve, 350));
+              at = await inside();
+            }
+            if (!at) return undefined;
+            // A cookie notice or dialog on top would take the press instead.
+            const [[, hit]] = await component('GetAccessibleAtPoint', 'iiu', [Math.round(at.x), Math.round(at.y), 0], page) as [[string, string]];
+            if (hit !== button.path && !(await climb(button.owner, hit).catch(() => undefined))?.ancestors.includes(button.path)) return undefined;
+            return { x: at.x, y: at.y };
+          } catch { return undefined; }
+        },
+      };
+    };
     const findTarget = async (): Promise<FocusTarget | undefined> => {
       const [apps] = await bridge.call('org.a11y.atspi.Registry', '/org/a11y/atspi/accessible/root', 'org.a11y.atspi.Accessible', 'GetChildren') as [Array<[string, string]>];
       const limit = 16;
@@ -414,6 +518,15 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
             const [field, frame, ...addresses] = await Promise.all([statesOf(sender, path), statesOf(sender, window), ...documents.map(item => addressOf(sender, item.path))]);
             return !!(field[0] & focusedBit) && !!(frame[0] & activeBit) && documents.every((item, index) => item.address === addresses[index]);
           } catch { return false; } // The page went away.
+        },
+        async page(timeoutMs = 1500) {
+          const top = documents.at(-1);
+          if (!top || origins.size !== 1) return undefined;
+          let deadline: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([readControls(sender, top.path, [...origins][0]).catch(() => undefined),
+              new Promise<undefined>(resolve => { deadline = setTimeout(() => resolve(undefined), timeoutMs); deadline.unref(); })]);
+          } finally { clearTimeout(deadline); }
         },
       };
     };

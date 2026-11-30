@@ -8,7 +8,7 @@ import { findDesktopTools } from '../src/desktop';
 import { createProfile, launchSignInChrome, removeProfile } from '../src/chrome';
 import { keysymFor, xauthority } from '../src/x11';
 import { openBrowser } from '../src/browser';
-import { findAccessibilityTools, focusFrom } from '../src/atspi';
+import { findAccessibilityTools, focusFrom, ssoFromName } from '../src/atspi';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close().catch(() => {}); });
@@ -76,6 +76,17 @@ describe('desktop sign-in', () => {
     expect(focusFrom('entry', { 'text-input-type': 'number' }, [1191188864, 0])).toEqual({ editable: true, kind: 'numeric' });
     expect(focusFrom('button', { tag: 'button' }, [1124079872, 0])).toEqual({ editable: false });
     expect(focusFrom('document web', { tag: '#document' }, [1124079872, 0])).toEqual({ editable: false });
+  });
+
+  it('recognises a supported provider from a button\'s name, except on its own site', () => {
+    const site = 'https://supabase.com';
+    expect(ssoFromName('Continue with GitHub', site)).toBe('github');
+    expect(ssoFromName('Sign in  with\nGoogle', site)).toBe('google');
+    expect(ssoFromName('Sign in with Apple ID', site)).toBe('apple');
+    expect(ssoFromName('GitHub login', site)).toBe('github');
+    expect(ssoFromName('Continue with Google', 'https://accounts.google.com')).toBeUndefined();
+    expect(ssoFromName('Continue with Google', 'https://github.com')).toBe('google');
+    for (const name of ['', 'GitHub', 'Contact GitHub Support', 'Continue with GitHub docs', 'Continue with SSO', 'Google Privacy Policy', 'Continue with Googles', 'x'.repeat(90)]) expect(ssoFromName(name, site)).toBeUndefined();
   });
 
   it('types any character and writes a display cookie only it can use', () => {

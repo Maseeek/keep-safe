@@ -140,4 +140,67 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools?.accessibil
     await pause(300);
     expect(site.typed).toEqual([]);
   }, 60_000);
+
+  const button = (name: string, href: string) => `<button style="display:block;width:100%;height:60px" onclick="location.href='${href}'">${name}</button>`;
+  /** The page's providers, once Chrome reports them. */
+  const offers = (session: BrowserSession, names: string[]) => expect.poll(async () => ((await session.inspectForm!()).providers ?? []).map(item => item.provider), { timeout: 20_000, interval: 250 }).toEqual(names);
+
+  it('offers the page\'s Google and GitHub buttons and presses the one that was chosen', async () => {
+    const provider = await startSite(() => field('user', 'email', 'autofocus') + field('pass', 'password'));
+    const site = await startSite(() => `${field('user', 'email', 'autofocus')}${button('Continue with Google', '/google')}<div style="height:1500px"></div>${button('Sign in with GitHub', provider.origin + '/')}<footer>${button('Contact GitHub Support', '/support')}</footer>`);
+    const session = await open(site.origin + '/');
+    await offers(session, ['google', 'github']);
+    // Not the site the owner was shown: nothing is pressed.
+    expect((await session.clickSso!('github', provider.origin)).ok).toBe(false);
+    expect((await session.clickSso!('github')).ok).toBe(false);
+    expect((await session.clickSso!('apple', site.origin)).ok).toBe(false);
+    expect(provider.requests).toEqual([]);
+    // Its button is far down the page.
+    const result = await session.clickSso!('github', site.origin);
+    expect(result).toMatchObject({ ok: true, state: { stage: 'credentials', origin: provider.origin } });
+    expect(site.requests).not.toContain('/google');
+    expect(site.requests).not.toContain('/support');
+    // The login is typed on the provider's site, and nowhere on the first one.
+    expect((await session.submitForm!(login, provider.origin)).ok).toBe(true);
+    await expect.poll(() => provider.typed.at(-1), { timeout: 5000 }).toBe(`pass=${secret}`);
+    expect(site.typed).toEqual([]);
+  }, 60_000);
+
+  it('follows a provider that opens in a window of its own', async () => {
+    const provider = await startSite(() => field('user', 'email', 'autofocus') + field('pass', 'password'));
+    const site = await startSite(() => `${field('user', 'email', 'autofocus')}<button style="display:block;width:100%;height:60px" onclick="open('${provider.origin}/', 'x', 'width=400,height=500')">Continue with Google</button>`);
+    const session = await open(site.origin + '/');
+    await offers(session, ['google']);
+    expect(await session.clickSso!('google', site.origin)).toMatchObject({ ok: true, state: { origin: provider.origin } });
+    expect((await session.submitForm!(login, provider.origin)).ok).toBe(true);
+    await expect.poll(() => provider.typed.at(-1), { timeout: 5000 }).toBe(`pass=${secret}`);
+    expect(site.typed).toEqual([]);
+  }, 60_000);
+
+  it('presses nothing that is covered, and offers nothing from another site\'s frame', async () => {
+    const other = await startSite(() => button('Continue with Google', '/frame-pressed'));
+    const site = await startSite(path => path === '/covered'
+      ? `${field('user', 'email', 'autofocus')}${button('Continue with GitHub', '/pressed')}<div onclick="location.href='/cover-pressed'" style="position:fixed;inset:60px 0 0 0;background:#ccc">Cookies</div>`
+      : `${field('user', 'email', 'autofocus')}<iframe src="${other.origin}/" style="width:100%;height:200px;border:0"></iframe>`);
+    let session = await open(site.origin + '/covered');
+    await offers(session, ['github']);
+    expect((await session.clickSso!('github', site.origin)).ok).toBe(false);
+    await pause(500);
+    expect(site.requests.filter(path => path.includes('pressed'))).toEqual([]);
+    await session.close();
+    session = await open(site.origin + '/frame');
+    await reaches(session, site.origin);
+    await expect.poll(() => other.requests.length, { timeout: 10_000 }).toBeGreaterThan(0);
+    await pause(3000);
+    expect((await session.inspectForm!()).providers).toBeUndefined();
+    expect((await session.clickSso!('google', site.origin)).ok).toBe(false);
+    expect(other.requests).not.toContain('/frame-pressed');
+  }, 90_000);
+
+  it('gives way to the live browser on a page that asks for nothing', async () => {
+    const site = await startSite(() => '<h1>Dashboard</h1><p>Nothing to fill in</p>');
+    const session = await open(site.origin + '/');
+    await reaches(session, site.origin);
+    await expect.poll(async () => (await session.inspectForm!()).stage, { timeout: 25_000, interval: 500 }).toBe('browser');
+  }, 60_000);
 });

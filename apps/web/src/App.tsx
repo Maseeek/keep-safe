@@ -18,6 +18,7 @@ import {
   LoaderCircle,
   LockKeyhole,
   MonitorSmartphone,
+  Plug,
   RotateCcw,
   Search,
   Settings2,
@@ -31,6 +32,7 @@ import { AgentMark, BrowserPanel, domain, timeLeft } from "./BrowserPanel";
 import { useWorkspace, validateConnection, type Connection, type Workspace } from "./workspace";
 import { notificationMessage, readNotificationEntry, verifyNotificationIntent, withoutNotificationEntry, type NotificationIntent } from "./notification-intent";
 import { DeviceManager } from "./DeviceManager";
+import { Connectors } from "./Connectors";
 import { SavedLoginsSettings } from "./SavedLogins";
 import { SiteProfilesSettings } from "./SiteProfiles";
 import { HistoryControls } from "./HistoryControls";
@@ -39,7 +41,7 @@ import { PairForm, PromptCard } from "./pairing-ui";
 import { PairingDesk, readDeskLink } from "./PairingDesk";
 import { useInstall, Welcome } from "./Welcome";
 
-type Section = "inbox" | "activity" | "devices" | "settings";
+type Section = "inbox" | "activity" | "connectors" | "devices" | "settings";
 type Filter = "all" | "pending" | "active";
 const repository = "https://github.com/Maseeek/keep-safe";
 function sameComputer(a: Connection, b: Connection) {
@@ -670,7 +672,7 @@ export function App() {
   const leaveDemo = () => { try { sessionStorage.removeItem("keep-safe.demo"); } catch { /* Already gone. */ } setDemo(false); setSelectedId(null); setSection("inbox"); };
   const paired = () => { setPairOpen(false); setWelcomeBack(true); };
   const computerName = workspace.info?.computerName || "Your computer";
-  const sectionTitle = section === "inbox" ? "Inbox" : section === "activity" ? "Activity" : section === "devices" ? "Connect" : "Settings";
+  const sectionTitle = section === "inbox" ? "Inbox" : section === "activity" ? "Activity" : section === "connectors" ? "Connectors" : section === "devices" ? "Devices" : "Settings";
   const statusLabel = isDemo ? "Demo mode" : workspace.status === "connected" ? "Bridge connected" : workspace.status === "connecting" ? "Connecting…" : "Bridge offline";
 
   if (deskLink) return <PairingDesk code={deskLink.code} link={deskLink.link} />;
@@ -705,9 +707,13 @@ export function App() {
             <Activity size={18} aria-hidden="true" />
             Activity
           </button>
+          <button className={section === "connectors" ? "active" : ""} aria-current={section === "connectors" ? "page" : undefined} onClick={() => navigate("connectors")}>
+            <Plug size={18} aria-hidden="true" />
+            Connectors
+          </button>
           <button className={section === "devices" ? "active" : ""} aria-current={section === "devices" ? "page" : undefined} onClick={() => navigate("devices")}>
             <MonitorSmartphone size={18} aria-hidden="true" />
-            Connections{!isDemo ? <span className="nav-connected" /> : null}
+            Devices{!isDemo ? <span className="nav-connected" /> : null}
           </button>
           <button className={section === "settings" ? "active" : ""} aria-current={section === "settings" ? "page" : undefined} onClick={() => navigate("settings")}>
             <Settings2 size={18} aria-hidden="true" />
@@ -868,9 +874,11 @@ export function App() {
               <HistoryControls workspace={workspace} now={now} notify={notify} />
               <p className="privacy-strip"><ShieldCheck size={16} aria-hidden="true" /> History records what happened to a request. Passwords, cookies and browser images are never part of it.</p>
             </div>
+          ) : section === "connectors" ? (
+            <Connectors isDemo={isDemo} />
           ) : section === "devices" ? (
             <div className="page-column">
-              <div className="section-title"><h1>Connect</h1></div>
+              <div className="section-title"><h1>Devices</h1></div>
               <section className="content-card device-card">
                 <div className="device-card-head">
                   <span className="device-card-icon"><Laptop size={24} strokeWidth={1.5} aria-hidden="true" /></span>
@@ -937,7 +945,7 @@ export function App() {
                   <div className="notification-actions"><button className="button button-light" onClick={() => { void install.install(); }}>Install Keep Safe</button></div>
                 </section>
               ) : null}
-              <SavedLoginsSettings />
+              <SavedLoginsSettings onConnectors={() => navigate("connectors")} />
               <SiteProfilesSettings workspace={workspace} notify={notify} />
               <section className="content-card settings-card privacy-card">
                 <div className="settings-card-head"><span className="settings-section-icon"><ShieldCheck size={20} aria-hidden="true" /></span><h2>Private by design</h2></div>
@@ -958,7 +966,8 @@ export function App() {
           [
             { key: "inbox", label: "Inbox", Icon: Inbox },
             { key: "activity", label: "Activity", Icon: Activity },
-            { key: "devices", label: "Connect", Icon: MonitorSmartphone },
+            { key: "connectors", label: "Connectors", Icon: Plug },
+            { key: "devices", label: "Devices", Icon: MonitorSmartphone },
             { key: "settings", label: "Settings", Icon: Settings2 },
           ] as const
         ).map(({ key, label, Icon }) => (

@@ -1,6 +1,6 @@
 # The phone app
 
-Keep Safe on the phone has four tabs: **Inbox**, **Activity**, **Connect** and **Settings**. This guide walks through a request and then covers each tool.
+Keep Safe on the phone has five tabs: **Inbox**, **Activity**, **Connectors**, **Devices** and **Settings**. This guide walks through a request and then covers each tool.
 
 ## A request from start to finish
 
@@ -32,6 +32,18 @@ Managed browsers also have **Back**, **Forward** and **Reload** above the page. 
 
 If the app goes to the background, viewing and input pause and unsent text is cleared. The website keeps running on your computer and the request keeps its deadline. When you return, choose **Resume browser**.
 
+## Form and live browser
+
+When a page asks for a sign-in, **Sign-in form** is what opens. Choose **Live browser** for the page itself, and **Form** in the top bar to come back. While **Form** shows there, the time left is in the request details. Choosing **Live browser** applies to the site you are on: when the sign-in moves to another site that asks for a login, such as GitHub's, the form opens again.
+
+A page's Google, GitHub and Apple buttons appear on the form as **Continue with…**, whether or not you connected that account. Tap one and Keep Safe presses it on the page, then shows the form for the provider's own login page. If something on the page covers the button, nothing is pressed and you are asked to use the live browser.
+
+## Connectors
+
+**Connectors** is where you connect the accounts that sign in to other websites: Google and GitHub, and Apple with limits. Connecting saves the account in the same passkey-locked vault as your other saved logins. From then on, a page that offers that provider shows **Sign in with your saved…**: approve with your passkey and Keep Safe presses the page's button, checks that the browser reached the provider's real address, and types the login there and nowhere else. Codes and phone prompts still come to you.
+
+In a Chrome window (desktop sign-in), Apple's password box is in another site's frame, which Keep Safe will not type into. Finish that one in the live browser.
+
 ## Typing
 
 Tap a text field on the page. Keep Safe sees that a field took focus and raises your phone's keyboard. Each character you type goes straight to the page. Nothing you type is kept on the phone, and the phone's keyboard does not learn or suggest it.
@@ -49,7 +61,7 @@ In **Live browser**, a single compact bottom row keeps the website front and cen
 - **Back**, **Forward**, and **Reload** (in managed browsers).
 - **Keyboard**: live typing, described above.
 - **Passwords**: opens the password-manager boxes and passkey-locked **Saved logins** straight away, highlighting when you tap an email or password field. Because Keep Safe runs on its own address rather than the website's domain, search the website's hostname shown in the panel if your password manager does not suggest a match automatically. Tap a field on the page, then **Send** the matching box (or press Go/Enter). Each box is emptied as it is sent, and both are emptied when you close **Passwords** or leave the app.
-- **More (`⋯`)**: opens rare power-user tools when you need them — **Sign-in form**, **Paste**, **Type text**, **Select** and **Copy**, **More keys**, **Page controls**, plus **Tab**, **Enter**, **Backspace**, and scroll arrows.
+- **More (`⋯`)**: opens rare power-user tools when you need them — **Paste**, **Type text**, **Select** and **Copy**, **More keys**, **Page controls**, plus **Tab**, **Enter**, **Backspace**, and scroll arrows.
 
 ## Windows
 
@@ -61,7 +73,7 @@ If focus could not be confirmed, typing is held back until you tap the page, pre
 
 Finished requests are listed with their outcome. **Export** saves the list as a file. **Clear finished history** removes entries past their deadline. History holds request details only. Passwords, cookies and browser images are never part of it. Entries also clear by themselves 24 hours after their deadline, and when Keep Safe restarts.
 
-## Connect
+## Devices
 
 Shows the computer you are paired with, its address, and the phones paired with it. **Pair again** opens the scanner and code entry. **Forget this phone** removes this phone's key. **Revoke** removes another phone. The card at the bottom has the setup prompt for another computer.
 
@@ -71,7 +83,7 @@ If the app shows **Looking for your computer**, the computer is asleep, Keep Saf
 
 ## Saved logins
 
-Save logins during a sign-in from **Sign-in form** or **Passwords**, or save your **Google**, **GitHub**, and **Apple** accounts ahead of time in **Settings → Saved logins**. The first time, your phone asks you to make a passkey called "Keep Safe saved logins".
+Save logins during a sign-in from **Sign-in form** or **Passwords**, or connect your **Google**, **GitHub**, and **Apple** accounts ahead of time in **Connectors**. The first time, your phone asks you to make a passkey called "Keep Safe saved logins".
 
 When a website shows a **Sign in with Google**, **Continue with GitHub**, or **Sign in with Apple** button and you have saved that account on your phone, **Sign-in form** pops up a 1-tap prompt (**Sign in with your saved Google?**, etc.). After you approve with your passkey, Keep Safe clicks the provider's button on that page, verifies the browser actually landed on the authentic provider address (`accounts.google.com`, `github.com`, or `appleid.apple.com` / `idmsa.apple.com`), and only then types your saved login—refusing to send anything if a page redirects somewhere else.
 
