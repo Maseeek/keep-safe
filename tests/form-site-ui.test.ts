@@ -100,13 +100,13 @@ describe('the site a sign-in form is for', () => {
     const test = await open(ready(requested));
     try {
       const form = test.page.locator('form.guided-login-form');
-      const formTab = test.page.getByRole('tab', { name: 'Sign-in form', exact: true });
+      const back = test.page.getByRole('button', { name: 'Sign-in form', exact: true });
       const liveTab = test.page.getByRole('tab', { name: 'Live browser', exact: true });
       await form.waitFor();
       await liveTab.click();
       await test.page.locator('.remote-screen img').waitFor();
       // The way back stays on screen.
-      expect(await formTab.getAttribute('aria-selected')).toBe('false');
+      expect(await back.isVisible()).toBe(true);
       test.push({ ...ready(requested), fields: [fields[1]] });
       await test.page.waitForTimeout(300);
       expect(await form.count()).toBe(0);
@@ -119,7 +119,7 @@ describe('the site a sign-in form is for', () => {
       test.push(ready(requested));
       await test.page.waitForTimeout(300);
       expect(await form.count()).toBe(0);
-      await formTab.click();
+      await back.click();
       await form.waitFor();
     } finally { await test.close(); }
   });

@@ -649,7 +649,7 @@ export function LoginFormCard({
       )}
 
       <button type="button" className="button button-quiet guided-switch-link" onClick={onOpenBrowser}>
-        <Globe size={15} aria-hidden="true" /> Switch to live browser (CAPTCHA, Google sign-in, or OAuth)
+        <Globe size={15} aria-hidden="true" /> Switch to live browser
       </button>
     </div>
   );

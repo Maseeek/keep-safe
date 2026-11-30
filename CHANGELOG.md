@@ -2,6 +2,14 @@
 
 ## 30 November 2026
 
+### Connectors, and the sign-in form by default (0.12.0)
+
+- **Connectors** is a page of its own for the accounts that sign in to other websites. Google and GitHub are supported; Apple is listed with its limits. It replaces the list in **Settings → Saved logins**. The demo never asks for a login there. The **Connect** tab is now **Devices**.
+- Google and GitHub buttons now work in desktop sign-in (a Chrome window without remote debugging). 0.11.0 looked for them only in browsers with remote debugging, so saved accounts were never offered there. The bridge finds the buttons through Chrome's accessibility tree, on the page itself and never in another site's frame, and presses one only on the site the phone was shown and only where nothing covers it.
+- The form offers **Continue with…** for a provider's button even when no account is connected.
+- Choosing **Live browser** applies to that site, not to the whole request. The next site that asks for a login opens the form again. While a form is available, **Form** in the live view's top bar brings it back. It was inside `⋯`.
+- A page in desktop sign-in that asks for nothing gives way to the live browser once it has had time to load.
+
 ### Saved Google, GitHub & Apple logins with contextual 1-tap SSO sign-in (0.11.0)
 
 - **Save Google, GitHub & Apple accounts on your phone:** Added a passkey-locked **Google, GitHub & Apple sign-in** section in **Settings → Saved logins** (and canonical origin saving during direct provider sign-in) encrypted in the phone's WebAuthn PRF vault under their exact origins (`https://accounts.google.com`, `https://github.com`, `https://appleid.apple.com`).

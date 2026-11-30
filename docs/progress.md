@@ -738,3 +738,15 @@ Found while answering a status question: in desktop sign-in, `submitForm` ignore
 Not verified: any of this on the owner's phone, or on a real website.
 
 Merged after 0.10.0, whose CI was still running when it was merged. Its auto-approve treated a page it could not read as signed in; it now requires the page to be on the requested site and not a sign-in step.
+
+## Connectors and form by default, 30 November 2026 (0.12.0)
+
+The owner asked how to open the sign-in form, and for it to be the default, then for one place to connect Google and GitHub.
+
+- Cause of the missing GitHub option, confirmed by the owner on a real Supabase request: 0.11.0 detected provider buttons only over remote debugging. The owner's computer uses desktop sign-in, where none were ever reported. Second cause, found in code: choosing **Live browser** held for the whole request, and the way back was inside `⋯`.
+- Measured on real pages without credentials, in desktop sign-in: Supabase (GitHub), Vercel (Google, GitHub) and GitHub (Google). Each button was found, and pressing it reached the provider's login page with the form ready in under two seconds.
+- Real-Chrome tests cover pressing the right button, a button far down the page, a provider in a window of its own, a covered button, another site's frame, and the wrong expected site.
+
+Not verified: a complete Google or GitHub sign-in with a connected account on the owner's phone.
+
+Found, not fixed: starting an agent session whose Keep Safe release differs replaces the running bridge, older or newer, and ends its sign-ins. This closed the owner's signed-in Supabase browser at 00:41.

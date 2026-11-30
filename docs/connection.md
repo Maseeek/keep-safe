@@ -111,7 +111,7 @@ If you scan the QR code with the camera first, Keep Safe offers the same steps a
 
 ### Remove a phone
 
-Open **Connect** in the app and choose **Forget this phone**, or **Revoke** next to another phone. Revoking ends that phone's live control and notifications at once. To drop every phone, replace the owner key: see [key rotation](cli.md#replace-keys).
+Open **Devices** in the app and choose **Forget this phone**, or **Revoke** next to another phone. Revoking ends that phone's live control and notifications at once. To drop every phone, replace the owner key: see [key rotation](cli.md#replace-keys).
 
 ## Notifications
 

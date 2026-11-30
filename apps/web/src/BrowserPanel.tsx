@@ -489,6 +489,13 @@ export function BrowserPanel({
     workspace.navigateBrowser(direction);
   };
 
+  const openForm = () => {
+    clearLocalInput();
+    setShowCredentials(false);
+    setShowKeyboard(false);
+    setShowMoreTools(false);
+    setManualBrowser(false);
+  };
   const liveNow = live && !finished && !expired;
   const toolsOpen = showKeyboard || showMoreKeys || showCredentials || showMoreTools;
   const addressButton = (
@@ -539,7 +546,10 @@ export function BrowserPanel({
               : "Awaiting you"}
         </span>
         {live && !finished && !expired ? <>
-          <span className="panel-timer"><Clock3 size={13} aria-hidden="true" />{timeLeft(request.expiresAt, now)}</span>
+          {/* The way back to the form takes the timer's place, not the website's. */}
+          {canShowForm && !showingForm ? (
+            <button type="button" className="panel-form-button" aria-label="Sign-in form" onClick={openForm}><LockKeyhole size={14} aria-hidden="true" /> Form</button>
+          ) : <span className="panel-timer"><Clock3 size={13} aria-hidden="true" />{timeLeft(request.expiresAt, now)}</span>}
           <button className="icon-button" aria-label={showDetails ? "Hide request details" : "Show request details"} aria-pressed={showDetails} onClick={() => setShowDetails(!showDetails)}><Info size={18} /></button>
           <button className="icon-button" aria-label={fullScreen ? "Exit full screen" : "Full screen"} aria-pressed={fullScreen} onClick={toggleFullScreen}>{fullScreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}</button>
         </> : null}
@@ -585,12 +595,12 @@ export function BrowserPanel({
             <span>{addressInView ? "Chrome's own address bar, at the top of the live picture, shows the real address. Check it before entering credentials." : address.secure ? "HTTPS website" : "This page is not using HTTPS."}</span>
           </div>
         ) : null}
-        {canShowForm && !typing ? (
+        {showingForm ? (
           <div className="view-mode-switch" role="tablist" aria-label="Sign-in view">
-            <button type="button" role="tab" aria-selected={showingForm} className={showingForm ? "is-active" : ""} onClick={() => { setManualBrowser(false); if (showCredentials || showKeyboard) clearLocalInput(); setShowCredentials(false); setShowKeyboard(false); setShowMoreTools(false); }}>
+            <button type="button" role="tab" aria-selected={true} className="is-active">
               Sign-in form
             </button>
-            <button type="button" role="tab" aria-selected={!showingForm} className={showingForm ? "" : "is-active"} onClick={() => { if (showingForm) setManualBrowser(true); }}>
+            <button type="button" role="tab" aria-selected={false} onClick={() => setManualBrowser(true)}>
               Live browser
             </button>
           </div>

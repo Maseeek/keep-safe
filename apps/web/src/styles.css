@@ -144,6 +144,7 @@ dialog::backdrop { background: rgb(10 12 14 / 55%); }
   border-top: 1px solid var(--line);
 }
 .mobile-nav button { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 48px; padding: 4px 0; border: 0; background: none; color: var(--muted); font-size: 0.75rem; font-weight: 600; border-radius: 12px; }
+@media (max-width: 359px) { .mobile-nav button { font-size: 0.6875rem; letter-spacing: -0.01em; } }
 .mobile-nav button.active { color: var(--accent); }
 .mobile-nav button:active { transform: scale(0.94); }
 .mobile-nav button > span { position: relative; display: grid; place-items: center; height: 26px; }
@@ -772,6 +773,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .sso-provider-info small { font-size: 0.8125rem; color: var(--muted); }
 .sso-provider-badge { width: 34px; height: 34px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); display: inline-flex; align-items: center; justify-content: center; flex: none; color: var(--text); }
 .sso-provider-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+.panel-form-button { flex: none; display: inline-flex; align-items: center; gap: 5px; min-width: 44px; min-height: 44px; padding: 0 10px; border: 1px solid var(--accent); border-radius: 999px; background: var(--accent-soft); color: var(--accent-strong); font-size: 0.8125rem; font-weight: 600; }
 .connectors-intro { color: var(--muted); font-size: 0.9375rem; margin: 0; }
 .connectors-group { font-size: 1rem; margin: 0; }
 .sso-provider-info small.connector-on { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-strong); }
