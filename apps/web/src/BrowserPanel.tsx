@@ -39,7 +39,7 @@ import { RemoteSurface } from "./RemoteSurface";
 import { LiveKeyboard, type LiveKeyboardHandle } from "./LiveKeyboard";
 import { LoginFormCard } from "./LoginFormCard";
 import { SavedLogins } from "./SavedLogins";
-import { isProviderOrigin, loginOrigin, providerLogins } from "./vault";
+import { isProviderOrigin, loginOrigin } from "./vault";
 
 export function AgentMark({
   name,
@@ -122,7 +122,9 @@ export function BrowserPanel({
   const [fullScreen, setFullScreen] = useState(false);
   const [selecting, setSelecting] = useState(false);
   const [showCredentials, setShowCredentials] = useState(false);
-  const [manualBrowser, setManualBrowser] = useState(false);
+  /** The sites on which the owner chose the live page over the form. The next
+   * site that asks for a sign-in shows the form again. */
+  const [liveSites, setLiveSites] = useState<string[]>([]);
   const [hasCredentialUser, setHasCredentialUser] = useState(false);
   const [hasCredentialPassword, setHasCredentialPassword] = useState(false);
   const [copiedCredentialSite, setCopiedCredentialSite] = useState(false);
@@ -174,17 +176,19 @@ export function BrowserPanel({
 
   const live = active && !isDemo;
   const activeForm = live && workspace.formState?.requestId === request.id ? workspace.formState.state : null;
-  const hasSavedMatchingProvider = !!activeForm?.origin && !!activeForm?.providers?.some(option =>
-    !isProviderOrigin(option.provider, activeForm.origin) &&
-    providerLogins(option.provider).length > 0,
-  );
+  const offersProvider = !!activeForm?.origin && !!activeForm?.providers?.some(option => !isProviderOrigin(option.provider, activeForm.origin));
   // A form names its site, or says it is still loading. An older bridge that
   // does neither cannot check where it types, so the live page is used.
   const hasGuidedForm = !!activeForm && (!!activeForm.origin || activeForm.canSubmit === false) && (
     activeForm.stage === "otp" ||
     activeForm.stage === "signed-in" ||
-    (activeForm.stage === "credentials" && (activeForm.fields.length > 0 || hasSavedMatchingProvider))
+    (activeForm.stage === "credentials" && (activeForm.fields.length > 0 || offersProvider))
   );
+  // Chosen before the site was known, the choice is for the site the agent asked for.
+  const formSite = activeForm?.origin || loginOrigin(request.url) || "";
+  const manualBrowser = liveSites.includes(formSite);
+  const setManualBrowser = useCallback((manual: boolean) => setLiveSites(sites => !manual ? [] : sites.includes(formSite) ? sites : [...sites, formSite]), [formSite]);
+  const canShowForm = live && !finished && !expired && !workspace.browserPaused && !workspace.navigationBusy && hasGuidedForm;
   const showingForm = live && !finished && !expired && !workspace.browserPaused && !workspace.navigationBusy && hasGuidedForm && !manualBrowser;
   const challengeHint = live && activeForm?.stage === "challenge" ? activeForm.hint : undefined;
   // Measure the space the website gets, before the browser is opened, so it
@@ -274,7 +278,7 @@ export function BrowserPanel({
     setShowText(false);
     setShowDetails(false);
     setShowCredentials(false);
-    setManualBrowser(false);
+    setLiveSites([]);
     setKeepSignedInHours(0);
     measuredPanel.current = null;
     setToolTyping(false);
@@ -581,12 +585,12 @@ export function BrowserPanel({
             <span>{addressInView ? "Chrome's own address bar, at the top of the live picture, shows the real address. Check it before entering credentials." : address.secure ? "HTTPS website" : "This page is not using HTTPS."}</span>
           </div>
         ) : null}
-        {showingForm ? (
+        {canShowForm && !typing ? (
           <div className="view-mode-switch" role="tablist" aria-label="Sign-in view">
-            <button type="button" role="tab" aria-selected={true} className="is-active" onClick={() => { setManualBrowser(false); setShowCredentials(false); setShowKeyboard(false); }}>
+            <button type="button" role="tab" aria-selected={showingForm} className={showingForm ? "is-active" : ""} onClick={() => { setManualBrowser(false); if (showCredentials || showKeyboard) clearLocalInput(); setShowCredentials(false); setShowKeyboard(false); setShowMoreTools(false); }}>
               Sign-in form
             </button>
-            <button type="button" role="tab" aria-selected={false} onClick={() => setManualBrowser(true)}>
+            <button type="button" role="tab" aria-selected={!showingForm} className={showingForm ? "" : "is-active"} onClick={() => { if (showingForm) setManualBrowser(true); }}>
               Live browser
             </button>
           </div>
@@ -800,11 +804,6 @@ export function BrowserPanel({
             {showMoreTools ? (
               <div className="more-tools-sheet" id={`more-tools-${request.id}`} role="group" aria-label="More browser tools">
                 <div className="more-tools-row">
-                  {hasGuidedForm ? (
-                    <button type="button" className="button button-light button-small" onClick={() => { setShowMoreTools(false); setManualBrowser(false); setShowCredentials(false); setShowKeyboard(false); }}>
-                      <LockKeyhole size={15} aria-hidden="true" /> Sign-in form
-                    </button>
-                  ) : null}
                   <button className="button button-light button-small" disabled={keyInputBlocked} onClick={() => { void paste(); }}
                     aria-label="Paste this device's clipboard into the page">
                     <ClipboardPaste size={16} aria-hidden="true" /> Paste

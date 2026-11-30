@@ -8,7 +8,7 @@ import { createProfile, launchSignInChrome, recordOwner, removeProfile } from '.
 import { connectX11, keysyms, xauthority, type X11Input } from './x11';
 import { findAccessibilityTools, startFocusWatch, type AccessibilityTools, type FocusTarget, type FocusWatch } from './atspi';
 import type { BrowserFrame, BrowserSession, FocusState } from './browser';
-import type { FormState, FormSubmitValue, NavigationDirection, ViewportRequest } from '../../shared/src/protocol';
+import type { FormState, FormSubmitValue, NavigationDirection, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 
 /** The programs a desktop sign-in needs. Xvfb keeps the display hidden;
  * Xephyr shows it as a window on the computer's own screen. */
@@ -213,10 +213,17 @@ export async function openDesktopSession(input: {
   const restart = () => { carry.x = carry.y = 0; carry.moved.x = carry.moved.y = false; };
   /** Set once the owner submits credentials in guided form mode. */
   let formSubmitted = false;
+  /** A provider's button is being pressed. The pages in between are not for the phone. */
+  let pressing = false;
+  /** Asks again which form step the page is on, for whoever follows it. */
+  const recheck = new Set<() => void>();
+  const pageMayChange = () => { for (const check of recheck) check(); };
   /** Clicks and keys that can move focus report it, so the phone raises its keyboard for a text field. */
   const focusAfter = async (action: () => Promise<void>, settleMs?: number): Promise<FocusState | undefined> => {
-    if (!focus) { await action(); return undefined; }
-    return focus.after(action, settleMs);
+    try {
+      if (!focus) { await action(); return undefined; }
+      return await focus.after(action, settleMs);
+    } finally { pageMayChange(); }
   };
   /** Until Chrome has loaded the page, the form waits instead of giving way to the live browser. */
   const loadingUntil = Date.now() + 15_000;
@@ -226,13 +233,21 @@ export async function openDesktopSession(input: {
     : { stage: 'credentials', origin: '', fields: bothFields(), canSubmit: false, hint: 'Waiting for the website to load.' };
   /** The step a page is on. Its site is the one Chrome reports, never the one
    * the agent asked for, and without a site nothing can be submitted. */
-  const formFrom = (target: FocusTarget | undefined): FormState => {
+  const formFrom = async (target: FocusTarget | undefined): Promise<FormState> => {
     if (!target?.origin) return unknownSite();
     const { state, origin } = target;
     if (state.editable && state.kind === 'password') return { stage: 'credentials', origin, fields: [{ kind: 'password', label: 'Password' }], canSubmit: true };
     if (state.editable && state.kind === 'numeric') return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
-    if (!(state.editable && (state.kind === 'email' || state.kind === 'text')) && formSubmitted) return liveBrowser(origin);
-    return { stage: 'credentials', origin, fields: bothFields(), canSubmit: true };
+    const typing = state.editable && (state.kind === 'email' || state.kind === 'text');
+    const page = await target.page();
+    const providers = page?.providers.length ? { providers: page.providers } : {};
+    // Once something was submitted, an email box alone may be a newsletter's.
+    if (typing || page?.password || (page?.account && !formSubmitted)) return { stage: 'credentials', origin, fields: bothFields(), ...providers, canSubmit: true };
+    if (page?.providers.length) return { stage: 'credentials', origin, fields: [], ...providers, canSubmit: false };
+    // A page still loading, or one that cannot be read, is taken for a sign-in
+    // until something was submitted. A page that asks for nothing is not.
+    if (!formSubmitted && (!page || Date.now() <= loadingUntil)) return { stage: 'credentials', origin, fields: bothFields(), canSubmit: true };
+    return liveBrowser(origin);
   };
   const wait = (milliseconds: number) => new Promise<void>(resolve => { setTimeout(resolve, milliseconds); });
   /** A page that has just changed takes a moment to report its address. */
@@ -374,9 +389,43 @@ export async function openDesktopSession(input: {
       } else throw new Error('This browser takes taps, scrolling, drags and typing.');
     },
     releasePointers() { if (managed) return managed.releasePointers?.(); return release(); },
-    async clickSso(provider: import('../../shared/src/protocol').SsoProvider, expectedOrigin?: string) {
+    async clickSso(provider: SsoProvider, expectedOrigin?: string) {
       if (managed?.clickSso) return managed.clickSso(provider, expectedOrigin);
-      return { ok: false, message: 'Switch to the live browser to use that sign-in button here.', state: await (managed?.inspectForm ? managed.inspectForm() : Promise.resolve({ stage: 'browser' as const, origin: '', fields: [] })) };
+      const display = signIn();
+      const watch = focus;
+      if (!watch) return { ok: false, message: 'Switch to the live browser to use that sign-in button here.', state: liveBrowser() };
+      const refuse = async (message: string, target?: FocusTarget) => ({ ok: false, message, state: closing || managed ? liveBrowser() : await formFrom(target ?? await watch.target()) });
+      await release();
+      pressing = true;
+      try {
+        const target = await settledTarget(watch, 4);
+        if (closing || managed || !target?.origin) return await refuse('Keep Safe could not confirm which website this is. Switch to the live browser to continue.', target);
+        if (!expectedOrigin || target.origin !== expectedOrigin) return await refuse('The website address changed before continuing. Check the address and try again.', target);
+        const point = await (await target.page())?.locate(provider);
+        if (!point || !await target.holds()) return await refuse('That sign-in button could not be reached. Something on the page may cover it. Use the live browser to continue.');
+        formSubmitted = true;
+        await display.move(Math.max(0, Math.min(pixels.width - 1, point.x)), Math.max(0, Math.min(pixels.height - 1, point.y)));
+        await display.button(1, true); await display.button(1, false);
+        await display.sync();
+        // The provider may open here or in a window of its own, redirect
+        // through other pages, or already know the owner and come straight back.
+        let state = liveBrowser(expectedOrigin); let arrived = 0;
+        for (const deadline = Date.now() + 8000; Date.now() < deadline && !closing && !managed;) {
+          await wait(250);
+          const next = await watch.target();
+          if (!next?.origin) continue;
+          const moved = next.origin !== expectedOrigin;
+          state = await formFrom(next);
+          if (moved) arrived ||= Date.now();
+          if (moved && (state.stage === 'otp' || (state.stage === 'credentials' && state.fields.length > 0))) break;
+          if (arrived && Date.now() - arrived > 3000) break;
+        }
+        if (closing || managed) return { ok: false, message: 'The browser is no longer open for sign-in.', state: liveBrowser() };
+        if (state.origin === expectedOrigin && state.providers?.some(option => option.provider === provider)) {
+          return { ok: false, message: 'The sign-in page did not open. Switch to the live browser to continue.', state };
+        }
+        return { ok: true, state };
+      } finally { pressing = false; }
     },
     async inspectForm() {
       if (managed?.inspectForm) return managed.inspectForm();
@@ -399,16 +448,28 @@ export async function openDesktopSession(input: {
             again = false;
             const target = await settledTarget(watch, formSubmitted ? 4 : 1);
             if (stopped || closing || managed) return;
-            listener(formFrom(target));
+            if (pressing) return;
+            const state = await formFrom(target);
+            if (stopped || closing || managed || pressing) return;
+            listener(state);
             // A field that took focus before Chrome's accessibility was ready
             // sends no event, so a page still loading is asked again.
-            if (!target?.origin && !formSubmitted && Date.now() < loadingUntil + 1000) { timer = setTimeout(() => { void check(); }, 400); timer.unref(); }
+            // Its buttons and boxes can appear later than its address.
+            if (!formSubmitted && Date.now() < loadingUntil + 1000 && (!target?.origin || !state.providers)) { timer = setTimeout(() => { void check(); }, target?.origin ? 1000 : 400); timer.unref(); }
           } while (again);
         } catch { /* The browser closed. */ } finally { checking = false; }
       };
       const unsubscribe = watch.onChange(() => { void check(); });
+      // A tap can lead to a page that moves focus nowhere, so it is looked at again.
+      const later = new Set<ReturnType<typeof setTimeout>>();
+      const lookAgain = () => {
+        for (const item of later) clearTimeout(item);
+        later.clear();
+        for (const delay of [700, 2500]) { const item = setTimeout(() => { later.delete(item); void check(); }, delay); item.unref(); later.add(item); }
+      };
+      recheck.add(lookAgain);
       void check();
-      return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
+      return () => { stopped = true; clearTimeout(timer); for (const item of later) clearTimeout(item); recheck.delete(lookAgain); unsubscribe(); };
     },
     async submitForm(values: FormSubmitValue[], expectedOrigin?: string) {
       if (managed?.submitForm) return managed.submitForm(values, expectedOrigin);
@@ -471,18 +532,18 @@ export async function openDesktopSession(input: {
         }
         const password = pick('password');
         if (first.state.kind === 'password') {
-          if (!password) return { ok: false, message: 'Enter your password first.', state: formFrom(first) };
+          if (!password) return { ok: false, message: 'Enter your password first.', state: await formFrom(first) };
           await typeValue(password, true); await enter();
           return { ok: true, state: await settleAfterSubmit() };
         }
         if (first.state.kind === 'numeric') {
           const code = pick('otp', 'text');
-          if (!code) return { ok: false, message: 'Enter the verification code first.', state: formFrom(first) };
+          if (!code) return { ok: false, message: 'Enter the verification code first.', state: await formFrom(first) };
           await typeValue(code, false); await enter();
           return { ok: true, state: await settleAfterSubmit() };
         }
         const user = pick('email', 'username', 'text');
-        if (!user) return { ok: false, message: 'Enter your email or username first.', state: formFrom(first) };
+        if (!user) return { ok: false, message: 'Enter your email or username first.', state: await formFrom(first) };
         // Handle both single-step (Username + Tab -> Password, e.g. GitHub) and
         // two-step (Email + Enter -> wait for Password, e.g. Google) sign-ins.
         await typeValue(user, false);
@@ -510,7 +571,7 @@ export async function openDesktopSession(input: {
         return { ok: true, state: await settleAfterSubmit() };
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
-        return { ok: false, message: error.message, state: closing || managed ? liveBrowser() : formFrom(await settledTarget(watch, 2)) };
+        return { ok: false, message: error.message, state: closing || managed ? liveBrowser() : await formFrom(await settledTarget(watch, 2)) };
       }
     },
     async navigate(direction: NavigationDirection) {

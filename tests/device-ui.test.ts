@@ -95,7 +95,7 @@ describe("remembered phone interface", () => {
         .toBe(1);
       await page
         .getByRole("navigation", { name: "Mobile navigation" })
-        .getByRole("button", { name: "Connect", exact: true })
+        .getByRole("button", { name: "Devices", exact: true })
         .click();
       await page
         .getByRole("button", { name: "Remember this phone", exact: true })
@@ -145,7 +145,7 @@ describe("remembered phone interface", () => {
         .toBe(1);
       await restored
         .getByRole("navigation", { name: "Mobile navigation" })
-        .getByRole("button", { name: "Connect", exact: true })
+        .getByRole("button", { name: "Devices", exact: true })
         .click();
       await expect
         .poll(() =>

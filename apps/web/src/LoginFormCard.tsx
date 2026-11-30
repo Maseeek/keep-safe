@@ -290,6 +290,20 @@ export function LoginFormCard({
     }
   };
 
+  /** Presses the page's own button. The provider's login page then gets this form. */
+  const continueWith = async (provider: SsoProvider) => {
+    if (working || disabled || !onSso || !expectedOrigin) return;
+    setSsoBusy(provider);
+    setError("");
+    setNotice("");
+    try {
+      const result = await onSso(provider, expectedOrigin);
+      if (live.current && !result.ok) setError(result.message || `Could not open ${SSO_PROVIDERS[provider].name} sign-in. Switch to the live browser to continue.`, result.state);
+    } finally {
+      if (live.current) setSsoBusy(null);
+    }
+  };
+
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();
     if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
@@ -346,6 +360,9 @@ export function LoginFormCard({
         .map(option => ({ ...option, meta: SSO_PROVIDERS[option.provider], saved: providerLogins(option.provider) }))
         .filter(item => item.saved.length > 0);
   const singleSso = matchedSso.length === 1 ? matchedSso[0] : null;
+  /** The page's other sign-in buttons, for accounts this phone has not saved. */
+  const otherSso = !onSso ? [] : (formState.providers ?? []).filter(option =>
+    !isProviderOrigin(option.provider, origin) && !matchedSso.some(item => item.provider === option.provider));
   const working = busy || vaultBusy || ssoBusy !== null;
 
   if (formState.stage === "signed-in") {
@@ -495,6 +512,18 @@ export function LoginFormCard({
               ))}
             </div>
           )}
+        </div>
+      ) : null}
+
+      {otherSso.length > 0 ? (
+        <div className="guided-sso-others" role="group" aria-label="Other ways to sign in on this page">
+          {otherSso.map(option => (
+            <button key={option.provider} type="button" className="button button-light guided-sso-button" disabled={working || disabled || !expectedOrigin} onClick={() => { void continueWith(option.provider); }}>
+              {ssoBusy === option.provider ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <ProviderIcon provider={option.provider} size={17} />}
+              {ssoBusy === option.provider ? `Opening ${SSO_PROVIDERS[option.provider].name}…` : `Continue with ${SSO_PROVIDERS[option.provider].name}`}
+            </button>
+          ))}
+          {hasFields ? <p className="guided-sso-divider">or sign in with a password</p> : null}
         </div>
       ) : null}
 

@@ -103,7 +103,7 @@ describe('pairing and onboarding', () => {
       await page.getByRole('button', { name: 'Done', exact: true }).click();
       await page.getByText('Bridge connected', { exact: true }).waitFor();
       // The paired computer is named on the Connect tab.
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       await page.getByRole('heading', { name: 'test-desk', exact: true }).waitFor();
       await fits();
       expect(errors).toEqual([]);

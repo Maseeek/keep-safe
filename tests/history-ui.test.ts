@@ -147,7 +147,7 @@ describe('history cleanup on a phone', () => {
       await page.goto(`${first.url}/#${new URLSearchParams({ bridge: first.url, token: ownerToken })}`);
       await started;
       await page.getByText('Bridge connected', { exact: true }).waitFor();
-      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Connect', exact: true }).click();
+      await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
       await page.getByRole('button', { name: 'Update pairing', exact: true }).click();
       await page.getByLabel('Bridge address').fill(second.url);
