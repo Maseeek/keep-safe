@@ -174,7 +174,9 @@ export function BrowserPanel({
 
   const live = active && !isDemo;
   const activeForm = live && workspace.formState?.requestId === request.id ? workspace.formState.state : null;
-  const hasGuidedForm = !!activeForm && ["credentials", "otp", "signed-in"].includes(activeForm.stage);
+  // A form names its site, or says it is still loading. An older bridge that
+  // does neither cannot check where it types, so the live page is used.
+  const hasGuidedForm = !!activeForm && ["credentials", "otp", "signed-in"].includes(activeForm.stage) && (!!activeForm.origin || activeForm.canSubmit === false);
   const showingForm = live && !finished && !expired && !workspace.browserPaused && !workspace.navigationBusy && hasGuidedForm && !manualBrowser;
   const challengeHint = live && activeForm?.stage === "challenge" ? activeForm.hint : undefined;
   // Measure the space the website gets, before the browser is opened, so it
@@ -709,7 +711,6 @@ export function BrowserPanel({
           <LoginFormCard
             formState={activeForm}
             requestUrl={request.url}
-            addressInView={addressInView}
             busy={workspace.formBusy}
             disabled={!canInput || busy}
             onSubmit={async (values, expectedOrigin) => {

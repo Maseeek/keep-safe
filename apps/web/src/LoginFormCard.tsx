@@ -39,7 +39,6 @@ const hostOf = (origin: string) => {
 interface Props {
   formState: FormState;
   requestUrl: string;
-  addressInView: boolean;
   busy: boolean;
   disabled: boolean;
   onSubmit: (values: FormSubmitValue[], expectedOrigin?: string) => Promise<{ ok: boolean; message?: string; state?: FormState }>;
@@ -60,7 +59,6 @@ interface Props {
 export function LoginFormCard({
   formState,
   requestUrl,
-  addressInView,
   busy,
   disabled,
   onSubmit,
@@ -72,7 +70,12 @@ export function LoginFormCard({
 }: Props) {
   const origin = formState.origin || loginOrigin(requestUrl) || "";
   const siteHost = origin ? hostOf(origin) : requestUrl;
-  const expectedOrigin = addressInView ? undefined : (formState.origin || undefined);
+  // The site the bridge read from the browser. The bridge types nothing if the
+  // page is anywhere else by then. Until it is known, nothing can be sent.
+  const expectedOrigin = formState.origin || undefined;
+  const waiting = !expectedOrigin || formState.canSubmit === false;
+  const requestedOrigin = loginOrigin(requestUrl);
+  const otherSite = !!expectedOrigin && !!requestedOrigin && expectedOrigin !== requestedOrigin;
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -82,7 +85,12 @@ export function LoginFormCard({
   const [saveToVault, setSaveToVault] = useState(false);
   const [keepSignedInHours, setKeepSignedInHours] = useState<0 | 24 | 168>(0);
   const [copiedSite, setCopiedSite] = useState(false);
-  const [error, setError] = useState("");
+  // An error belongs to the page it is about. A refused sign-in reports the
+  // page it found, so its reason shows there and goes when that page does.
+  const [problem, setProblem] = useState<{ text: string; page: string } | null>(null);
+  const pageOf = (state: FormState) => `${state.origin || loginOrigin(requestUrl) || ""} ${state.stage}`;
+  const error = problem?.page === pageOf(formState) ? problem.text : "";
+  const setError = (text: string, state = formState) => setProblem(text ? { text, page: pageOf(state) } : null);
   const [notice, setNotice] = useState("");
 
   const [support, setSupport] = useState<"yes" | "no" | "maybe" | null>(null);
@@ -109,7 +117,6 @@ export function LoginFormCard({
     setEntries(loginsFor(origin || null));
     setUnlocked(null);
     setNames({});
-    setError("");
     setNotice("");
     clearInputs();
   }, [origin, formState.stage, clearInputs]);
@@ -161,7 +168,7 @@ export function LoginFormCard({
   };
 
   const runVaultSignIn = async (entryId?: string) => {
-    if (busy || vaultBusy || disabled) return;
+    if (busy || vaultBusy || disabled || waiting) return;
     setVaultBusy(true);
     setError("");
     setNotice("");
@@ -183,7 +190,7 @@ export function LoginFormCard({
       if (login.password) values.push({ kind: "password", value: login.password });
       if (values.length === 0) throw new VaultError("This saved login has no values.", "damaged");
       const result = await onSubmit(values, expectedOrigin);
-      if (live.current && !result.ok && result.message) setError(result.message);
+      if (live.current && !result.ok && result.message) setError(result.message, result.state);
     } catch (reason) {
       if (live.current) setError(reason instanceof VaultError ? reason.message : "Could not unlock saved login.");
     } finally {
@@ -193,7 +200,7 @@ export function LoginFormCard({
 
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || vaultBusy || disabled) return;
+    if (busy || vaultBusy || disabled || waiting) return;
     const username = usernameRef.current?.value.trim() ?? "";
     const password = passwordRef.current?.value ?? "";
     const values: FormSubmitValue[] = [];
@@ -216,19 +223,19 @@ export function LoginFormCard({
       }
     }
     const result = await onSubmit(values, expectedOrigin);
-    if (live.current && !result.ok && result.message) setError(result.message);
+    if (live.current && !result.ok && result.message) setError(result.message, result.state);
   };
 
   const submitOtp = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy || disabled) return;
+    if (busy || disabled || waiting) return;
     const code = otpRef.current?.value.trim() ?? "";
     if (!code) { setError("Enter the verification code."); return; }
     setError("");
     setNotice("");
     clearInputs();
     const result = await onSubmit([{ kind: "otp", value: code }], expectedOrigin);
-    if (live.current && !result.ok && result.message) setError(result.message);
+    if (live.current && !result.ok && result.message) setError(result.message, result.state);
   };
 
   const wantsEmail = formState.fields.some(field => field.kind === "email") || !formState.fields.some(field => field.kind === "username");
@@ -312,11 +319,13 @@ export function LoginFormCard({
       <div className="guided-card-head">
         <span className="guided-site-pill">
           <LockKeyhole size={13} aria-hidden="true" />
-          {addressInView ? `Sign in (${siteHost})` : siteHost}
+          {siteHost}
         </span>
         <h3>Sign in to {siteHost}</h3>
-        {addressInView ? (
-          <p className="guided-warn">Check Chrome’s address bar in the live browser if you want to verify the exact URL first.</p>
+        {waiting ? (
+          <p role="status">{formState.hint || "Waiting for the website to load."}</p>
+        ) : otherSite ? (
+          <p className="guided-warn" role="alert">Your agent asked for <strong>{requestedOrigin}</strong>, but this page is <strong>{expectedOrigin}</strong>. Sign in only if you expect that.</p>
         ) : (
           <p>Typed directly into the browser on your computer. Your agent never sees your password.</p>
         )}
@@ -325,7 +334,7 @@ export function LoginFormCard({
       {support !== "no" && entries.length > 0 ? (
         <div className="guided-vault-box">
           {!unlocked ? (
-            <button type="button" className="button button-accent button-large" disabled={busy || vaultBusy || disabled} onClick={() => { void runVaultSignIn(); }}>
+            <button type="button" className="button button-accent button-large" disabled={busy || vaultBusy || disabled || waiting} onClick={() => { void runVaultSignIn(); }}>
               {vaultBusy || busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <Fingerprint size={18} aria-hidden="true" />}
               {entries.length === 1 ? "Unlock with passkey & sign in" : `Unlock ${entries.length} saved logins`}
             </button>
@@ -334,7 +343,7 @@ export function LoginFormCard({
               {entries.map(entry => (
                 <li key={entry.id}>
                   <span>{names[entry.id] || siteHost}</span>
-                  <button type="button" className="button button-accent button-small" disabled={busy || vaultBusy || disabled} onClick={() => { void runVaultSignIn(entry.id); }}>
+                  <button type="button" className="button button-accent button-small" disabled={busy || vaultBusy || disabled || waiting} onClick={() => { void runVaultSignIn(entry.id); }}>
                     <KeyRound size={14} aria-hidden="true" /> Sign in
                   </button>
                 </li>
@@ -426,9 +435,9 @@ export function LoginFormCard({
         {error ? <p className="guided-error" role="alert">{error}</p> : null}
         {notice ? <p className="guided-note" role="status">{notice}</p> : null}
 
-        <button type="submit" className="button button-dark button-large" disabled={busy || vaultBusy || disabled}>
+        <button type="submit" className="button button-dark button-large" disabled={busy || vaultBusy || disabled || waiting}>
           {busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <LockKeyhole size={16} aria-hidden="true" />}
-          {busy ? "Signing in…" : "Sign in"}
+          {busy ? "Signing in…" : waiting ? "Waiting for the website…" : "Sign in"}
         </button>
       </form>
 

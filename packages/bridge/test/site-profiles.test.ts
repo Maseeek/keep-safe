@@ -252,4 +252,52 @@ describe('persistent site profiles & optional per-site auto-approve (#22)', () =
     expect((await res.json() as { profiles: SiteProfile[] }).profiles).toEqual([]);
     await expect(access(join(profilesDir, dirsBefore[0]))).rejects.toThrow();
   }, 60_000);
+
+  it('gives a saved session to the agent unattended only when the page is seen to be past sign-in on that site', async () => {
+    const profilesDir = await mkdtemp(join(tmpdir(), 'keep-safe-profiles-'));
+    cleanup.push(() => rm(profilesDir, { recursive: true, force: true }));
+    const origin = 'https://docs.example.org';
+    let inspect: () => Promise<unknown> = async () => ({ stage: 'browser', origin, fields: [] });
+    let handed = 0;
+    let fakeNow = Date.now();
+    const ownerToken = 'c'.repeat(64);
+    const agentToken = 'd'.repeat(64);
+    const bridge = await createBridge({
+      ownerToken, agentToken, port: 0, profilesDir, now: () => fakeNow, expiryIntervalMs: 60_000,
+      browserFactory: async () => ({
+        cdpUrl: 'http://127.0.0.1:9', pageUrl: `${origin}/`,
+        async frame() { throw new Error('not used'); }, async input() {}, async saveProfile() {}, async close() {},
+        inspectForm: () => inspect(), async prepareHandoff() { handed++; },
+      }) as never,
+    });
+    cleanup.push(() => bridge.close());
+    const agent = new BridgeClient({ url: bridge.url, token: agentToken });
+    const ownerCall = (path: string, body: unknown) => fetch(bridge.url + path, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const first = await agent.create({ agent: 'Agent', title: 'First', url: `${origin}/login`, ttlSeconds: 120 });
+    await ownerCall(`/api/requests/${first.id}/approve`, {});
+    const socket = await openWs(bridge.url, ownerToken); cleanup.push(async () => socket.ws.close());
+    socket.ws.send(JSON.stringify({ type: 'watch', requestId: first.id }));
+    await expect.poll(async () => (await agent.get(first.id)).status).toBe('active');
+    expect((await ownerCall(`/api/requests/${first.id}/complete`, { keepSignedIn: { ttlHours: 24, autoApprove: true } })).status).toBe(200);
+    socket.ws.close();
+    // The first request ends, which frees the saved profile.
+    fakeNow += 125_000;
+    await fetch(`${bridge.url}/api/profiles`, { headers: { Authorization: `Bearer ${ownerToken}` } });
+    await new Promise(resolve => setTimeout(resolve, 300));
+    handed = 0;
+    for (const state of [
+      undefined, // The page could not be read.
+      { stage: 'browser', origin: '', fields: [] }, // Its site is unknown.
+      { stage: 'browser', origin: 'https://elsewhere.example.net', fields: [] },
+      { stage: 'credentials', origin, fields: [] },
+    ]) {
+      let asked = 0;
+      inspect = async () => { asked++; if (!state) throw new Error('unreadable'); return state; };
+      const request = await agent.create({ agent: 'Agent', title: 'Again', url: `${origin}/login`, ttlSeconds: 120 });
+      await expect.poll(() => asked).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect((await agent.get(request.id)).status).toBe('pending');
+      expect(handed).toBe(0);
+    }
+  });
 });

@@ -187,10 +187,11 @@ describe('WebSocket end-to-end encryption (#18)', () => {
     const proxy = await startObservingProxy(bridge.url.replace(/^http/, 'ws') + '/ws');
     cleanup.push(() => proxy.close());
 
-    const ws = new WebSocket(proxy.wsUrl);
-    cleanup.push(async () => ws.close());
+    // Keys first: a socket that opens while they are generated opens unheard.
     const clientEphem = await generateEphemeralKeyPair();
     const clientNonce = randomNonce();
+    const ws = new WebSocket(proxy.wsUrl);
+    cleanup.push(async () => ws.close());
     let session: Awaited<ReturnType<typeof deriveE2eeSession>> | undefined;
     const decodedMessages: ServerMessage[] = [];
     const decodedBinaryFrames: Buffer[] = [];

@@ -725,3 +725,16 @@ Implemented all engineering work across open roadmap issues #18, #19, #20, #22, 
 - **Physical-phone verification (#21, #23):** Checked `device_list` (no iOS Simulator or Android Emulator SDK installed on this Linux host). Physical Pixel 7 / iPhone hardware verification remains honestly unverified and open until tested on real devices.
 - **Verification:** `npm run build` (`tsc --noEmit` + `vite build`) and full headless `npm test` pass — 62 passed, 2 skipped (on-request Chrome desktop files), 480 tests passed, 7 skipped, 0 failed.
 
+## The site a guided sign-in types into, and CI, 29 November 2026 (0.10.1)
+
+Found while answering a status question: in desktop sign-in, `submitForm` ignored `expectedOrigin`, the phone did not send one for a Chrome window, and the form named the site from the request. Reproduced in real Chrome with two local servers before the fix: a page that redirected to another site received the username and password.
+
+- `FocusWatch.target` reads the focused field's site from Chrome's accessibility tree (see architecture.md). `packages/bridge/test/desktop-site.test.ts` covers one-step and two-step sign-in, a redirect, a second step on another site, another site's frame, another site's window, a page that leaves half way through a password, and a missing expected site. Each attack test checks that the other site received nothing.
+- `tests/form-site-ui.test.ts` covers the phone: waiting, the other-site warning, what is sent, the refusal reason and an older bridge.
+- CI had failed on every run since the billing lock ended. Causes found: a capture during a page change (`Not attached to an active page`) took control from the phone, a product defect with a regression test in `gestures.test.ts`; a test that read a counter before the page's own request had arrived; and six workers on four cores. No deadline was raised.
+- Real-Chrome runs on the owner's desktop were unreliable: an `@` arrived as `"`, pages recorded nothing, and one test page received `a`, `an`, most likely the owner's own typing in a Xephyr window that had taken focus. With Xvfb, and a second Xvfb in place of the owner's display, three runs of `desktop`, `desktop-typing`, `desktop-site` and `desktop-sign-in-ui` gave the same 14 passes and one failure each. That failure was 0.10.0's 750-pixel moving frames, which the desktop test did not expect; it now checks those and the 1000-pixel still. Whether typing into a Xephyr window also changes what the bridge types there has not been tested.
+- `login-form.test.ts` and `form-first-ui.test.ts` are written for the bundled browser and do not apply with `KEEP_SAFE_BROWSER=chrome`.
+
+Not verified: any of this on the owner's phone, or on a real website.
+
+Merged after 0.10.0, whose CI was still running when it was merged. Its auto-approve treated a page it could not read as signed in; it now requires the page to be on the requested site and not a sign-in step.

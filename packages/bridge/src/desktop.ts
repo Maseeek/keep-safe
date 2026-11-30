@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { createProfile, launchSignInChrome, recordOwner, removeProfile } from './chrome';
 import { connectX11, keysyms, xauthority, type X11Input } from './x11';
-import { findAccessibilityTools, startFocusWatch, type AccessibilityTools, type FocusWatch } from './atspi';
+import { findAccessibilityTools, startFocusWatch, type AccessibilityTools, type FocusTarget, type FocusWatch } from './atspi';
 import type { BrowserFrame, BrowserSession, FocusState } from './browser';
 import type { FormState, FormSubmitValue, NavigationDirection, ViewportRequest } from '../../shared/src/protocol';
 
@@ -218,18 +218,28 @@ export async function openDesktopSession(input: {
     if (!focus) { await action(); return undefined; }
     return focus.after(action, settleMs);
   };
-  const initialCredentialsState = (): FormState => ({
-    stage: 'credentials',
-    origin: '',
-    fields: [{ kind: 'email', label: 'Email or username' }, { kind: 'password', label: 'Password' }],
-    canSubmit: true,
-  });
-  const formFromFocus = (state: FocusState | undefined): FormState => {
-    if (!state?.editable) return formSubmitted ? { stage: 'browser', origin: '', fields: [] } : initialCredentialsState();
-    if (state.kind === 'password') return { stage: 'credentials', origin: '', fields: [{ kind: 'password', label: 'Password' }], canSubmit: true };
-    if (state.kind === 'numeric') return { stage: 'otp', origin: '', fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
-    if (state.kind === 'email' || state.kind === 'text') return initialCredentialsState();
-    return formSubmitted ? { stage: 'browser', origin: '', fields: [] } : initialCredentialsState();
+  /** Until Chrome has loaded the page, the form waits instead of giving way to the live browser. */
+  const loadingUntil = Date.now() + 15_000;
+  const bothFields = (): FormState['fields'] => [{ kind: 'email', label: 'Email or username' }, { kind: 'password', label: 'Password' }];
+  const liveBrowser = (origin = ''): FormState => ({ stage: 'browser', origin, fields: [] });
+  const unknownSite = (): FormState => formSubmitted || Date.now() > loadingUntil ? liveBrowser()
+    : { stage: 'credentials', origin: '', fields: bothFields(), canSubmit: false, hint: 'Waiting for the website to load.' };
+  /** The step a page is on. Its site is the one Chrome reports, never the one
+   * the agent asked for, and without a site nothing can be submitted. */
+  const formFrom = (target: FocusTarget | undefined): FormState => {
+    if (!target?.origin) return unknownSite();
+    const { state, origin } = target;
+    if (state.editable && state.kind === 'password') return { stage: 'credentials', origin, fields: [{ kind: 'password', label: 'Password' }], canSubmit: true };
+    if (state.editable && state.kind === 'numeric') return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
+    if (!(state.editable && (state.kind === 'email' || state.kind === 'text')) && formSubmitted) return liveBrowser(origin);
+    return { stage: 'credentials', origin, fields: bothFields(), canSubmit: true };
+  };
+  const wait = (milliseconds: number) => new Promise<void>(resolve => { setTimeout(resolve, milliseconds); });
+  /** A page that has just changed takes a moment to report its address. */
+  const settledTarget = async (watch: FocusWatch, attempts: number) => {
+    let target = await watch.target();
+    for (let attempt = 1; attempt < attempts && !target?.origin && !closing && !managed; attempt++) { await wait(250); target = await watch.target(); }
+    return target;
   };
 
   const session: BrowserSession = {
@@ -367,91 +377,137 @@ export async function openDesktopSession(input: {
     async inspectForm() {
       if (managed?.inspectForm) return managed.inspectForm();
       signIn();
-      if (!focus) return formSubmitted ? { stage: 'browser', origin: '', fields: [] } : initialCredentialsState();
-      return formFromFocus(await focus.current());
+      // Without accessibility the site cannot be checked, so the owner signs in on the live page.
+      return focus ? formFrom(await focus.target()) : liveBrowser();
     },
     onFormState(listener) {
       if (managed?.onFormState) return managed.onFormState(listener);
-      if (!focus) return () => {};
-      return focus.onChange(state => listener(formFromFocus(state)));
+      const watch = focus;
+      if (!watch) return () => {};
+      let stopped = false; let checking = false; let again = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const check = async () => {
+        if (checking) { again = true; return; }
+        checking = true;
+        clearTimeout(timer);
+        try {
+          do {
+            again = false;
+            const target = await settledTarget(watch, formSubmitted ? 4 : 1);
+            if (stopped || closing || managed) return;
+            listener(formFrom(target));
+            // A field that took focus before Chrome's accessibility was ready
+            // sends no event, so a page still loading is asked again.
+            if (!target?.origin && !formSubmitted && Date.now() < loadingUntil + 1000) { timer = setTimeout(() => { void check(); }, 400); timer.unref(); }
+          } while (again);
+        } catch { /* The browser closed. */ } finally { checking = false; }
+      };
+      const unsubscribe = watch.onChange(() => { void check(); });
+      void check();
+      return () => { stopped = true; clearTimeout(timer); unsubscribe(); };
     },
-    async submitForm(values: FormSubmitValue[]) {
-      if (managed?.submitForm) return managed.submitForm(values);
+    async submitForm(values: FormSubmitValue[], expectedOrigin?: string) {
+      if (managed?.submitForm) return managed.submitForm(values, expectedOrigin);
       const display = signIn();
       const watch = focus;
-      if (!watch) return { ok: false, message: 'Switch to the live browser to sign in here.', state: { stage: 'browser', origin: '', fields: [] } };
+      if (!watch) return { ok: false, message: 'Switch to the live browser to sign in here.', state: liveBrowser() };
       await release();
-      // Give Chrome a moment to finish loading & autofocusing; if still unfocused, click into the page and Tab to the first field.
-      let first = await watch.current();
-      const waitDeadline = Date.now() + 2000;
-      while (!first?.editable && Date.now() < waitDeadline && !closing && !managed) {
-        await new Promise<void>(resolve => { setTimeout(resolve, 200); });
-        first = await watch.current();
-      }
-      if (!first?.editable) {
-        for (let step = 0; step < 6 && !first?.editable && !closing && !managed; step++) {
-          first = await focusAfter(() => display.key(keysyms.Tab), 250);
-        }
-      }
-      if (!first?.editable) {
-        formSubmitted = true;
-        return { ok: false, message: 'Tap the first field in the live browser, then try again or type there.', state: { stage: 'browser', origin: '', fields: [] } };
-      }
-      const pick = (...kinds: FormSubmitValue['kind'][]) => values.find(item => kinds.includes(item.kind) && item.value.length > 0)?.value;
-      const typeValue = async (value: string) => {
+      /** The site is not the one the owner saw, or cannot be told. */
+      class Refused extends Error {}
+      const refuse = (message: string): never => { throw new Refused(message); };
+      const changed = 'The website address changed, so nothing more was typed. Check the address and try again.';
+      /** The focused field, once it is certain to be on the site the owner saw. */
+      const onSite = async (): Promise<FocusTarget> => {
+        const target = await settledTarget(watch, 4);
+        if (closing || managed) refuse('The browser is no longer open for sign-in.');
+        if (!target?.origin) return refuse('Keep Safe could not confirm which website this is, so nothing was typed. Switch to the live browser to sign in.');
+        if (!expectedOrigin || target.origin !== expectedOrigin) return refuse(changed);
+        return target;
+      };
+      const field = async (secret: boolean): Promise<FocusTarget> => {
+        const target = await onSite();
+        // A password goes only into a password field, and nothing goes where no field has focus.
+        if (!target.state.editable || (secret && target.state.kind !== 'password')) return refuse('The field changed before typing finished. Check the live browser.');
+        return target;
+      };
+      const typeValue = async (value: string, secret: boolean) => {
+        let target = await field(secret);
         await display.key(keysyms.a, [keysyms.ControlL]);
         await display.key(keysyms.BackSpace);
-        await display.type(value, { paceMs: 24 });
+        await display.sync();
+        // Checked before every character, because a page can leave for
+        // another site while a value is being typed.
+        const pace = Math.min(24, Math.max(4, Math.floor(600 / value.length)));
+        for (const character of value) {
+          if (!await target.holds()) target = await field(secret);
+          await display.type(character);
+          await wait(Math.floor(pace * (0.45 + Math.random() * 0.55)));
+        }
       };
-      const typeAndEnter = async (value: string) => {
-        await typeValue(value);
-        return focusAfter(() => display.key(keysyms.Return), 350);
-      };
-      const settleAfterSubmit = async (latest: FocusState | undefined) => {
+      const enter = async () => { await onSite(); await focusAfter(() => display.key(keysyms.Return), 350); };
+      const settleAfterSubmit = async (): Promise<FormState> => {
         formSubmitted = true;
-        await new Promise<void>(resolve => { setTimeout(resolve, 900); });
-        const after = (await watch.current()) ?? latest;
-        if (after?.editable && after.kind === 'numeric') return { stage: 'otp' as const, origin: '', fields: [{ kind: 'otp' as const, label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
-        if (after?.editable && after.kind === 'password') return { stage: 'credentials' as const, origin: '', fields: [{ kind: 'password' as const, label: 'Password' }], canSubmit: true };
-        return { stage: 'browser' as const, origin: '', fields: [] };
+        await wait(900);
+        return formFrom(await settledTarget(watch, 4));
       };
-      if (first.kind === 'password') {
+      const pick = (...kinds: FormSubmitValue['kind'][]) => values.find(item => kinds.includes(item.kind) && item.value.length > 0)?.value;
+      try {
+        // Give Chrome a moment to finish loading and autofocusing; if still unfocused, Tab to the first field.
+        let first = await onSite();
+        for (const deadline = Date.now() + 2000; !first.state.editable && Date.now() < deadline;) { await wait(200); first = await onSite(); }
+        for (let step = 0; step < 6 && !first.state.editable; step++) {
+          await focusAfter(() => display.key(keysyms.Tab), 250);
+          // Past the last control, Tab reaches Chrome's own toolbar. Looking
+          // is safe there; typing is what always confirms the site.
+          first = await watch.target() ?? first;
+        }
+        if (!first.state.editable) {
+          formSubmitted = true;
+          return { ok: false, message: 'Tap the first field in the live browser, then try again or type there.', state: liveBrowser(first.origin) };
+        }
         const password = pick('password');
-        if (!password) return { ok: false, message: 'Enter your password first.', state: formFromFocus(first) };
-        const next = await typeAndEnter(password);
-        return { ok: true, state: await settleAfterSubmit(next) };
+        if (first.state.kind === 'password') {
+          if (!password) return { ok: false, message: 'Enter your password first.', state: formFrom(first) };
+          await typeValue(password, true); await enter();
+          return { ok: true, state: await settleAfterSubmit() };
+        }
+        if (first.state.kind === 'numeric') {
+          const code = pick('otp', 'text');
+          if (!code) return { ok: false, message: 'Enter the verification code first.', state: formFrom(first) };
+          await typeValue(code, false); await enter();
+          return { ok: true, state: await settleAfterSubmit() };
+        }
+        const user = pick('email', 'username', 'text');
+        if (!user) return { ok: false, message: 'Enter your email or username first.', state: formFrom(first) };
+        // Handle both single-step (Username + Tab -> Password, e.g. GitHub) and
+        // two-step (Email + Enter -> wait for Password, e.g. Google) sign-ins.
+        await typeValue(user, false);
+        if (password) {
+          await focusAfter(() => display.key(keysyms.Tab));
+          const next = await watch.target();
+          if (next?.state.editable && next.state.kind === 'password') {
+            await typeValue(password, true); await enter();
+            return { ok: true, state: await settleAfterSubmit() };
+          }
+          // Not a password field on Tab: step back to the username field and submit Step 1.
+          await focusAfter(() => display.key(keysyms.Tab, [keysyms.ShiftL]));
+        }
+        await enter();
+        if (!password) return { ok: true, state: await settleAfterSubmit() };
+        formSubmitted = true;
+        for (const deadline = Date.now() + 3500; Date.now() < deadline;) {
+          // The next page may still be loading. Another site ends it at once.
+          const next = await watch.target();
+          if (closing || managed) refuse('The browser is no longer open for sign-in.');
+          if (next?.origin && next.origin !== expectedOrigin) refuse(changed);
+          if (next?.state.editable && next.state.kind === 'password') { await typeValue(password, true); await enter(); break; }
+          await wait(250);
+        }
+        return { ok: true, state: await settleAfterSubmit() };
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        return { ok: false, message: error.message, state: closing || managed ? liveBrowser() : formFrom(await settledTarget(watch, 2)) };
       }
-      if (first.kind === 'numeric') {
-        const code = pick('otp', 'text');
-        if (!code) return { ok: false, message: 'Enter the verification code first.', state: formFromFocus(first) };
-        const next = await typeAndEnter(code);
-        return { ok: true, state: await settleAfterSubmit(next) };
-      }
-      const user = pick('email', 'username', 'text');
-      const password = pick('password');
-      if (!user) return { ok: false, message: 'Enter your email or username first.', state: formFromFocus(first) };
-      if (!password) {
-        const next = await typeAndEnter(user);
-        return { ok: true, state: await settleAfterSubmit(next) };
-      }
-      // Handle both single-step (Username + Tab -> Password, e.g. GitHub) and
-      // two-step (Email + Enter -> wait for Password, e.g. Google) sign-ins.
-      await typeValue(user);
-      let next = await focusAfter(() => display.key(keysyms.Tab));
-      if (next?.editable && next.kind === 'password') {
-        next = await typeAndEnter(password);
-        return { ok: true, state: await settleAfterSubmit(next) };
-      }
-      // Not a password field on Tab: step back to the username field and submit Step 1.
-      await focusAfter(() => display.key(keysyms.Tab, [keysyms.ShiftL]));
-      next = await focusAfter(() => display.key(keysyms.Return), 350);
-      const deadline = Date.now() + 3500;
-      while ((!next?.editable || next.kind !== 'password') && Date.now() < deadline && !closing && !managed) {
-        await new Promise<void>(resolve => { setTimeout(resolve, 250); });
-        next = await watch.current();
-      }
-      if (next?.editable && next.kind === 'password') next = await typeAndEnter(password);
-      return { ok: true, state: await settleAfterSubmit(next) };
     },
     async navigate(direction: NavigationDirection) {
       if (managed) {

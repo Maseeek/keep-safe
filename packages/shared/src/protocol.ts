@@ -78,12 +78,13 @@ export interface FormField {
 /** Value-free description of the login step currently visible in the browser. */
 export interface FormState {
   stage: FormStage;
-  /** Exact web origin (scheme + host + port), or empty when the address is shown in the page image. */
+  /** Exact web origin (scheme + host + port), or empty while the bridge cannot tell. */
   origin: string;
   /** Fillable fields visible on this step (never includes values). */
   fields: FormField[];
   /** Generic guidance for the current step (never raw page secrets). */
   hint?: string;
+  /** False while the site is not known yet: nothing can be submitted. */
   canSubmit?: boolean;
 }
 

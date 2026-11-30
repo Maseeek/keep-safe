@@ -6,7 +6,7 @@ Keep Safe on the phone has four tabs: **Inbox**, **Activity**, **Connect** and *
 
 1. An agent asks for a sign-in. The request appears in **Inbox**, with a notification if you turned those on.
 2. Open it. You see which agent is asking, why, the website, and the time left. Choose **Approve & open** or **Decline**.
-3. If the page has a standard login form, Keep Safe opens **Sign-in form** first: native username/email and password fields that work with your phone's password manager and passkey-locked saved logins, plus a **Copy site** button for quick lookup. Tap **Sign in** and the bridge types your details into the browser with real keystrokes (including two-step Email → Password flows).
+3. If the page has a standard login form, Keep Safe opens **Sign-in form** first: native username/email and password fields that work with your phone's password manager and passkey-locked saved logins, plus a **Copy site** button for quick lookup. Tap **Sign in** and the bridge types your details into the browser with real keystrokes (including two-step Email → Password flows). The form names the site the browser is really on, warns you when that is not the site your agent asked for, and types nothing if the page is anywhere else by then. In a Chrome window it waits a few seconds for the site to be known; if it cannot be, the live browser is used instead.
 4. If the site asks for a verification code, Keep Safe switches to a two-factor code card with one-time-code autofill. For push approvals, CAPTCHAs, or OAuth pickers, switch to **Live browser** (or Keep Safe switches automatically).
 5. Choose **Done, hand back**. Keep Safe clears any password fields still on the page and gives the browser back to the agent.
 
@@ -77,7 +77,7 @@ The next time you sign in to that site, open **Passwords** and choose **Unlock w
 
 - A login fills only on the exact site it was saved for: scheme, host and port. A password goes only into a field the page reports as a password field. Anything else gets the username.
 - The values are encrypted on the phone with a key that only your passkey can unlock (WebAuthn PRF). Keep Safe's computer and website never store them. The computer sees a value only as typing into the page, the same as when you type it, and your agent never receives it. Password fields are cleared before the handback as usual.
-- In the Google sign-in, Keep Safe cannot read the address, so a login matches the site the agent asked for. Check Chrome's address bar in the picture before filling.
+- In the **Sign-in form**, a login matches the site the browser reports and the bridge checks it again before each character. The **Passwords** panel over the live page of a Chrome window does not have that check: a login matches the site the agent asked for. Check Chrome's address bar in the picture before filling.
 - Saved logins belong to this phone and the address the app was opened at. Clearing the browser's site data removes them, and Safari may clear the data of a site you have not opened for seven days unless the app is on your Home Screen. **Settings → Saved logins** lists the sites and can delete one or forget them all.
 - The phone's browser needs passkeys with the PRF extension: recent Chrome on Android, Safari on iOS 18 or later. Elsewhere **Passwords** works as before, without saving. Not yet checked on a physical phone.
 

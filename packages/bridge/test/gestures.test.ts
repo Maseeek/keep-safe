@@ -132,7 +132,8 @@ describe('raw gestures and the live stream', () => {
     // A tap on the field says a text field took focus, and never what it holds.
     test.touch('start', 100, 48); test.touch('end', 100, 48, true);
     expect(await test.next('editable')).toEqual({ type: 'editable', requestId: test.request.id, editable: true, kind: 'email' });
-    expect(test.site.count('field-focused')).toBe(1);
+    // The page reports focus with a request of its own, which can trail the bridge's answer.
+    await expect.poll(() => test.site.count('field-focused')).toBe(1);
     test.touch('start', 48, 138);
     // Far more moves than a page takes in one burst. Only the newest matters, plus the last before release.
     for (let step = 1; step <= 150; step++) test.touch('move', 48 + step * 1.7, 138);
@@ -246,9 +247,29 @@ describe('raw gestures and the live stream', () => {
     expect(test.messages.filter(message => message.type === 'error')).toEqual([]);
   }, 40000);
 
+  it('keeps the owner in control when a capture lands while one page replaces another', async () => {
+    const test = await phone({ stream: false });
+    // Chromium answers this for a moment during a page change. Without a live
+    // stream every picture is a capture, so one of them can meet it.
+    const own = await chromium.launch(); cleanup.push(() => own.close());
+    const session = await (await own.newContext()).newPage().then(page => page.context().newCDPSession(page));
+    const prototype = Object.getPrototypeOf(session) as { send: (method: string, params?: unknown) => Promise<unknown> };
+    const original = prototype.send; cleanup.push(async () => { prototype.send = original; });
+    let refused = 0;
+    prototype.send = function (method, params) {
+      if (method === 'Page.captureScreenshot' && refused < 3) { refused++; return Promise.reject(new Error('cdpSession.send: Protocol error (Page.captureScreenshot): Not attached to an active page')); }
+      return original.call(this, method, params);
+    };
+    await expect.poll(() => refused, { timeout: 5000 }).toBe(3);
+    await pause(500);
+    test.touch('start', 100, 48); test.touch('end', 100, 48, true);
+    expect(await test.next('editable')).toMatchObject({ editable: true, kind: 'email' });
+    expect(test.messages.filter(message => message.type === 'error')).toEqual([]);
+  }, 40000);
+
   it('lists the windows of a sign-in and lets the owner switch between and close them', async () => {
     const test = await phone();
-    const tabs = async (count: number) => { let last: Header | undefined; await expect.poll(async () => { for (;;) { const index = test.messages.findIndex(message => message.type === 'tabs'); if (index === -1) break; last = test.messages.splice(index, 1)[0]; } return (last?.tabs as unknown[] | undefined)?.length; }, { timeout: 5000 }).toBe(count); return last!.tabs as Array<{ id: string; title: string; origin: string; active: boolean }>; };
+    const tabs = async (count: number) => { let last: Header | undefined; await expect.poll(async () => { for (;;) { const index = test.messages.findIndex(message => message.type === 'tabs'); if (index === -1) break; last = test.messages.splice(index, 1)[0]; } return (last?.tabs as unknown[] | undefined)?.length ?? `no list, only: ${test.messages.map(message => message.type + (message.message ? ` ${String(message.message)}` : '')).join(', ')}`; }, { timeout: 5000 }).toBe(count); return last!.tabs as Array<{ id: string; title: string; origin: string; active: boolean }>; };
     expect((test.ready.info as { tabsAvailable?: boolean }).tabsAvailable).toBe(true);
     const [only] = await tabs(1);
     // A title and an origin. No path, query or page content.

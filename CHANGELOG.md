@@ -2,6 +2,17 @@
 
 ## 29 November 2026
 
+### The Sign-in form types only into the site it names (0.10.1)
+
+- Security fix. In a Chrome window (desktop sign-in), 0.9.0 to 0.10.0 showed the site the agent asked for and typed into whatever page was open, so a redirect, another site's frame or a popup could receive the username and password. The bridge now reads the real address from Chrome's accessibility tree, the phone shows it and sends it back, and nothing is typed unless the focused field is on that site. It is checked again before every character.
+- The form warns when the page is not the site the agent asked for, and waits with **Waiting for the website…** until the site is known. If it cannot be known, the live browser is used.
+- The bridge refuses a form submission that does not say which site it is for, in every kind of browser.
+- A refused sign-in now shows its reason. It was cleared as soon as the page's site changed.
+- A capture that met a page change (`Not attached to an active page`) no longer takes control away from the phone in the middle of a sign-in.
+- Page controls inspection of many frames is about a quarter faster, with the same checks.
+- Tests run two cores to a worker, so GitHub's four-core runners no longer start six browsers at once.
+- Auto-approve of a saved session (0.10.0) needs to see that the page is on the requested site and is not a sign-in step. Before, a page it could not read counted as signed in and went to the agent.
+
 ### End-to-end encryption, adaptive streaming, persistent login service, site profiles, and Android autofill hardening (0.10.0)
 
 - **WebSocket End-to-End Encryption (#18):** Paired phones now establish pinned P-256 ECDH keys during QR/device pairing and derive per-connection forward-secret AES-256-GCM keys (`c2s` and `s2c` via HKDF-SHA-256) with monotonic nonces and AAD binding. All post-auth JSON control messages, typed credentials, and binary JPEG frames are encrypted end-to-end (`KSE1` binary format / `enc` JSON envelopes), rejecting downgrades, key mismatches, tampering, and replays (`4003`).
