@@ -2,6 +2,29 @@
 
 ## 30 November 2026
 
+### Fake pages, boxes, buttons and addresses (0.13.0)
+
+Security fixes. Each was shown by an attack that worked before it, and that attack is now a test.
+
+- **Typing is proven to arrive before anything is typed** (desktop sign-in). With one of Chrome's own popups open, Chrome reports the page's field as focused while the popup takes the keys, so a password could be typed into the address bar's popup. A digit is typed and removed first and only the field's length is read.
+- **The site, the field and the focus are checked before every character** (remote-debugging sign-in). A page that left for another site, another site's frame over the password box or one that took the focus half way through, and a password box turned into a text box, all received what was typed after. Nothing covered is pressed.
+- **A saved login filled from Passwords in the live view is checked by the bridge.** In a Chrome window it matched the site the agent asked for, so after a redirect it could be typed into another one. It is now matched with the address Chrome reports and typed only while the focused field is on it. A bridge that cannot check fills nothing.
+- **No page can go full screen** in the sign-in Chrome and draw an address bar of its own, and **a wrong certificate cannot be clicked away.** Saved site sessions get the same.
+- **The address beside the picture is read from Chrome itself** and follows the page. It said "Address shown in page". A long address keeps its end in view instead of its start, in the inbox too.
+- **Look-alike addresses.** A website whose name can be mistaken for Google, GitHub, Apple or a site you saved a login for is called out before you approve it. Its form stays closed until you say you know it, no saved login is offered for it and none is saved. Addresses in another alphabet, and numbers instead of names, are called out too. The comparison is made on the phone.
+- **A provider's login and codes are asked for only on its own sign-in pages**, not anywhere on its address. Pages where a code lets someone else's device in (`github.com/login/device`) stay in the live browser.
+- The code card warns when the page is not the site the agent asked for, as the login card does. A provider's own sign-in page is told apart from any other site, so the warning keeps its meaning.
+- A page's own words no longer appear as labels in the form. What an agent writes, and a window's title, cannot hold invisible or direction-changing characters. Notifications name the website first, and a window is named by its site before its title.
+- No login is saved for, or filled into, a website without HTTPS.
+
+### GitHub sign-in on Render, saved logins that fill, and usernames (0.13.0)
+
+- A button that holds only a provider's name, such as Render's **GitHub** and **Google**, is now offered in desktop sign-in. 0.12.0 knew only wordings such as **Continue with GitHub**, so it showed none of them. A bare name counts only for a button, on a page that itself has a login box, and never in site navigation or a footer. A logo that is named too (**GitHub GitHub**) no longer hides the button, in either kind of browser.
+- The form's username box takes a username. It was an email box whenever a site was in a Chrome window, and on any site whose label mentions email, such as GitHub's **Username or email address**, so the phone refused a name without an `@`. The same goes for the boxes in **Passwords** and **Connectors**.
+- A login saved for the site on screen comes first and says which it is (**Sign in with saved GitHub**), above signing in through another provider. **Only fill the boxes below** puts it in the form, to check before sending. Filled values are cleared after two minutes, when the app is hidden and when the page changes, and are never sent to another site.
+- When a saved login or a provider's button fails, the reason is beside it instead of below the form.
+- In desktop sign-in, a plain text box for a verification code, such as GitHub's, opens the code card. It was taken for a username box. It is known by its label and id, never by its text.
+
 ### Connectors, and the sign-in form by default (0.12.0)
 
 - **Connectors** is a page of its own for the accounts that sign in to other websites. Google and GitHub are supported; Apple is listed with its limits. It replaces the list in **Settings → Saved logins**. The demo never asks for a login there. The **Connect** tab is now **Devices**.

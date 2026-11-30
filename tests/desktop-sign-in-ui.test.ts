@@ -34,7 +34,8 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools)('desktop s
       await Promise.race([liveTab.waitFor({ state: 'visible', timeout: 20_000 }), screen.waitFor({ state: 'visible', timeout: 20_000 })]);
       if (await liveTab.isVisible()) await switchToLiveBrowser(page);
       await screen.waitFor({ state: 'visible', timeout: 20_000 });
-      await expect.poll(() => page.locator('.address').innerText()).toBe('Address shown in page');
+      // The address the bridge read from Chrome itself, not from the picture.
+      await expect.poll(() => page.locator('.address').innerText(), { timeout: 20_000 }).toBe(fixture.origin);
       // Nothing for the agent while the owner signs in.
       expect((await client.get(request.id)).browser).toBeUndefined();
       await page.waitForTimeout(1500);

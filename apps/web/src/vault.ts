@@ -32,7 +32,7 @@ export interface SsoProviderMeta {
   readonly allowedOrigins: readonly string[];
   readonly usernameLabel: string;
   readonly usernamePlaceholder: string;
-  readonly usernameInputType: "email" | "text";
+  readonly usernameInputMode: "email" | "text";
 }
 
 export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
@@ -43,7 +43,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://accounts.google.com"],
     usernameLabel: "Google email",
     usernamePlaceholder: "you@gmail.com",
-    usernameInputType: "email",
+    usernameInputMode: "email",
   },
   github: {
     id: "github",
@@ -52,7 +52,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://github.com"],
     usernameLabel: "GitHub username or email",
     usernamePlaceholder: "Username or email",
-    usernameInputType: "text",
+    usernameInputMode: "text",
   },
   apple: {
     id: "apple",
@@ -61,7 +61,7 @@ export const SSO_PROVIDERS: Record<SsoProvider, SsoProviderMeta> = {
     allowedOrigins: ["https://appleid.apple.com", "https://idmsa.apple.com"],
     usernameLabel: "Apple Account email",
     usernamePlaceholder: "you@icloud.com",
-    usernameInputType: "email",
+    usernameInputMode: "email",
   },
 };
 
@@ -147,6 +147,15 @@ export function loginOrigin(url: string): string | null {
   } catch { return null; }
 }
 
+/** Without HTTPS anyone on the way can be the site, so no login is kept for
+ * or filled into one. This computer itself is the exception. */
+export function protectedOrigin(origin: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(origin);
+    return protocol === "https:" || (protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(hostname));
+  } catch { return false; }
+}
+
 export function browserStore(storage: Pick<Storage, "getItem" | "setItem" | "removeItem"> | undefined = globalThis.localStorage): VaultStore {
   return {
     read() { try { return storage?.getItem(storageKey) ?? null; } catch { return null; } },
@@ -220,8 +229,12 @@ export async function unlockVault(authenticator: PrfAuthenticator, store: VaultS
 export function listLogins(store: VaultStore = browserStore()): VaultEntrySummary[] {
   return (load(store)?.entries ?? []).map(({ id, origin, createdAt, updatedAt }) => ({ id, origin, createdAt, updatedAt }));
 }
+/** The sites with a saved login, for telling a look-alike of one. */
+export function savedOrigins(store: VaultStore = browserStore()): string[] {
+  try { return listLogins(store).map(entry => entry.origin); } catch { return []; }
+}
 export function loginsFor(origin: string | null, store: VaultStore = browserStore()): VaultEntrySummary[] {
-  if (!origin) return [];
+  if (!origin || !protectedOrigin(origin)) return [];
   const provider = providerForOrigin(origin);
   const allowed = provider ? SSO_PROVIDERS[provider].allowedOrigins : [origin];
   try { return listLogins(store).filter(entry => allowed.includes(entry.origin)); } catch { return []; }
@@ -253,6 +266,7 @@ export async function readLogin(unlocked: UnlockedVault, id: string, store: Vaul
 export async function saveLogin(unlocked: UnlockedVault, origin: string, login: SavedLogin, store: VaultStore = browserStore()): Promise<VaultEntrySummary> {
   const site = loginOrigin(origin);
   if (!site || site !== origin) throw new VaultError("Logins can be saved only for a website address.", "damaged");
+  if (!protectedOrigin(site)) throw new VaultError("This page is not using HTTPS, so a login for it cannot be kept safe.", "damaged");
   if (!login.password || login.password.length > maxField || login.username.length > maxField) throw new VaultError("Enter a password of up to 1024 characters.", "damaged");
   const vault = load(store);
   if (!vault) throw new VaultError("There are no saved logins on this phone yet.", "missing");

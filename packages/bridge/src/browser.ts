@@ -4,6 +4,7 @@ import { chromium, type Browser, type BrowserContext, type CDPSession, type Page
 import { createOutboundProxy, validateTargetUrl, resolveDestination } from './network';
 import { createPageControls } from './page-controls';
 import { createLoginFormController } from './login-form';
+import { visibleText } from '../../shared/src/sign-in-pages';
 import { chooseBrowser, launchChrome, type ChromeProcess } from './chrome';
 import { findDesktopTools, openDesktopSession } from './desktop';
 import { randomUUID } from 'node:crypto';
@@ -58,6 +59,10 @@ export interface BrowserSession {
   clickSso?(provider: SsoProvider, expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
   navigate?(direction: NavigationDirection): Promise<void>;
   prepareHandoff?(): Promise<void>;
+  /** Types a saved login's value into the field that has the focus, and only
+   * while that field is on `expectedOrigin`. A secret goes only into a
+   * password field. */
+  fillField?(value: string, secret: boolean, expectedOrigin: string): Promise<{ ok: boolean; message?: string }>;
   /** Saves cookies for `origin` into an opt-in persistent profile directory (never passwords). */
   saveProfile?(targetDir: string, origin: string, expiresAtMs?: number): Promise<void>;
   close(): Promise<void>;
@@ -872,6 +877,12 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       await releasePointers();
       return loginForm.clickSso(provider, expectedOrigin);
     },
+    async fillField(value, secret, expectedOrigin) {
+      selectActivePage();
+      if (closed || page.isClosed()) throw new Error('This browser page is closed.');
+      await ensureActivePageMonitor();
+      return loginForm.fill(value, secret, expectedOrigin);
+    },
     ...(owned ? { navigate } : {}),
     releasePointers() { if (!closed && (held.touch || held.mouse)) return releasePointers(); },
     async tabs() {
@@ -882,7 +893,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
         const title = await Promise.race([item.title().catch(() => ''), new Promise<string>(resolve => { setTimeout(() => resolve(''), 500); })]);
         let origin = '';
         try { const address = new URL(item.url()); if (['http:', 'https:'].includes(address.protocol)) origin = address.origin; } catch { /* No web address yet. */ }
-        return { id: tabIds.get(item)!, title: title.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80), origin, active: item === page };
+        return { id: tabIds.get(item)!, title: visibleText(title).slice(0, 80), origin, active: item === page };
       }));
     },
     async selectTab(id) {

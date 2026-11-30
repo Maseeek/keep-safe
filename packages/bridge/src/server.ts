@@ -5,6 +5,7 @@ import { readFile, stat, realpath } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import webpush, { type PushSubscription } from 'web-push';
+import { visibleText } from '../../shared/src/sign-in-pages';
 import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 import { findDesktopTools } from './desktop';
 import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
@@ -140,10 +141,13 @@ function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
   return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
 }
-function safeText(value: unknown, name: string, max: number, fallback?: string) {
+function safeText(value: unknown, name: string, max: number, fallback?: string, lines = false) {
   if (value === undefined && fallback !== undefined) return fallback;
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) throw new HttpError(400, `${name} must be 1–${max} characters.`);
-  return value.trim();
+  // What an agent writes is read by the owner, so nothing in it may be unseen.
+  const text = lines ? value.trim().split('\n').map(visibleText).join('\n') : visibleText(value);
+  if (!text) throw new HttpError(400, `${name} must be 1–${max} characters.`);
+  return text;
 }
 /** Names the agent says the sign-in will ask for. Anything that looks like a
  * value rather than a name, such as text with an @ or a long run of digits, is
@@ -241,7 +245,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: '0.11.0', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: '0.11.0', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -881,6 +885,16 @@ export async function createBridge(options: BridgeOptions) {
         client.lastFormUrl = entry.browser?.pageUrl;
         send(client, { type: 'form-result', requestId: entry.request.id, submitId, ok: result.ok, ...(result.message ? { message: result.message } : {}), state: result.state });
       });
+    } else if (message.type === 'fill') {
+      if (typeof message.fillId !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(message.fillId) ||
+          typeof message.value !== 'string' || message.value.length < 1 || message.value.length > 4096 || typeof message.secret !== 'boolean' ||
+          typeof message.expectedOrigin !== 'string' || !message.expectedOrigin || message.expectedOrigin.length > 2048 ||
+          Object.keys(message).some(key => !['type', 'fillId', 'value', 'secret', 'expectedOrigin'].includes(key))) throw new Error('Choose a valid saved login.');
+      const { fillId, value, secret, expectedOrigin } = message as { fillId: string; value: string; secret: boolean; expectedOrigin: string };
+      const browser = entry.browser;
+      operation = Promise.resolve(browser.fillField?.(value, secret, expectedOrigin) ?? { ok: false, message: 'This browser does not fill saved logins.' }).then(result => {
+        if (active(entry, client)) send(client, { type: 'fill-result', requestId: entry.request.id, fillId, ok: result.ok, ...(result.message ? { message: result.message } : {}) });
+      });
     } else if (message.type === 'inspect-controls') {
       if (typeof message.inspectionId !== 'string' || !/^[a-f0-9-]{36}$/.test(message.inspectionId)) throw new Error('Choose a valid page control inspection.');
       if (!entry.browser.inspectControls) throw new Error('This browser does not support page controls. Update the bridge or use the live browser keys.');
@@ -970,7 +984,7 @@ export async function createBridge(options: BridgeOptions) {
     await Promise.all([...subscriptions.values()].map(async subscription => {
       if (subscription.deviceId && !devices.active(subscription.deviceId)) return;
       try {
-        await webpush.sendNotification(subscription, JSON.stringify({ body: `${request.agent}: ${request.title}`, notificationIntent: { version: 1, requestId: request.id, sourceKey: options.vapid!.publicKey }, ...(address ? { bridge: address } : {}) }), { vapidDetails: { subject: 'mailto:keep-safe@localhost.invalid', ...options.vapid! }, TTL: 600, timeout: 5000, agent: pushTransport.agent });
+        await webpush.sendNotification(subscription, JSON.stringify({ body: `${new URL(request.url).host} · ${request.agent}: ${request.title}`, notificationIntent: { version: 1, requestId: request.id, sourceKey: options.vapid!.publicKey }, ...(address ? { bridge: address } : {}) }), { vapidDetails: { subject: 'mailto:keep-safe@localhost.invalid', ...options.vapid! }, TTL: 600, timeout: 5000, agent: pushTransport.agent });
       } catch (error) {
         // A delayed response must not remove a newer enrollment or a migration
         // to another owner principal using the same browser subscription.
@@ -1203,7 +1217,7 @@ export async function createBridge(options: BridgeOptions) {
         title: safeText(body.title, 'Title', 120),
         url: target,
         origin: targetOrigin,
-        reason: safeText(body.reason, 'Reason', 500, 'Complete the sign-in so your agent can continue.'),
+        reason: safeText(body.reason, 'Reason', 500, 'Complete the sign-in so your agent can continue.', true),
         ...(fields ? { fields } : {}),
         ...(savedProfile ? { savedSession: { profileId: savedProfile.profile.id, expiresAt: savedProfile.profile.expiresAt } } : {}),
         status: 'pending',

@@ -8,6 +8,7 @@ import { createProfile, launchSignInChrome, recordOwner, removeProfile } from '.
 import { connectX11, keysyms, xauthority, type X11Input } from './x11';
 import { findAccessibilityTools, startFocusWatch, type AccessibilityTools, type FocusTarget, type FocusWatch } from './atspi';
 import type { BrowserFrame, BrowserSession, FocusState } from './browser';
+import { isSignInPage } from '../../shared/src/sign-in-pages';
 import type { FormState, FormSubmitValue, NavigationDirection, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 
 /** The programs a desktop sign-in needs. Xvfb keeps the display hidden;
@@ -227,7 +228,7 @@ export async function openDesktopSession(input: {
   };
   /** Until Chrome has loaded the page, the form waits instead of giving way to the live browser. */
   const loadingUntil = Date.now() + 15_000;
-  const bothFields = (): FormState['fields'] => [{ kind: 'email', label: 'Email or username' }, { kind: 'password', label: 'Password' }];
+  const bothFields = (account: 'email' | 'username' = 'username'): FormState['fields'] => [{ kind: account, label: account === 'email' ? 'Email' : 'Email or username' }, { kind: 'password', label: 'Password' }];
   const liveBrowser = (origin = ''): FormState => ({ stage: 'browser', origin, fields: [] });
   const unknownSite = (): FormState => formSubmitted || Date.now() > loadingUntil ? liveBrowser()
     : { stage: 'credentials', origin: '', fields: bothFields(), canSubmit: false, hint: 'Waiting for the website to load.' };
@@ -236,13 +237,15 @@ export async function openDesktopSession(input: {
   const formFrom = async (target: FocusTarget | undefined): Promise<FormState> => {
     if (!target?.origin) return unknownSite();
     const { state, origin } = target;
+    // A provider's other pages, such as one that lets a device in, are the owner's to look at.
+    if (!isSignInPage(target.url)) return liveBrowser(origin);
     if (state.editable && state.kind === 'password') return { stage: 'credentials', origin, fields: [{ kind: 'password', label: 'Password' }], canSubmit: true };
-    if (state.editable && state.kind === 'numeric') return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
+    if (state.editable && (state.kind === 'numeric' || target.code)) return { stage: 'otp', origin, fields: [{ kind: 'otp', label: 'Verification code' }], hint: 'Enter the verification code sent to you.', canSubmit: true };
     const typing = state.editable && (state.kind === 'email' || state.kind === 'text');
     const page = await target.page();
     const providers = page?.providers.length ? { providers: page.providers } : {};
     // Once something was submitted, an email box alone may be a newsletter's.
-    if (typing || page?.password || (page?.account && !formSubmitted)) return { stage: 'credentials', origin, fields: bothFields(), ...providers, canSubmit: true };
+    if (typing || page?.password || (page?.account && !formSubmitted)) return { stage: 'credentials', origin, fields: bothFields(typing ? (state.kind === 'email' ? 'email' : 'username') : page?.account), ...providers, canSubmit: true };
     if (page?.providers.length) return { stage: 'credentials', origin, fields: [], ...providers, canSubmit: false };
     // A page still loading, or one that cannot be read, is taken for a sign-in
     // until something was submitted. A page that asks for nothing is not.
@@ -255,6 +258,72 @@ export async function openDesktopSession(input: {
     let target = await watch.target();
     for (let attempt = 1; attempt < attempts && !target?.origin && !closing && !managed; attempt++) { await wait(250); target = await watch.target(); }
     return target;
+  };
+
+  /** The site is not the one the owner saw, or cannot be told. */
+  class Refused extends Error {}
+  const refuse = (message: string): never => { throw new Refused(message); };
+  const changed = 'The website address changed, so nothing more was typed. Check the address and try again.';
+  /** Types on one site only: the site, the field and the page are asked for
+   * again before every value and every character. */
+  const typist = (display: X11Input, watch: FocusWatch, expectedOrigin: string | undefined) => {
+    /** The focused field, once it is certain to be on the site the owner saw. */
+    const onSite = async (): Promise<FocusTarget> => {
+      const target = await settledTarget(watch, 4);
+      if (closing || managed) refuse('The browser is no longer open for sign-in.');
+      if (!target?.origin) return refuse('Keep Safe could not confirm which website this is, so nothing was typed. Switch to the live browser to sign in.');
+      if (!expectedOrigin || target.origin !== expectedOrigin) return refuse(changed);
+      if (!isSignInPage(target.url)) return refuse('This is not the site’s sign-in page, so nothing was typed. Check the live browser.');
+      return target;
+    };
+    const field = async (secret: boolean): Promise<FocusTarget> => {
+      const target = await onSite();
+      // A password goes only into a password field, and nothing goes where no field has focus.
+      if (!target.state.editable || (secret && target.state.kind !== 'password')) return refuse('The field changed before typing finished. Check the live browser.');
+      return target;
+    };
+    const lengthBecomes = async (target: FocusTarget, accept: (length: number) => boolean) => {
+      for (const deadline = Date.now() + 1200; Date.now() < deadline;) {
+        const length = await target.length();
+        if (length === undefined) return undefined;
+        if (accept(length)) return true;
+        await wait(30);
+      }
+      return false;
+    };
+    /** Proves that the keyboard reaches the field before anything is typed.
+     * Chrome can report a page's field as focused while a popup of its own,
+     * such as the address bar's, takes the keys. A digit, which every kind of
+     * box takes, is typed and removed again, and only the field's length is read. */
+    const reaches = async (target: FocusTarget, secret: boolean) => {
+      const lost = 'Typing does not reach that field, so nothing was typed. Tap the field in the live browser and try again.';
+      const empty = await lengthBecomes(target, length => length === 0);
+      // A box whose length cannot be read gets no secret. One that keeps text of its own is compared below.
+      if (empty === undefined) { if (secret) refuse(lost); return; }
+      const before = await target.length() ?? 0;
+      await display.type('0');
+      const arrived = await lengthBecomes(target, length => length > before);
+      await display.key(keysyms.BackSpace);
+      await display.sync();
+      if (!arrived || !await lengthBecomes(target, length => length <= before)) refuse(lost);
+    };
+    const typeValue = async (value: string, secret: boolean, code = false) => {
+      let target = await field(secret);
+      await display.key(keysyms.a, [keysyms.ControlL]);
+      await display.key(keysyms.BackSpace);
+      await display.sync();
+      // A code's boxes may move on after one digit, so they are not tried first.
+      if (!code) await reaches(target, secret);
+      // Checked before every character, because a page can leave for
+      // another site while a value is being typed.
+      const pace = Math.min(24, Math.max(4, Math.floor(600 / value.length)));
+      for (const character of value) {
+        if (!await target.holds()) target = await field(secret);
+        await display.type(character);
+        await wait(Math.floor(pace * (0.45 + Math.random() * 0.55)));
+      }
+    };
+    return { onSite, typeValue };
   };
 
   const session: BrowserSession = {
@@ -469,7 +538,20 @@ export async function openDesktopSession(input: {
       };
       recheck.add(lookAgain);
       void check();
-      return () => { stopped = true; clearTimeout(timer); for (const item of later) clearTimeout(item); recheck.delete(lookAgain); unsubscribe(); };
+      // The phone shows this address beside the picture, so a page that moves
+      // on by itself, without any focus or tap, must not keep the old one.
+      let seen: string | undefined; let looking = false;
+      const poll = setInterval(() => {
+        if (looking || checking || pressing || closing || managed) return;
+        looking = true;
+        void watch.target().then(target => {
+          const now = target?.url ?? '';
+          if (seen !== undefined && now !== seen) void check();
+          seen = now;
+        }, () => {}).finally(() => { looking = false; });
+      }, 1200);
+      poll.unref();
+      return () => { stopped = true; clearTimeout(timer); clearInterval(poll); for (const item of later) clearTimeout(item); recheck.delete(lookAgain); unsubscribe(); };
     },
     async submitForm(values: FormSubmitValue[], expectedOrigin?: string) {
       if (managed?.submitForm) return managed.submitForm(values, expectedOrigin);
@@ -477,38 +559,7 @@ export async function openDesktopSession(input: {
       const watch = focus;
       if (!watch) return { ok: false, message: 'Switch to the live browser to sign in here.', state: liveBrowser() };
       await release();
-      /** The site is not the one the owner saw, or cannot be told. */
-      class Refused extends Error {}
-      const refuse = (message: string): never => { throw new Refused(message); };
-      const changed = 'The website address changed, so nothing more was typed. Check the address and try again.';
-      /** The focused field, once it is certain to be on the site the owner saw. */
-      const onSite = async (): Promise<FocusTarget> => {
-        const target = await settledTarget(watch, 4);
-        if (closing || managed) refuse('The browser is no longer open for sign-in.');
-        if (!target?.origin) return refuse('Keep Safe could not confirm which website this is, so nothing was typed. Switch to the live browser to sign in.');
-        if (!expectedOrigin || target.origin !== expectedOrigin) return refuse(changed);
-        return target;
-      };
-      const field = async (secret: boolean): Promise<FocusTarget> => {
-        const target = await onSite();
-        // A password goes only into a password field, and nothing goes where no field has focus.
-        if (!target.state.editable || (secret && target.state.kind !== 'password')) return refuse('The field changed before typing finished. Check the live browser.');
-        return target;
-      };
-      const typeValue = async (value: string, secret: boolean) => {
-        let target = await field(secret);
-        await display.key(keysyms.a, [keysyms.ControlL]);
-        await display.key(keysyms.BackSpace);
-        await display.sync();
-        // Checked before every character, because a page can leave for
-        // another site while a value is being typed.
-        const pace = Math.min(24, Math.max(4, Math.floor(600 / value.length)));
-        for (const character of value) {
-          if (!await target.holds()) target = await field(secret);
-          await display.type(character);
-          await wait(Math.floor(pace * (0.45 + Math.random() * 0.55)));
-        }
-      };
+      const { onSite, typeValue } = typist(display, watch, expectedOrigin);
       const enter = async () => { await onSite(); await focusAfter(() => display.key(keysyms.Return), 350); };
       const settleAfterSubmit = async (): Promise<FormState> => {
         formSubmitted = true;
@@ -536,10 +587,10 @@ export async function openDesktopSession(input: {
           await typeValue(password, true); await enter();
           return { ok: true, state: await settleAfterSubmit() };
         }
-        if (first.state.kind === 'numeric') {
+        if (first.state.kind === 'numeric' || first.code) {
           const code = pick('otp', 'text');
           if (!code) return { ok: false, message: 'Enter the verification code first.', state: await formFrom(first) };
-          await typeValue(code, false); await enter();
+          await typeValue(code, false, true); await enter();
           return { ok: true, state: await settleAfterSubmit() };
         }
         const user = pick('email', 'username', 'text');
@@ -572,6 +623,19 @@ export async function openDesktopSession(input: {
       } catch (error) {
         if (!(error instanceof Refused)) throw error;
         return { ok: false, message: error.message, state: closing || managed ? liveBrowser() : await formFrom(await settledTarget(watch, 2)) };
+      }
+    },
+    async fillField(value: string, secret: boolean, expectedOrigin: string) {
+      if (managed?.fillField) return managed.fillField(value, secret, expectedOrigin);
+      const display = signIn();
+      if (!focus) return { ok: false, message: 'Keep Safe cannot tell which website this is here, so it does not fill saved logins. Type it instead.' };
+      await release();
+      try {
+        await typist(display, focus, expectedOrigin).typeValue(value, secret);
+        return { ok: true };
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        return { ok: false, message: error.message };
       }
     },
     async navigate(direction: NavigationDirection) {

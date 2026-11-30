@@ -1,4 +1,5 @@
 import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
+import { isSignInPage } from '../../shared/src/sign-in-pages';
 import type { FormField, FormFieldKind, FormSsoOption, FormState, FormSubmitValue, SsoProvider } from '../../shared/src/protocol';
 
 interface DetectedField extends FormField {
@@ -99,6 +100,8 @@ const inspectFormSource = String.raw`(() => {
     }
     const otpPattern = /(one[- ]?time|2fa|two[- ]?factor|totp|\botp\b|authenticator|verification code|security code|passcode|6[- ]?digit|confirmation code|\bcode\b|\bpin\b)/i;
     const emailPattern = /e-?mail/i;
+    // "Username or email address" takes either, so it is not an email box.
+    const eitherPattern = /\b(user\s*(name|id)|phone|mobile|member|handle)\b/i;
     const userPattern = /(user(name)?|login|account|identifier|handle|phone|mobile|member)/i;
     const submitPattern = /^(sign in|log in|login|next|continue|verify|submit|confirm|unlock|go)$/i;
 
@@ -109,7 +112,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Continue with Google',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+google\b|^google\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:accounts\.google\.com\/(?:o\/oauth2|gsi\/)|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*google\b|[?&](?:provider|connection|idp)=google\b)/i,
-        bare: /^google$/i,
+        bare: /^(?:google(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bgoogle\b/i,
       },
       {
@@ -117,7 +120,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Continue with GitHub',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+github\b|^github\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:github\.com\/login\/oauth|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*github\b|[?&](?:provider|connection|idp)=github\b)/i,
-        bare: /^github$/i,
+        bare: /^(?:github(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bgithub\b/i,
       },
       {
@@ -125,7 +128,7 @@ const inspectFormSource = String.raw`(() => {
         fallback: 'Sign in with Apple',
         explicit: /(?:\b(?:sign\s*in|log\s*in|login|continue|sign\s*up|auth(?:enticate)?|connect|use)\s+(?:with|via|using)\s+apple(?:\s+(?:id|account))?\b|^apple(?:\s+(?:id|account))?\s+(?:sign\s*in|log\s*in|login|sso)$)/i,
         href: /(?:appleid\.apple\.com\/auth\/authorize|\/(?:o?auth2?|sso|login|signin|sign-in|connect)\/[^?#]*apple\b|[?&](?:provider|connection|idp)=apple\b)/i,
-        bare: /^apple(?:\s+(?:id|account))?$/i,
+        bare: /^(?:apple(?:\s+(?:id|account))?(?:\s*(?:logo|icon))?\s*){1,2}$/i,
         metaName: /\bapple(?:id)?\b/i,
       },
     ];
@@ -200,7 +203,7 @@ const inspectFormSource = String.raw`(() => {
         kind = 'password';
       } else if (item.ac.includes('one-time-code') || ((item.im === 'numeric' || item.type === 'number' || (item.maxLength >= 4 && item.maxLength <= 8)) && otpPattern.test(clue)) || otpPattern.test(item.label)) {
         kind = 'otp';
-      } else if (item.type === 'email' || item.ac.includes('email') || emailPattern.test(clue)) {
+      } else if (item.type === 'email' || (!eitherPattern.test(item.label) && (item.ac.includes('email') || emailPattern.test(clue)))) {
         kind = 'email';
       } else if (item.ac.includes('username') || userPattern.test(clue) || (hasPassword && (item.type === 'text' || item.type === 'tel'))) {
         kind = 'username';
@@ -320,14 +323,99 @@ function pathOf(url: string): string {
   try { return new URL(url).pathname; } catch { return ''; }
 }
 
-/** Human-like typing cadence with slight jitter, bounded so even long secrets finish quickly. */
-export async function humanTypeCdp(page: Page, value: string): Promise<void> {
+/** A page's own words are never shown in the phone's form, where they would
+ * read as Keep Safe's. Only plain names of what a sign-in asks for are kept. */
+const plainName = /^(?:e-?mail|user ?name|user ?id|login(?: id)?|phone|mobile|account|customer|member(?:ship)?|student|employee)(?: (?:address|number|name|id|id number))?$/i;
+export function plainLabel(kind: FormFieldKind, label: string): string {
+  if (kind === 'password') return 'Password';
+  if (kind === 'otp') return 'Verification code';
+  const text = label.replace(/[:*]+\s*$/, '').trim();
+  const parts = text.split(/\s*(?:,|\/|\bor\b)\s*/i).filter(Boolean);
+  if (text.length <= 40 && parts.length > 0 && parts.length <= 3 && parts.every(part => plainName.test(part))) return text;
+  return kind === 'email' ? 'Email' : 'Username';
+}
+
+/** In the page: whether an element is what the keyboard types into, on the
+ * expected site. A frame of another site, another field or a page that left
+ * all answer no. */
+const holdsFocus = (element: Element, args: { origin: string; secret: boolean }) => {
+  if (!(element instanceof HTMLInputElement) || !element.isConnected || element.disabled || element.readOnly) return false;
+  if (location.origin !== args.origin || (args.secret && element.type !== 'password') || !document.hasFocus()) return false;
+  let active: Element | null = document.activeElement;
+  for (let depth = 0; active?.shadowRoot?.activeElement && depth < 24; depth++) active = active.shadowRoot.activeElement;
+  return active === element;
+};
+
+/** In the page: the middle of an element, if a press there would reach it. */
+const pressPoint = (element: Element, args: { origin: string }) => {
+  if (!element.isConnected || location.origin !== args.origin) return null;
+  element.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' as ScrollBehavior });
+  const box = element.getBoundingClientRect();
+  if (box.width <= 0 || box.height <= 0) return null;
+  const x = box.left + box.width / 2; const y = box.top + box.height / 2;
+  let hit = document.elementFromPoint(x, y);
+  for (let depth = 0; hit?.shadowRoot && hit !== element && depth < 24; depth++) {
+    const inner: Element | null = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  // Up from what was hit, through shadow roots and slots, to the element or its own label.
+  const label = hit?.closest('label');
+  if (label && (label as HTMLLabelElement).control === element) return { x, y };
+  for (let node: Node | null = hit; node; node = node instanceof ShadowRoot ? node.host : (node as Element).assignedSlot ?? node.parentNode) if (node === element) return { x, y };
+  return null;
+};
+
+/** In the page: where the middle of a frame is, if nothing covers that point of it. */
+const framePoint = (frame: Element, args: { x: number; y: number }) => {
+  const box = frame.getBoundingClientRect();
+  const x = box.left + (frame as HTMLElement).clientLeft + args.x; const y = box.top + (frame as HTMLElement).clientTop + args.y;
+  let hit = document.elementFromPoint(x, y);
+  for (let depth = 0; hit?.shadowRoot && hit !== frame && depth < 24; depth++) {
+    const inner: Element | null = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return hit === frame ? { x, y } : null;
+};
+
+/** Where to press an element so that nothing else is pressed, in every frame
+ * from its own up to the page. Nothing when it is covered or gone. */
+async function findPressPoint(element: ElementHandle<Element>, expectedOrigin: string): Promise<{ x: number; y: number } | null> {
+  try {
+    await element.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
+    let frame = await element.ownerFrame();
+    if (!frame || originOf(frame.url()) !== expectedOrigin) return null;
+    let point: { x: number; y: number } | null = await element.evaluate(pressPoint, { origin: expectedOrigin });
+    while (point && frame?.parentFrame()) {
+      const holder = await frame.frameElement();
+      try { point = await holder.evaluate(framePoint, point); } finally { await holder.dispose(); }
+      frame = frame.parentFrame();
+    }
+    return point;
+  } catch { return null; }
+}
+
+/** Whether the keyboard types into this element, on that site, now. */
+async function keyboardOn(element: ElementHandle<Element>, expectedOrigin: string, secret: boolean): Promise<boolean> {
+  try {
+    const frame = await element.ownerFrame();
+    if (!frame || originOf(frame.url()) !== expectedOrigin || !isSignInPage(frame.url())) return false;
+    return await element.evaluate(holdsFocus, { origin: expectedOrigin, secret });
+  } catch { return false; } // The page or the element went away.
+}
+
+/** Human-like typing cadence with slight jitter, bounded so even long secrets finish quickly.
+ * `holds` is asked before every character: a page can leave for another site,
+ * or move the focus into another site's frame, while a value is being typed. */
+export async function humanTypeCdp(page: Page, value: string, holds: () => Promise<boolean>): Promise<boolean> {
   const chars = [...value];
   // Cap total typing time near ~450ms for very long passwords while keeping per-key jitter.
   const maxPerChar = chars.length > 0 ? Math.min(28, Math.max(4, Math.floor(450 / chars.length))) : 15;
   const minPerChar = Math.max(2, Math.floor(maxPerChar * 0.45));
   for (const char of chars) {
     if (char === '\n' || char === '\r') continue;
+    if (!await holds()) return false;
     if ([...char].length === 1 && char.codePointAt(0)! >= 0x20 && char.codePointAt(0)! <= 0x7e) {
       await page.keyboard.type(char);
     } else {
@@ -336,6 +424,7 @@ export async function humanTypeCdp(page: Page, value: string): Promise<void> {
     const jitter = minPerChar + Math.floor(Math.random() * Math.max(1, maxPerChar - minPerChar + 1));
     await sleep(jitter);
   }
+  return holds();
 }
 
 interface ScanResult {
@@ -422,7 +511,16 @@ export interface LoginFormController {
   inspect(): Promise<FormState>;
   submit(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
   clickSso(provider: SsoProvider, expectedOrigin?: string): Promise<{ ok: boolean; message?: string; state: FormState }>;
+  fill(value: string, secret: boolean, expectedOrigin: string): Promise<{ ok: boolean; message?: string }>;
 }
+
+const stoppedTyping = 'The page moved the cursor or changed while typing, so typing stopped. Check the live browser before trying again.';
+/** The focused element of the page itself. A frame that has the focus is answered as that frame. */
+const focusedElementSource = String.raw`(() => {
+  let element = document.activeElement;
+  for (let depth = 0; element && element.shadowRoot && element.shadowRoot.activeElement && depth < 24; depth++) element = element.shadowRoot.activeElement;
+  return element;
+})()`;
 
 /**
  * Tracks login form stages (including Google, GitHub, and Apple SSO buttons) and
@@ -446,6 +544,8 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     const url = scan?.url ?? fallbackUrl;
     const origin = scan?.origin ?? originOf(fallbackUrl);
     if (!scan || !origin) return { stage: 'browser', origin, fields: [] };
+    // A provider's other pages, such as one that lets a device in, are the owner's to look at.
+    if (!isSignInPage(url)) return { stage: 'browser', origin, fields: [] };
     const { fields, providers, challenge } = scan.detected;
     const providerList: FormSsoOption[] | undefined = providers.length
       ? providers.map(({ provider, label }) => ({ provider, label }))
@@ -453,7 +553,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
 
     if (fields.some(f => f.kind === 'otp')) {
       sawLoginForm = true;
-      const otpFields = fields.filter(f => f.kind === 'otp').map(({ kind, label, required }) => ({ kind, label, ...(required ? { required } : {}) }));
+      const otpFields = fields.filter(f => f.kind === 'otp').map(({ kind, label, required }) => ({ kind, label: plainLabel(kind, label), ...(required ? { required } : {}) }));
       return { stage: 'otp', origin, fields: otpFields, hint: 'Enter the verification code sent to you.', canSubmit: true };
     }
     if (fields.length > 0 || (providerList && providerList.length > 0)) {
@@ -461,7 +561,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       return {
         stage: 'credentials',
         origin,
-        fields: fields.map(({ kind, label, required }) => ({ kind, label, ...(required ? { required } : {}) })),
+        fields: fields.map(({ kind, label, required }) => ({ kind, label: plainLabel(kind, label), ...(required ? { required } : {}) })),
         ...(providerList ? { providers: providerList } : {}),
         canSubmit: fields.length > 0,
       };
@@ -513,20 +613,11 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     }
   }
 
-  async function clickElement(page: Page, element: ElementHandle<Element>): Promise<boolean> {
-    try {
-      const box = await element.boundingBox().catch(() => null);
-      if (box && box.width > 0 && box.height > 0) {
-        const jitterX = (Math.random() - 0.5) * Math.min(8, box.width * 0.2);
-        const jitterY = (Math.random() - 0.5) * Math.min(4, box.height * 0.2);
-        await page.mouse.click(box.x + box.width / 2 + jitterX, box.y + box.height / 2 + jitterY);
-        return true;
-      }
-      await element.click({ timeout: 2500 });
-      return true;
-    } catch {
-      return false;
-    }
+  /** Presses an element only where the press would reach it and nothing over it. */
+  async function clickElement(page: Page, element: ElementHandle<Element>, expectedOrigin: string): Promise<boolean> {
+    const point = await findPressPoint(element, expectedOrigin);
+    if (!point) return false;
+    try { await page.mouse.click(point.x, point.y); return true; } catch { return false; }
   }
 
   async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, expectedOrigin: string): Promise<boolean> {
@@ -534,37 +625,29 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       // An earlier field on this form may have taken the page or frame elsewhere.
       const frameOrigin = originOf((await element.ownerFrame().catch(() => null))?.url() ?? page.url());
       if (frameOrigin !== expectedOrigin) return false;
-      // Verify password values ONLY land in an actual type="password" input.
-      if (isPassword) {
-        const valid = await element.evaluate(el => el instanceof HTMLInputElement && el.type === 'password' && !el.disabled && !el.readOnly).catch(() => false);
-        if (!valid) return false;
-      }
-      const box = await element.boundingBox().catch(() => null);
-      if (box && box.width > 0 && box.height > 0) {
-        const jitterX = (Math.random() - 0.5) * Math.min(8, box.width * 0.2);
-        const jitterY = (Math.random() - 0.5) * Math.min(4, box.height * 0.2);
-        await page.mouse.click(box.x + box.width / 2 + jitterX, box.y + box.height / 2 + jitterY);
-      } else {
+      // A covered box is not pressed: whatever is over it would take the press
+      // and the keys. It is given the focus itself.
+      if (!await clickElement(page, element, expectedOrigin)) await element.focus();
+      const holds = () => keyboardOn(element, expectedOrigin, isPassword);
+      if (!await holds()) {
         await element.focus();
+        if (!await holds()) return false;
       }
       await page.keyboard.press('ControlOrMeta+A');
+      if (!await holds()) return false;
       await page.keyboard.press('Backspace');
-      await humanTypeCdp(page, value);
-      return true;
+      return await humanTypeCdp(page, value, holds);
     } catch {
       return false;
     }
   }
 
-  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null): Promise<void> {
-    if (submitEl) {
-      const box = await submitEl.boundingBox().catch(() => null);
-      if (box && box.width > 0 && box.height > 0) {
-        await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-        return;
-      }
-    }
+  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null, last: ElementHandle<Element>, expectedOrigin: string, secret: boolean): Promise<boolean> {
+    if (submitEl && await clickElement(page, submitEl, expectedOrigin)) return true;
+    // Covered, or no button: Enter, where the value was typed.
+    if (!await keyboardOn(last, expectedOrigin, secret)) return false;
     await page.keyboard.press('Enter');
+    return true;
   }
 
   async function waitForTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
@@ -626,7 +709,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     return inspect();
   }
 
-  async function fillStep(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ filledKinds: Set<FormFieldKind>; submitted: boolean; mismatch?: boolean; state?: FormState }> {
+  async function fillStep(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ filledKinds: Set<FormFieldKind>; submitted: boolean; mismatch?: boolean; stopped?: boolean; state?: FormState }> {
     const { page, scan } = await scanActive();
     if (!scan || page.isClosed()) return { filledKinds: new Set(), submitted: false };
     try {
@@ -643,23 +726,26 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         return undefined;
       };
 
+      if (!isSignInPage(scan.url)) return { filledKinds: new Set(), submitted: false, stopped: true, state: toFormState(scan, page.url()) };
+      let last: { element: ElementHandle<Element>; secret: boolean } | undefined;
       for (const field of scan.detected.fields) {
         const candidate = valueFor(field.kind);
         if (!candidate) continue;
         const el = scan.elements[field.index];
         if (!el) continue;
-        const ok = await clickAndType(page, el, candidate.value, field.kind === 'password', scan.origin);
-        if (ok) {
-          filledKinds.add(field.kind);
-          filledKinds.add(candidate.kind);
-        }
+        const secret = field.kind === 'password';
+        // Typing that had to stop is never carried on in the next field.
+        if (!await clickAndType(page, el, candidate.value, secret, scan.origin)) return { filledKinds, submitted: false, stopped: true };
+        last = { element: el, secret };
+        filledKinds.add(field.kind);
+        filledKinds.add(candidate.kind);
       }
 
-      if (filledKinds.size === 0) return { filledKinds, submitted: false, state: toFormState(scan, page.url()) };
+      if (!last) return { filledKinds, submitted: false, state: toFormState(scan, page.url()) };
       const previousUrl = page.url();
       const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
       submittedOnce = true;
-      await triggerSubmit(page, scan.submitEl).catch(() => {});
+      if (!await triggerSubmit(page, scan.submitEl, last.element, scan.origin, last.secret).catch(() => false)) return { filledKinds, submitted: false, stopped: true };
       const nextState = await waitForTransition(page, previousUrl, previousKinds, 3500);
       return { filledKinds, submitted: true, state: nextState };
     } finally {
@@ -672,6 +758,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     if (first.mismatch) {
       return { ok: false, message: 'The website address changed before filling. Check the address and try again.', state: first.state ?? await inspect() };
     }
+    if (first.stopped) return { ok: false, message: stoppedTyping, state: first.state ?? await inspect() };
     if (!first.submitted) {
       const state = first.state ?? await inspect();
       return { ok: false, message: 'No matching field was ready on this page. Switch to the live browser to continue.', state };
@@ -688,6 +775,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         if (second.mismatch) {
           return { ok: false, message: 'The website address changed before entering your password. Check the live browser.', state: second.state ?? await inspect() };
         }
+        if (second.stopped) return { ok: false, message: stoppedTyping, state: second.state ?? await inspect() };
         return { ok: second.submitted, state: second.state ?? await inspect() };
       }
     }
@@ -711,11 +799,11 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       }
       const previousUrl = page.url();
       const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
-      submittedOnce = true;
-      const clicked = await clickElement(page, el);
+      const clicked = await clickElement(page, el, scan.origin);
       if (!clicked) {
-        return { ok: false, message: 'Could not tap that sign-in button. Switch to the live browser to continue.', state: toFormState(scan, page.url()) };
+        return { ok: false, message: 'That sign-in button could not be reached. Something on the page may cover it. Use the live browser to continue.', state: toFormState(scan, page.url()) };
       }
+      submittedOnce = true;
       const nextState = await waitForSsoTransition(page, previousUrl, previousKinds, 7500);
       if (nextState.origin && initialOrigin && nextState.origin !== initialOrigin) {
         ssoTargetOrigin = nextState.origin;
@@ -727,5 +815,23 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     }
   }
 
-  return { inspect, submit, clickSso };
+  /** Types a saved login's value into the field the owner put the focus in. */
+  async function fill(value: string, secret: boolean, expectedOrigin: string): Promise<{ ok: boolean; message?: string }> {
+    const page = activePage();
+    const refused = (message: string) => ({ ok: false, message });
+    if (page.isClosed()) return refused('The browser page is not ready.');
+    if (originOf(page.url()) !== expectedOrigin) return refused('The website address changed, so nothing was typed. Check the address and try again.');
+    const handle = await page.mainFrame().evaluateHandle(focusedElementSource).catch(() => null);
+    const element = handle?.asElement() as ElementHandle<Element> | null | undefined;
+    try {
+      if (!element || !await keyboardOn(element, expectedOrigin, secret)) return refused(secret ? 'The focus is not in a password field of this site, so nothing was typed. Tap the password field and try again.' : 'The focus is not in a field of this site, so nothing was typed. Tap the field and try again.');
+      const holds = () => keyboardOn(element, expectedOrigin, secret);
+      await page.keyboard.press('ControlOrMeta+A');
+      if (!await holds()) return refused(stoppedTyping);
+      await page.keyboard.press('Backspace');
+      return await humanTypeCdp(page, value, holds) ? { ok: true } : refused(stoppedTyping);
+    } finally { await handle?.dispose(); }
+  }
+
+  return { inspect, submit, clickSso, fill };
 }

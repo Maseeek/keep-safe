@@ -137,7 +137,7 @@ function RequestCard({
       <span className="request-card-body">
         <span className="request-card-top">
           <strong>{request.agent}</strong>
-          <span className="request-site">{domain(request.origin)}</span>
+          <span className="request-site"><bdi dir="ltr">{domain(request.origin)}</bdi></span>
         </span>
         <span className="request-card-title">{request.title}</span>
         <span className="request-card-bottom">

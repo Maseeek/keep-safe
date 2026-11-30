@@ -8,7 +8,7 @@ import { findDesktopTools } from '../src/desktop';
 import { createProfile, launchSignInChrome, removeProfile } from '../src/chrome';
 import { keysymFor, xauthority } from '../src/x11';
 import { openBrowser } from '../src/browser';
-import { findAccessibilityTools, focusFrom, ssoFromName } from '../src/atspi';
+import { asksForCode, findAccessibilityTools, focusFrom, ssoFromBareName, ssoFromName } from '../src/atspi';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close().catch(() => {}); });
@@ -87,6 +87,20 @@ describe('desktop sign-in', () => {
     expect(ssoFromName('Continue with Google', 'https://accounts.google.com')).toBeUndefined();
     expect(ssoFromName('Continue with Google', 'https://github.com')).toBe('google');
     for (const name of ['', 'GitHub', 'Contact GitHub Support', 'Continue with GitHub docs', 'Continue with SSO', 'Google Privacy Policy', 'Continue with Googles', 'x'.repeat(90)]) expect(ssoFromName(name, site)).toBeUndefined();
+  });
+
+  it('knows a button that holds only a provider\'s name and logo', () => {
+    const site = 'https://dashboard.example.com';
+    for (const name of ['GitHub', 'GitHub GitHub', 'GitHub logo GitHub', ' github\nicon ']) expect(ssoFromBareName(name, site)).toBe('github');
+    expect(ssoFromBareName('Google', site)).toBe('google');
+    expect(ssoFromBareName('Apple ID', site)).toBe('apple');
+    expect(ssoFromBareName('GitHub', 'https://github.com')).toBeUndefined();
+    for (const name of ['', 'GitLab', 'SSO', 'GitHub Actions', 'GitHub Google', 'GitHub GitHub GitHub', 'Star on GitHub', 'Google Cloud', 'Googles', 'Applesauce']) expect(ssoFromBareName(name, site)).toBeUndefined();
+  });
+
+  it('tells a verification code box from a username box by its label and id', () => {
+    for (const [name, id] of [['Authentication code', 'app_totp'], ['Device Verification Code', 'otp'], ['XXXXXX', 'app_otp'], ['One-time passcode', ''], ['Enter the 6-digit code', '']]) expect(asksForCode(name, id)).toBe(true);
+    for (const [name, id] of [['Username or email address', 'login_field'], ['Email', 'auth-email'], ['Postal code', 'zip'], ['Promo code', 'promo'], ['Phone or email', 'potpie'], ['', '']]) expect(asksForCode(name, id)).toBe(false);
   });
 
   it('types any character and writes a display cookie only it can use', () => {

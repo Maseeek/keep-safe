@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -13,9 +13,11 @@ import {
   LoaderCircle,
   LockKeyhole,
   ShieldCheck,
+  TriangleAlert,
 } from "lucide-react";
 import type { FormState, FormSubmitValue, SsoProvider } from "../../../packages/shared/src/protocol";
 import { ProviderIcon } from "./SavedLogins";
+import { doubtText, siteDoubt } from "./lookalike";
 import {
   browserAuthenticator,
   canonicalSaveOrigin,
@@ -25,9 +27,11 @@ import {
   loginOrigin,
   loginsFor,
   originMatchesLogin,
+  protectedOrigin,
   providerForOrigin,
   providerLogins,
   readLogin,
+  savedOrigins,
   saveLogin,
   SSO_PROVIDERS,
   unlockVault,
@@ -87,10 +91,19 @@ export function LoginFormCard({
   const requestedOrigin = loginOrigin(requestUrl);
   const otherSite = !!expectedOrigin && !!requestedOrigin && expectedOrigin !== requestedOrigin;
   const ownProvider = providerForOrigin(origin);
+  // A site made to look like one the owner knows gets no boxes and no buttons
+  // until they have read its real name and chosen it.
+  const doubt = useMemo(() => siteDoubt(origin, savedOrigins()), [origin]);
+  const [acceptedSite, setAcceptedSite] = useState("");
+  const doubted = !!doubt && acceptedSite !== origin;
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const otpRef = useRef<HTMLInputElement>(null);
+  const submitRef = useRef<HTMLButtonElement>(null);
+  /** The site now, for work that waited on a passkey while the page moved on. */
+  const originNow = useRef(origin);
+  originNow.current = origin;
 
   const [showPassword, setShowPassword] = useState(false);
   const [saveToVault, setSaveToVault] = useState(false);
@@ -98,10 +111,12 @@ export function LoginFormCard({
   const [copiedSite, setCopiedSite] = useState(false);
   // An error belongs to the page it is about. A refused sign-in reports the
   // page it found, so its reason shows there and goes when that page does.
-  const [problem, setProblem] = useState<{ text: string; page: string } | null>(null);
+  // It shows by the button that caused it, so a saved login's is not below the form.
+  const [problem, setProblem] = useState<{ text: string; page: string; saved: boolean } | null>(null);
   const pageOf = (state: FormState) => `${state.origin || loginOrigin(requestUrl) || ""} ${state.stage}`;
   const error = problem?.page === pageOf(formState) ? problem.text : "";
-  const setError = (text: string, state = formState) => setProblem(text ? { text, page: pageOf(state) } : null);
+  const setError = (text: string, state = formState) => setProblem(text ? { text, page: pageOf(state), saved: false } : null);
+  const setSavedError = (text: string, state = formState) => setProblem(text ? { text, page: pageOf(state), saved: true } : null);
   const [notice, setNotice] = useState("");
 
   const [support, setSupport] = useState<"yes" | "no" | "maybe" | null>(null);
@@ -109,6 +124,8 @@ export function LoginFormCard({
   const [unlocked, setUnlocked] = useState<UnlockedVault | null>(null);
   const [names, setNames] = useState<Record<string, string>>({});
   const [vaultBusy, setVaultBusy] = useState(false);
+  /** The site whose saved login is in the boxes. It goes to no other. */
+  const [filledFor, setFilledFor] = useState<string | null>(null);
   const [ssoBusy, setSsoBusy] = useState<SsoProvider | null>(null);
   const [ssoDismissed, setSsoDismissed] = useState(false);
   const [ssoPicker, setSsoPicker] = useState<{ provider: SsoProvider; entries: VaultEntrySummary[]; names: Record<string, string> } | null>(null);
@@ -120,6 +137,7 @@ export function LoginFormCard({
     if (passwordRef.current) passwordRef.current.value = "";
     if (otpRef.current) otpRef.current.value = "";
     setShowPassword(false);
+    setFilledFor(null);
   }, []);
 
   useEffect(() => {
@@ -153,8 +171,17 @@ export function LoginFormCard({
   }, [unlocked]);
 
   useEffect(() => {
+    if (!filledFor) return;
+    // Here, so the notice above the button is already on the page.
+    submitRef.current?.scrollIntoView({ block: "nearest" });
+    const timer = setTimeout(() => { clearInputs(); setNotice(""); }, unlockedForMs);
+    return () => clearTimeout(timer);
+  }, [filledFor, clearInputs]);
+
+  useEffect(() => {
     const clearOnHide = () => {
       clearInputs();
+      setNotice("");
       setUnlocked(null);
       setNames({});
       setSsoPicker(null);
@@ -193,8 +220,10 @@ export function LoginFormCard({
     }
   };
 
-  const runVaultSignIn = async (entryId?: string) => {
-    if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
+  /** Opens a saved login of this site with the passkey, and signs in with it
+   * or only fills the boxes for the owner to check and send. */
+  const openSavedLogin = async (then: "sign-in" | "fill", entryId?: string) => {
+    if (doubted || busy || vaultBusy || ssoBusy || disabled || waiting) return;
     setVaultBusy(true);
     setError("");
     setNotice("");
@@ -211,21 +240,31 @@ export function LoginFormCard({
       const chosen = entryId ?? matching[0].id;
       const login = await readLogin(vault, chosen);
       if (!originMatchesLogin(login.origin, origin)) throw new VaultError("This login belongs to another website.", "damaged");
+      if (then === "fill") {
+        // The page may have moved on while the passkey was asked for.
+        if (originNow.current !== origin) throw new VaultError("The page changed, so nothing was filled. Check the address and try again.", "damaged");
+        if (!passwordRef.current) return;
+        if (usernameRef.current) usernameRef.current.value = login.username;
+        passwordRef.current.value = login.password;
+        setFilledFor(origin);
+        setNotice("Filled from your saved login. Check it, then tap Sign in.");
+        return;
+      }
       const values: FormSubmitValue[] = [];
-      if (login.username) values.push({ kind: "email", value: login.username });
+      if (login.username) values.push({ kind: login.username.includes("@") ? "email" : "username", value: login.username });
       if (login.password) values.push({ kind: "password", value: login.password });
       if (values.length === 0) throw new VaultError("This saved login has no values.", "damaged");
       const result = await onSubmit(values, expectedOrigin);
-      if (live.current && !result.ok && result.message) setError(result.message, result.state);
+      if (live.current && !result.ok && result.message) setSavedError(result.message, result.state);
     } catch (reason) {
-      if (live.current) setError(reason instanceof VaultError ? reason.message : "Could not unlock saved login.");
+      if (live.current) setSavedError(reason instanceof VaultError ? reason.message : "Could not unlock saved login.");
     } finally {
       if (live.current) setVaultBusy(false);
     }
   };
 
   const runSsoSignIn = async (provider: SsoProvider, entryId?: string) => {
-    if (busy || vaultBusy || ssoBusy || disabled || !onSso || !expectedOrigin) return;
+    if (doubted || busy || vaultBusy || ssoBusy || disabled || !onSso || !expectedOrigin) return;
     const meta = SSO_PROVIDERS[provider];
     setSsoBusy(provider);
     setError("");
@@ -239,6 +278,9 @@ export function LoginFormCard({
         for (const item of matching) loaded[item.id] = (await readLogin(vault, item.id).catch(() => null))?.username ?? "";
         if (live.current) {
           setUnlocked(vault);
+          const own: Record<string, string> = {};
+          for (const item of loginsFor(origin || null)) own[item.id] = (await readLogin(vault, item.id).catch(() => null))?.username ?? "";
+          setNames(own);
           setSsoPicker({ provider, entries: matching, names: loaded });
         }
         return;
@@ -257,7 +299,7 @@ export function LoginFormCard({
       const clickResult = await onSso(provider, expectedOrigin);
       if (!clickResult.ok || !clickResult.state) {
         if (live.current) {
-          setError(clickResult.message || `Could not open ${meta.name} sign-in. Switch to the live browser to continue.`, clickResult.state);
+          setSavedError(clickResult.message || `Could not open ${meta.name} sign-in. Switch to the live browser to continue.`, clickResult.state);
         }
         return;
       }
@@ -272,18 +314,18 @@ export function LoginFormCard({
       if (!isProviderOrigin(provider, next.origin)) {
         if (live.current) {
           const actual = next.origin ? hostOf(next.origin) : "another website";
-          setError(`This page moved to ${actual} instead of ${meta.name}. Your saved ${meta.name} login was not sent.`, next);
+          setSavedError(`This page moved to ${actual} instead of ${meta.name}. Your saved ${meta.name} login was not sent.`, next);
         }
         return;
       }
 
       const submitResult = await onSubmit(values, next.origin);
       if (live.current && !submitResult.ok && submitResult.message) {
-        setError(submitResult.message, submitResult.state);
+        setSavedError(submitResult.message, submitResult.state);
       }
     } catch (reason) {
       if (live.current) {
-        setError(reason instanceof VaultError ? reason.message : `Could not sign in with saved ${meta.name}.`);
+        setSavedError(reason instanceof VaultError ? reason.message : `Could not sign in with saved ${meta.name}.`);
       }
     } finally {
       if (live.current) setSsoBusy(null);
@@ -298,7 +340,7 @@ export function LoginFormCard({
     setNotice("");
     try {
       const result = await onSso(provider, expectedOrigin);
-      if (live.current && !result.ok) setError(result.message || `Could not open ${SSO_PROVIDERS[provider].name} sign-in. Switch to the live browser to continue.`, result.state);
+      if (live.current && !result.ok) setSavedError(result.message || `Could not open ${SSO_PROVIDERS[provider].name} sign-in. Switch to the live browser to continue.`, result.state);
     } finally {
       if (live.current) setSsoBusy(null);
     }
@@ -307,6 +349,11 @@ export function LoginFormCard({
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();
     if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
+    if (filledFor && filledFor !== expectedOrigin) {
+      clearInputs();
+      setError("The page changed, so your saved login was not sent. Check the address and try again.");
+      return;
+    }
     const username = usernameRef.current?.value.trim() ?? "";
     const password = passwordRef.current?.value ?? "";
     const values: FormSubmitValue[] = [];
@@ -319,7 +366,7 @@ export function LoginFormCard({
     setError("");
     setNotice("");
     clearInputs();
-    if (saveToVault && origin && password && support !== "no") {
+    if (saveToVault && !doubt && origin && password && support !== "no") {
       try {
         const vault = unlocked ?? (hasVault() ? await unlockVault(authenticator) : await createVault(authenticator));
         await saveLogin(vault, canonicalSaveOrigin(origin), { username, password });
@@ -345,9 +392,9 @@ export function LoginFormCard({
   };
 
   const hasFields = formState.fields.length > 0;
-  const wantsEmail = formState.fields.some(field => field.kind === "email") || !formState.fields.some(field => field.kind === "username");
+  const wantsEmail = formState.fields.some(field => field.kind === "email");
   const passwordOnlyStep = formState.fields.length === 1 && formState.fields[0].kind === "password";
-  const userLabel = formState.fields.find(field => field.kind === "email" || field.kind === "username")?.label || (wantsEmail ? "Email" : "Username or email");
+  const userLabel = formState.fields.find(field => field.kind === "email" || field.kind === "username")?.label || "Username or email";
   const passLabel = formState.fields.find(field => field.kind === "password")?.label || "Password";
   const otpLabel = formState.fields.find(field => field.kind === "otp")?.label || "Verification code";
 
@@ -364,6 +411,9 @@ export function LoginFormCard({
   const otherSso = !onSso ? [] : (formState.providers ?? []).filter(option =>
     !isProviderOrigin(option.provider, origin) && !matchedSso.some(item => item.provider === option.provider));
   const working = busy || vaultBusy || ssoBusy !== null;
+  /** A login saved for the very site on screen comes before signing in through another one. */
+  const ownSaved = support !== "no" && entries.length > 0 && hasFields;
+  const ownName = ownProvider ? SSO_PROVIDERS[ownProvider].name : "";
 
   if (formState.stage === "signed-in") {
     return (
@@ -371,6 +421,7 @@ export function LoginFormCard({
         <div className="state-emblem guided-success-emblem"><CheckCheck size={28} aria-hidden="true" /></div>
         <h3>Looks like you’re signed in</h3>
         <p>{formState.hint || "You can check the live browser first, or hand control back to your agent."}</p>
+        {otherSite ? <p>The browser is now on <strong>{siteHost}</strong>.</p> : null}
         {canKeepSignedIn ? (
           <div className="keep-signed-in-picker" role="group" aria-label="Keep signed in on this computer">
             <span>Keep signed in on computer:</span>
@@ -391,13 +442,37 @@ export function LoginFormCard({
     );
   }
 
+  if (doubt && doubted) {
+    const { title, text } = doubtText(doubt);
+    return (
+      <div className="guided-card">
+        <div className="guided-doubt" role="alert">
+          <TriangleAlert size={24} aria-hidden="true" />
+          <h3>{title}</h3>
+          <p>{text}</p>
+          <p>Your agent asked for <strong>{hostOf(requestedOrigin ?? requestUrl)}</strong>. If you did not expect this website, end the session.</p>
+        </div>
+        <button type="button" className="button button-light" onClick={() => setAcceptedSite(origin)}>I know this website, show the form</button>
+        <button type="button" className="button button-quiet guided-switch-link" onClick={onOpenBrowser}>
+          <Globe size={15} aria-hidden="true" /> Look at it in the live browser
+        </button>
+      </div>
+    );
+  }
+
+  /** Where this page stands to the one the agent asked for. */
+  const siteNote = !otherSite ? null : ownProvider
+    ? <p className="guided-note-site">This is <strong>{SSO_PROVIDERS[ownProvider].name}’s own sign-in page</strong>. Your agent asked for <strong>{hostOf(requestedOrigin ?? "")}</strong>, so continue only if you chose to sign in there with {SSO_PROVIDERS[ownProvider].name}.</p>
+    : <p className="guided-warn" role="alert">Your agent asked for <strong>{requestedOrigin}</strong>, but this page is <strong>{expectedOrigin}</strong>. {formState.stage === "otp" ? "Enter a code only if you expect that." : "Sign in only if you expect that."}</p>;
+
   if (formState.stage === "otp") {
     return (
       <div className="guided-card">
         <div className="guided-card-head">
           <span className="guided-site-pill"><ShieldCheck size={14} aria-hidden="true" /> {siteHost}</span>
           <h3>Two-factor verification</h3>
-          <p>{formState.hint || "Enter the code from your SMS, email, or authenticator app."}</p>
+          {siteNote}
+          <p>Enter a code you asked for on <strong>{siteHost}</strong>, from your SMS, email or authenticator app. Never one that somebody sent you or told you to enter.</p>
         </div>
         <form className="guided-login-form" method="post" action="#verify" autoComplete="on" onFocus={onFocusForm} onBlur={onBlurForm} onSubmit={event => { void submitOtp(event); }}>
           <label htmlFor="guided-otp">{otpLabel}</label>
@@ -445,15 +520,48 @@ export function LoginFormCard({
         <h3>Sign in to {siteHost}</h3>
         {waiting ? (
           <p role="status">{formState.hint || "Waiting for the website to load."}</p>
-        ) : otherSite ? (
-          <p className="guided-warn" role="alert">Your agent asked for <strong>{requestedOrigin}</strong>, but this page is <strong>{expectedOrigin}</strong>. Sign in only if you expect that.</p>
-        ) : (
+        ) : siteNote ? siteNote : (
           <p>Typed directly into the browser on your computer. Your agent never sees your password.</p>
         )}
       </div>
 
+      {error && problem?.saved ? <p className="guided-error" role="alert">{error}</p> : null}
+
+      {ownSaved ? (
+        <div className="guided-vault-box" role="region" aria-label="Saved on this phone for this site">
+          <strong>{entries.length === 1 ? "Login" : `${entries.length} logins`} saved on this phone for {siteHost}</strong>
+          {!unlocked || entries.length === 1 ? (
+            <>
+              <button type="button" className="button button-accent button-large" disabled={working || disabled || waiting} onClick={() => { void openSavedLogin("sign-in"); }}>
+                {vaultBusy || busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : ownProvider ? <ProviderIcon provider={ownProvider} size={17} /> : <Fingerprint size={18} aria-hidden="true" />}
+                {entries.length > 1 ? `Choose saved ${ownName || "login"} (${entries.length})` : ownProvider ? `Sign in with saved ${ownName}` : "Unlock with passkey & sign in"}
+              </button>
+              {entries.length === 1 ? (
+                <button type="button" className="button button-light" disabled={working || disabled || waiting} onClick={() => { void openSavedLogin("fill"); }}>
+                  <KeyRound size={15} aria-hidden="true" /> Only fill the boxes below
+                </button>
+              ) : null}
+            </>
+          ) : (
+            <ul className="saved-login-list">
+              {entries.map(entry => (
+                <li key={entry.id}>
+                  <span>{names[entry.id] || siteHost}</span>
+                  <button type="button" className="button button-light button-small" aria-label={`Fill the boxes with ${names[entry.id] || siteHost}`} disabled={working || disabled || waiting} onClick={() => { void openSavedLogin("fill", entry.id); }}>
+                    Fill
+                  </button>
+                  <button type="button" className="button button-accent button-small" aria-label={`Sign in with ${names[entry.id] || siteHost}`} disabled={working || disabled || waiting} onClick={() => { void openSavedLogin("sign-in", entry.id); }}>
+                    <KeyRound size={14} aria-hidden="true" /> Sign in
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      ) : null}
+
       {matchedSso.length > 0 ? (
-        <div className="guided-sso-prompt" role="region" aria-label="Saved sign-in option detected on this page">
+        <div className={ownSaved ? "guided-sso-prompt is-secondary" : "guided-sso-prompt"} role="region" aria-label="Saved sign-in option detected on this page">
           <div className="guided-sso-head">
             <div>
               <strong>
@@ -496,7 +604,7 @@ export function LoginFormCard({
                 <button
                   key={item.provider}
                   type="button"
-                  className="button button-accent button-large guided-sso-button"
+                  className={`button button-large guided-sso-button ${ownSaved ? "button-light" : "button-accent"}`}
                   disabled={working || disabled || !expectedOrigin}
                   onClick={() => { void runSsoSignIn(item.provider); }}
                 >
@@ -527,28 +635,6 @@ export function LoginFormCard({
         </div>
       ) : null}
 
-      {support !== "no" && entries.length > 0 && hasFields ? (
-        <div className="guided-vault-box">
-          {!unlocked ? (
-            <button type="button" className="button button-accent button-large" disabled={working || disabled || waiting} onClick={() => { void runVaultSignIn(); }}>
-              {vaultBusy || busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <Fingerprint size={18} aria-hidden="true" />}
-              {entries.length === 1 ? "Unlock with passkey & sign in" : `Unlock ${entries.length} saved logins`}
-            </button>
-          ) : (
-            <ul className="saved-login-list">
-              {entries.map(entry => (
-                <li key={entry.id}>
-                  <span>{names[entry.id] || siteHost}</span>
-                  <button type="button" className="button button-accent button-small" disabled={working || disabled || waiting} onClick={() => { void runVaultSignIn(entry.id); }}>
-                    <KeyRound size={14} aria-hidden="true" /> Sign in
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : null}
-
       {hasFields ? (
         <>
           <div className="guided-pm-bar">
@@ -567,17 +653,20 @@ export function LoginFormCard({
             method="post"
             action="#sign-in"
             autoComplete="on"
+            noValidate
             onFocus={onFocusForm}
             onBlur={onBlurForm}
             onSubmit={event => { void submitCredentials(event); }}
           >
             <div className={passwordOnlyStep ? "guided-field is-secondary" : "guided-field"}>
               <label htmlFor="guided-username">{passwordOnlyStep ? `${userLabel} (optional)` : userLabel}</label>
+              {/* Always text: whether a username is an email address is for the website
+                  to say, and an email box would refuse one that is not. */}
               <input
                 ref={usernameRef}
                 id="guided-username"
                 name="username"
-                type={wantsEmail ? "email" : "text"}
+                type="text"
                 inputMode={wantsEmail ? "email" : "text"}
                 autoComplete="username"
                 autoCapitalize="none"
@@ -623,7 +712,7 @@ export function LoginFormCard({
               </div>
             </div>
 
-            {support !== "no" && entries.length === 0 && expectedOrigin ? (
+            {support !== "no" && entries.length === 0 && expectedOrigin && !doubt && protectedOrigin(origin) ? (
               <label className="checkbox-label guided-save-check">
                 <input type="checkbox" checked={saveToVault} onChange={event => setSaveToVault(event.target.checked)} disabled={working || disabled || waiting} />
                 {ownProvider
@@ -632,10 +721,10 @@ export function LoginFormCard({
               </label>
             ) : null}
 
-            {error ? <p className="guided-error" role="alert">{error}</p> : null}
+            {error && !problem?.saved ? <p className="guided-error" role="alert">{error}</p> : null}
             {notice ? <p className="guided-note" role="status">{notice}</p> : null}
 
-            <button type="submit" className="button button-dark button-large" disabled={working || disabled || waiting}>
+            <button ref={submitRef} type="submit" className="button button-dark button-large" disabled={working || disabled || waiting}>
               {busy ? <LoaderCircle size={17} className="spin" aria-hidden="true" /> : <LockKeyhole size={16} aria-hidden="true" />}
               {busy ? "Signing in…" : waiting ? "Waiting for the website…" : "Sign in"}
             </button>
@@ -643,7 +732,7 @@ export function LoginFormCard({
         </>
       ) : (
         <>
-          {error ? <p className="guided-error" role="alert">{error}</p> : null}
+          {error && !problem?.saved ? <p className="guided-error" role="alert">{error}</p> : null}
           {notice ? <p className="guided-note" role="status">{notice}</p> : null}
         </>
       )}

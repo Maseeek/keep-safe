@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
   ArrowDown,
@@ -38,8 +38,9 @@ import { ControlNavigator } from "./ControlNavigator";
 import { RemoteSurface } from "./RemoteSurface";
 import { LiveKeyboard, type LiveKeyboardHandle } from "./LiveKeyboard";
 import { LoginFormCard } from "./LoginFormCard";
+import { doubtText, siteDoubt } from "./lookalike";
 import { SavedLogins } from "./SavedLogins";
-import { isProviderOrigin, loginOrigin } from "./vault";
+import { isProviderOrigin, loginOrigin, savedOrigins } from "./vault";
 
 export function AgentMark({
   name,
@@ -170,9 +171,15 @@ export function BrowserPanel({
   // A Chrome window streamed whole shows its own address bar, which is the
   // only reliable place to read the address. Nothing here would be current.
   const addressInView = !!liveFrame?.addressInView && !isDemo;
-  const address = addressInView ? { label: "Address shown in page", secure: false } : browserAddress(liveFrame?.url ?? request.url);
+  // Where the bridge can read the address from Chrome itself, it is shown here:
+  // a page cannot draw over it, as it could in the picture.
+  const checkedOrigin = addressInView && workspace.formState?.requestId === request.id ? workspace.formState.state.origin : "";
+  const address = addressInView ? (checkedOrigin ? browserAddress(checkedOrigin) : { label: "Address shown in page", secure: false }) : browserAddress(liveFrame?.url ?? request.url);
   const requestedAddress = browserAddress(request.url);
-  const moved = !addressInView && address.label !== requestedAddress.label;
+  const moved = (!addressInView || !!checkedOrigin) && address.label !== requestedAddress.label;
+  const siteOrigin = liveFrame ? (addressInView ? checkedOrigin : loginOrigin(liveFrame.url) ?? "") : loginOrigin(request.url) ?? "";
+  const doubt = useMemo(() => siteDoubt(siteOrigin, savedOrigins()), [siteOrigin]);
+  const doubtNotice = doubt && !isDemo ? doubtText(doubt) : null;
 
   const live = active && !isDemo;
   const activeForm = live && workspace.formState?.requestId === request.id ? workspace.formState.state : null;
@@ -369,7 +376,7 @@ export function BrowserPanel({
   useEffect(() => setPageSince(Date.now()), [request.id, liveFrame?.url, workspace.navigationBusy]);
   const tappedField = target && target.at >= pageSince && target.editable ? target.kind ?? "text" : null;
   const credentialSuggested = !!(target?.editable && (target.kind === "email" || target.kind === "password"));
-  const siteHost = domain(addressInView ? request.url : liveFrame?.url ?? request.url);
+  const siteHost = domain(addressInView ? checkedOrigin || request.url : liveFrame?.url ?? request.url);
   // A tap landed in a text field: bring up the keyboard. While Passwords is
   // open, stay there instead of pulling focus away from the password manager.
   useEffect(() => {
@@ -500,21 +507,22 @@ export function BrowserPanel({
   const toolsOpen = showKeyboard || showMoreKeys || showCredentials || showMoreTools;
   const addressButton = (
           <button
-      className={`address${active && liveFrame && !isDemo && moved ? " is-moved" : ""}`}
+      className={`address${doubtNotice || (active && liveFrame && !isDemo && moved) ? " is-moved" : ""}`}
       title={address.label}
       aria-label={`Website origin: ${address.label}`}
       aria-expanded={showOrigin}
       aria-controls={showOrigin ? "full-browser-origin" : undefined}
       onClick={() => setShowOrigin(!showOrigin)}
     >
-      {addressInView ? (
+      {addressInView && !checkedOrigin ? (
         <AppWindow size={11} aria-hidden="true" />
       ) : address.secure ? (
         <LockKeyhole size={11} aria-label="HTTPS connection" />
       ) : (
         <TriangleAlert size={11} aria-label="Page is not using HTTPS" />
       )}
-      <span>{address.label}</span>
+      {/* Too long, it loses its start: the end is what says whose site it is. */}
+      <span className="address-label"><bdi dir="ltr">{address.label}</bdi></span>
     </button>
   );
   return (
@@ -592,7 +600,7 @@ export function BrowserPanel({
         {showOrigin ? (
           <div className="full-browser-origin" id="full-browser-origin">
             <strong>{address.label}</strong>
-            <span>{addressInView ? "Chrome's own address bar, at the top of the live picture, shows the real address. Check it before entering credentials." : address.secure ? "HTTPS website" : "This page is not using HTTPS."}</span>
+            <span>{addressInView && checkedOrigin ? "Keep Safe reads this address from Chrome itself and follows it. If the picture shows another one, believe this." : addressInView ? "Chrome's own address bar, at the top of the live picture, shows the real address. Check it before entering credentials." : address.secure ? "HTTPS website" : "This page is not using HTTPS."}</span>
           </div>
         ) : null}
         {showingForm ? (
@@ -603,6 +611,12 @@ export function BrowserPanel({
             <button type="button" role="tab" aria-selected={false} onClick={() => setManualBrowser(true)}>
               Live browser
             </button>
+          </div>
+        ) : null}
+        {doubtNotice && !showingForm && !finished && !expired ? (
+          <div className="site-doubt" role="alert">
+            <TriangleAlert size={18} aria-hidden="true" />
+            <div><strong>{doubtNotice.title}</strong><span>{doubtNotice.text}</span></div>
           </div>
         ) : null}
         {challengeHint && !showingForm ? (
@@ -617,8 +631,9 @@ export function BrowserPanel({
               const name = tab.title || (tab.origin ? domain(tab.origin) : `Window ${index + 1}`);
               return <span key={tab.id} className={`window-tab${tab.active ? " is-active" : ""}`}>
                 <button className="window-tab-name" aria-pressed={tab.active} disabled={!canInput || tab.active}
-                  aria-label={tab.active ? `${name}, showing now` : `Show ${name}`} onClick={() => workspace.send({ type: "tab", tabId: tab.id })}>
-                  <strong>{name}</strong>{tab.origin ? <small>{domain(tab.origin)}</small> : null}
+                  aria-label={tab.active ? `${name}, showing now` : `Show ${name}`} title={tab.title} onClick={() => workspace.send({ type: "tab", tabId: tab.id })}>
+                  {/* The site first: a window's title is the page's own words. */}
+                  <strong>{tab.origin ? domain(tab.origin) : name}</strong>{tab.origin && tab.title ? <small>{tab.title}</small> : null}
                 </button>
                 <button className="window-tab-close" disabled={!canInput} aria-label={`Close ${name}`} onClick={() => workspace.send({ type: "close-tab", tabId: tab.id })}><X size={15} aria-hidden="true" /></button>
               </span>;
@@ -790,6 +805,8 @@ export function BrowserPanel({
         {active &&
         liveFrame &&
         !isDemo &&
+        // The form says it itself, and tells a provider's own page apart.
+        !showingForm &&
         moved ? (
           <div className="redirect-note">
             <ExternalLink size={14} />
@@ -924,8 +941,8 @@ export function BrowserPanel({
                     {copiedCredentialSite ? "Copied" : "Copy site"}
                   </button>
                 </div>
-                <SavedLogins origin={loginOrigin(liveFrame?.url ?? request.url)} addressInView={addressInView} field={tappedField}
-                  canSend={!keyInputBlocked} send={workspace.send} onNotice={setToolNotice}
+                <SavedLogins origin={siteOrigin || null} doubtful={!!doubt} field={tappedField}
+                  canSend={!keyInputBlocked} fill={workspace.fillField} onNotice={setToolNotice}
                   boxes={() => ({ username: credentialUser.current?.value ?? "", password: credentialPassword.current?.value ?? "" })}>
                 <label htmlFor="credential-username">Username or email</label>
                 <div className="input-with-button">
@@ -933,7 +950,7 @@ export function BrowserPanel({
                     ref={credentialUser}
                     id="credential-username"
                     name="username"
-                    type={target?.kind === "email" ? "email" : "text"}
+                    type="text"
                     inputMode={target?.kind === "email" ? "email" : "text"}
                     autoComplete="username"
                     autoCapitalize="none"
