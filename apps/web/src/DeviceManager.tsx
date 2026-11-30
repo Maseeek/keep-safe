@@ -160,7 +160,7 @@ export function DeviceManager({
       await workspace.connect(connection, { remember: true, name, notificationSubscription, signal: pending.signal });
       setRememberOpen(false);
       notify(
-        "Phone remembered for 7 days. Your owner token was replaced by a revocable device key.",
+        "Phone remembered. It stays paired while you use it and for 30 days after. Your owner token was replaced by a revocable device key.",
       );
     } catch (reason) {
       setError(

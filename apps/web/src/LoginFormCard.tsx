@@ -104,6 +104,8 @@ export function LoginFormCard({
   /** The site now, for work that waited on a passkey while the page moved on. */
   const originNow = useRef(origin);
   originNow.current = origin;
+  // The tick is for the site it was put beside.
+  useEffect(() => setSaveToVault(false), [origin]);
 
   const [showPassword, setShowPassword] = useState(false);
   const [saveToVault, setSaveToVault] = useState(false);
@@ -346,6 +348,8 @@ export function LoginFormCard({
     }
   };
 
+  /** Whether a login typed here can be kept, and so whether the owner is asked. */
+  const canSave = support !== "no" && entries.length === 0 && !!expectedOrigin && !doubt && protectedOrigin(origin);
   const submitCredentials = async (event: React.FormEvent) => {
     event.preventDefault();
     if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
@@ -366,7 +370,7 @@ export function LoginFormCard({
     setError("");
     setNotice("");
     clearInputs();
-    if (saveToVault && !doubt && origin && password && support !== "no") {
+    if (saveToVault && canSave && password) {
       try {
         const vault = unlocked ?? (hasVault() ? await unlockVault(authenticator) : await createVault(authenticator));
         await saveLogin(vault, canonicalSaveOrigin(origin), { username, password });
@@ -712,7 +716,7 @@ export function LoginFormCard({
               </div>
             </div>
 
-            {support !== "no" && entries.length === 0 && expectedOrigin && !doubt && protectedOrigin(origin) ? (
+            {canSave ? (
               <label className="checkbox-label guided-save-check">
                 <input type="checkbox" checked={saveToVault} onChange={event => setSaveToVault(event.target.checked)} disabled={working || disabled || waiting} />
                 {ownProvider

@@ -75,6 +75,25 @@ export function Welcome({ workspace, onDemo, onOwnerToken, onPaired }: { workspa
   const next = () => setStep(order[Math.min(order.length - 1, order.indexOf(step) + 1)]);
   const back = () => setStep(order[Math.max(0, order.indexOf(step) - 1)]);
 
+  if (workspace.pairingSwitch) return (
+    <main className="welcome">
+      <section className="welcome-step" aria-labelledby="welcome-title">
+        <Mark />
+        <h1 id="welcome-title">Switch to another computer?</h1>
+        <p className="welcome-lead">That link is for a different computer. Your phone works with one at a time.</p>
+        <dl className="welcome-switch">
+          <div><dt>Paired now</dt><dd>{workspace.pairingSwitch.from}</dd></div>
+          <div><dt>In the link</dt><dd>{workspace.pairingSwitch.to}</dd></div>
+        </dl>
+        <p>Whoever runs a computer chooses what it asks you to sign in to. Switch only if it is yours and you opened its link yourself.</p>
+        <div className="welcome-actions">
+          <button className="button button-dark button-large" onClick={() => { workspace.answerSwitch(false); }}>Keep my computer</button>
+          <button className="button button-quiet" onClick={() => { if (workspace.answerSwitch(true)) onPaired(); }}>Switch computer</button>
+        </div>
+      </section>
+    </main>
+  );
+
   if (invited && step === "pair") return (
     <main className="welcome">
       <section className="welcome-step" aria-labelledby="welcome-title">

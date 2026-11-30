@@ -133,15 +133,29 @@ async function notifiedAddress(): Promise<{ sourceKey?: unknown; url?: unknown }
   } catch { return null; }
 }
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, "0")).join("");
-/** Shows the computer this phone already holds a key, without sending the key. */
-async function relinkProof(connection: Connection | null, code: string): Promise<{ id: string; proof: string } | undefined> {
+/** Keyed by this phone's key, which only this phone and the computer it paired with can do. */
+async function keyed(connection: Connection, message: string): Promise<string> {
+  const text = new TextEncoder();
+  const digest = await crypto.subtle.digest("SHA-256", text.encode(connection.token));
+  const key = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  return hex(await crypto.subtle.sign("HMAC", key, text.encode(message)));
+}
+/** Shows the computer this phone already holds a key, without sending the key.
+ * Good for one code at one address, so nobody else can use it. */
+async function relinkProof(connection: Connection | null, code: string, address: string): Promise<{ id: string; address: string; proof: string } | undefined> {
   try {
     if (!connection?.device || !globalThis.crypto?.subtle) return undefined;
-    const text = new TextEncoder();
-    const digest = await crypto.subtle.digest("SHA-256", text.encode(connection.token));
-    const key = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-    return { id: connection.device.id, proof: hex(await crypto.subtle.sign("HMAC", key, text.encode(`keep-safe-relink:${code}`))) };
+    return { id: connection.device.id, address, proof: await keyed(connection, `keep-safe-relink:${code}:${address}`) };
   } catch { return undefined; }
+}
+/** Anyone can put an address in a link and answer "you are paired with me
+ * already". This phone's key goes there only if the answer holds what the
+ * computer it paired with, and no other, can put in it. */
+async function relinkConfirmed(connection: Connection, code: string, address: string, body: { device?: { id?: unknown }; proof?: unknown; info?: { e2eePublicKey?: unknown } }): Promise<boolean> {
+  try {
+    return body.device?.id === connection.device?.id && typeof body.proof === "string" &&
+      body.proof === await keyed(connection, `keep-safe-relinked:${code}:${address}:${String(body.info?.e2eePublicKey ?? "")}`);
+  } catch { return false; }
 }
 
 export function defaultDeviceName(): string {
@@ -259,7 +273,9 @@ function parseDevice(value: unknown): PairedDevice | undefined {
   };
 }
 
-function initialState(): { connection: Connection | null; notice: string; invite?: PairingInvite | null; previous?: Connection | null } {
+const stillPaired = "This phone is still paired with your computer.";
+interface InitialState { connection: Connection | null; notice: string; invite?: PairingInvite | null; previous?: Connection | null; switchTo?: Connection }
+function initialState(): InitialState {
   const params = new URLSearchParams(window.location.hash.slice(1));
   const url = params.get("bridge");
   const token = params.get("token");
@@ -269,7 +285,8 @@ function initialState(): { connection: Connection | null; notice: string; invite
     window.history.replaceState(null, "", window.location.pathname + window.location.search);
     // A phone that is already paired keeps that pairing to prove itself with.
     if (invite) return { connection: null, notice: "", invite, previous: storedState().connection };
-    return { connection: null, notice: "That pairing link is not valid. Create a fresh one on your computer.", invite: null };
+    const { connection } = storedState();
+    return { connection, notice: `That pairing link is not valid. ${connection ? stillPaired : "Create a fresh one on your computer."}`, invite: null };
   }
   if (url !== null || token !== null) {
     // Remove the secret before any network request or browser history entry can retain it.
@@ -280,6 +297,9 @@ function initialState(): { connection: Connection | null; notice: string; invite
     );
     try {
       const connection = validateConnection(url || "", token || "");
+      // A link can come from anyone. A paired phone asks before it leaves its computer for another.
+      const previous = storedState().connection;
+      if (previous?.device && previous.url !== connection.url) return { connection: null, notice: "", previous, switchTo: connection };
       try {
         sessionStorage.setItem(storageKey, JSON.stringify(connection));
       } catch {
@@ -288,7 +308,7 @@ function initialState(): { connection: Connection | null; notice: string; invite
       storeNotice("");
       return { connection, notice: "" };
     } catch {
-      return { connection: null, notice: "" };
+      return storedState();
     }
   }
   return storedState();
@@ -522,6 +542,9 @@ export function useWorkspace(onError: (message: string) => void) {
   const [pairingBusy, setPairingBusy] = useState(false);
   const inviteClaim = useRef<Promise<boolean> | null>(null);
   const [pairingError, setPairingError] = useState("");
+  /** A link that would move this paired phone to another computer, until its owner says so. */
+  const [pairingSwitch, setPairingSwitch] = useState<{ next: Connection; from: string; to: string } | null>(() =>
+    initial.switchTo && initial.previous ? { next: initial.switchTo, from: new URL(initial.previous.url).host, to: new URL(initial.switchTo.url).host } : null);
   /** What the last tap left focused in the remote page, so the phone keyboard can follow. */
   const [typingTarget, setTypingTarget] = useState<{ requestId: string; editable: boolean; kind?: EditableKind; at: number } | null>(null);
   const viewport = useRef<ViewportRequest | null>(null);
@@ -901,6 +924,8 @@ export function useWorkspace(onError: (message: string) => void) {
           inspectionAttempt.current = null; focusAttempt.current = null;
           setControlsBusy(false); setFocusBusy(false); setControlsError(message.message);
           endForm({ ok: false, message: message.message });
+          endFill({ ok: false, message: message.message });
+          endCopy(null);
           errorCallback.current(message.message);
         }
       };
@@ -1159,16 +1184,38 @@ export function useWorkspace(onError: (message: string) => void) {
     catch { /* The move still applies to this tab. */ }
     adopt(next);
   };
+  const keepPairing = (next: Connection) => {
+    clearPairingStorage();
+    try { localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...next })); }
+    catch { /* Private browsing: paired until this tab closes. */ }
+    adopt(next);
+  };
+  /** The owner's answer to a link for another computer. */
+  const answerSwitch = (change: boolean) => {
+    const pending = pairingSwitch;
+    if (!pending) return false;
+    connectionAttempt.current++;
+    setPairingSwitch(null);
+    if (change) {
+      // Only a key of the phone's own is remembered, never an owner key from a link.
+      if (pending.next.device) keepPairing(pending.next);
+      else adopt(pending.next);
+      return true;
+    }
+    if (pending.next.device) void callBridge(pending.next, `/api/devices/${encodeURIComponent(pending.next.device.id)}/revoke`, { method: "POST", body: "{}" }).catch(() => {});
+    if (previousPairing.current) adopt(previousPairing.current);
+    return false;
+  };
   /** Trades a one-time code for this phone's own revocable key. A phone that is
    * already paired with that computer keeps its key and only changes address. */
-  const pairWithCode = async (invite: PairingInvite, name = defaultDeviceName()) => {
+  const pairWithCode = async (invite: PairingInvite, name = defaultDeviceName(), fromLink = false) => {
     const attempt = ++connectionAttempt.current;
     setPairingBusy(true);
     setPairingError("");
     try {
       const url = validateBridgeUrl(invite.url);
       const existing = currentConnection.current ?? previousPairing.current;
-      const again = await relinkProof(existing, invite.code);
+      const again = await relinkProof(existing, invite.code, url);
       const localE2ee = existing?.e2ee ?? (globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined);
       let response: Response;
       try {
@@ -1188,27 +1235,41 @@ export function useWorkspace(onError: (message: string) => void) {
       const body = (await response.json().catch(() => ({}))) as Partial<DevicePairResult> & { error?: string; relinked?: boolean; info?: BridgeInfo };
       if (response.status === 404) throw new Error("Keep Safe on your computer is out of date. Update it, then pair again.");
       if (!response.ok) throw new Error(body.error || "That code did not work. Create a fresh one on your computer.");
-      const token = body.relinked && existing?.device?.id === body.device?.id ? existing?.token : body.token;
+      // Nothing of this phone's has been sent so far, and nothing is unless this holds.
+      if (body.relinked && !(existing && again && await relinkConfirmed(existing, invite.code, url, body)))
+        throw new Error("That link is not from the computer this phone is paired with, so it was not used.");
+      const token = body.relinked ? existing?.token : body.token;
       if (!body.device || !token || !Number.isFinite(Date.parse(body.device.expiresAt)))
         throw new Error("Your computer sent an unexpected answer. Update Keep Safe there and try again.");
       if (attempt !== connectionAttempt.current) throw new Error("Pairing was replaced by a newer attempt.");
       const pinnedE2ee = localE2ee && isValidE2eePublicKey(body.info?.e2eePublicKey)
         ? { publicKey: localE2ee.publicKey, privateKey: localE2ee.privateKey, bridgePublicKey: body.info.e2eePublicKey }
-        : existing?.e2ee;
+        : body.relinked ? existing?.e2ee : undefined;
       const next: Connection = {
         ...validateConnection(url, token),
         device: { ...body.device, current: true },
         ...(validSource(body.info?.vapidPublicKey) ? { source: body.info.vapidPublicKey } : {}),
         ...(pinnedE2ee ? { e2ee: pinnedE2ee } : {}),
       };
-      clearPairingStorage();
-      try { localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...next })); }
-      catch { /* Private browsing: paired until this tab closes. */ }
-      adopt(next);
       setPendingInvite(null);
+      // Another computer, from a link. Whoever runs it chooses what this phone is asked to sign in to.
+      if (fromLink && !body.relinked && existing?.device && existing.url !== url) {
+        setPairingSwitch({ next, from: new URL(existing.url).host, to: new URL(url).host });
+        return false;
+      }
+      keepPairing(next);
       return true;
     } catch (reason) {
-      if (attempt === connectionAttempt.current) setPairingError(reason instanceof Error ? reason.message : "Pairing failed. Try again.");
+      if (attempt === connectionAttempt.current) {
+        const message = reason instanceof Error ? reason.message : "Pairing failed. Try again.";
+        // A link that did not work changes nothing for a phone that was paired before it.
+        if (fromLink && previousPairing.current) {
+          const kept = previousPairing.current;
+          setPendingInvite(null);
+          adopt(kept);
+          setPairingNotice(`${message} ${stillPaired}`);
+        } else setPairingError(message);
+      }
       return false;
     } finally {
       if (attempt === connectionAttempt.current) setPairingBusy(false);
@@ -1523,11 +1584,11 @@ export function useWorkspace(onError: (message: string) => void) {
     pageControls, focusedControl, controlsBusy, focusBusy, focusBlocked, controlsError, inspectControls, focusControl,
     error,
     pairingNotice,
-    pendingInvite, pairingBusy, pairingError, pairWithCode,
+    pendingInvite, pairingBusy, pairingError, pairWithCode, pairingSwitch, answerSwitch,
     /** Claims the code this page was opened with. Safe to call twice. */
     claimPendingInvite: () => {
       if (!pendingInvite) return Promise.resolve(false);
-      inviteClaim.current ??= pairWithCode(pendingInvite).finally(() => { inviteClaim.current = null; });
+      inviteClaim.current ??= pairWithCode(pendingInvite, defaultDeviceName(), true).finally(() => { inviteClaim.current = null; });
       return inviteClaim.current;
     },
     dropPendingInvite: () => setPendingInvite(null),

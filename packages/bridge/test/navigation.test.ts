@@ -79,7 +79,9 @@ describe('managed browser navigation safety', () => {
     const server = await site(); const { session, page } = await managed(server.origin + '/start'); await page.goto(server.origin + '/next');
     await page.locator('#password').fill('public-synthetic-password');
     await page.evaluate(() => document.querySelector('#password')!.addEventListener('input', () => { history.pushState({}, '', '/mutated'); }, { once: true }));
-    await expect(session.navigate!('back')).rejects.toMatchObject({ reason: 'changed' }); expect(page.url()).toBe(server.origin + '/mutated');
+    await expect(session.navigate!('back')).rejects.toMatchObject({ reason: 'changed' });
+    // This page is a second connection to the browser, which can hear of the change a moment later.
+    await expect.poll(() => page.url()).toBe(server.origin + '/mutated');
     expect(await page.locator('#password').evaluate(input => (input as HTMLInputElement).value === '')).toBe(true); expect(server.posts).toBe(0);
   });
 

@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { createServer, get } from 'node:http';
-import { connect } from 'node:net';
-import { createOutboundProxy, publicAddress, resolveDestination, validateTargetUrl } from '../src/network';
+import { connect, createServer as createTcpServer } from 'node:net';
+import { checkedAddresses, createOutboundProxy, publicAddress, resolveDestination, validateTargetUrl } from '../src/network';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -33,6 +33,24 @@ it('blocks private DNS at the proxy CONNECT boundary', async () => {
     socket.on('data', part => data.push(part)); socket.once('end', () => resolve(Buffer.concat(data).toString())); socket.once('error', reject);
   });
   expect(response).toContain('403 Forbidden');
+});
+
+it('reaches a website at the next checked address when the first does not answer, and looks no name up again', async () => {
+  const server = createTcpServer(socket => socket.end('reached'));
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const { port } = server.address() as { port: number };
+  const read = (addresses: Array<{ address: string; family: number }>) => new Promise<string>((resolve, reject) => {
+    // Nothing on earth answers to this name: only the addresses given can be reached.
+    const socket = connect({ host: 'nowhere.invalid', port, ...checkedAddresses(addresses) });
+    let text = '';
+    socket.on('data', part => { text += String(part); }); socket.once('end', () => resolve(text)); socket.once('error', reject);
+  });
+  expect(await read([{ address: '127.0.0.1', family: 4 }])).toBe('reached');
+  // An IPv6 address on a network without IPv6, and an address where nothing listens.
+  expect(await read([{ address: '::1', family: 6 }, { address: '127.0.0.1', family: 4 }])).toBe('reached');
+  expect(await read([{ address: '127.0.0.9', family: 4 }, { address: '127.0.0.1', family: 4 }])).toBe('reached');
+  await expect(read([{ address: '127.0.0.9', family: 4 }])).rejects.toThrow();
 });
 
 it('survives client socket resets during slow DNS resolution on CONNECT', async () => {

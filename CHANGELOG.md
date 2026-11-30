@@ -2,6 +2,45 @@
 
 ## 30 November 2026
 
+### Links, saved sessions and stopping for good (0.13.2)
+
+Each has a test that fails on 0.13.1. A phone that scans a code from a bridge older than this one is paired as a new phone, because such a bridge cannot prove itself. Update the computer first to keep the entry it has.
+
+Security:
+
+- **A pairing link could take a paired phone's key.** Any address in a link that answered "this phone is paired with me already" was sent the key. The computer now proves it is the one the phone paired with, for the address in the link, before the phone believes it. The key goes to no other address, and passing the answer on from somewhere in between does not help.
+- **A link could move a paired phone to another computer without asking.** That computer then chooses what the phone is asked to sign in to. The phone names both and asks first. This includes owner links.
+- An address in a notification is followed only for the computer the notifications were set up with.
+- **Wiping a saved session did not stop one that was opening.** Auto-approve still gave the signed-in browser to the agent, and a handback did too. It is closed, nobody is shown it, and what it wrote to disk meanwhile is deleted.
+- **A request declined while a handback was arriving could be handed over.**
+- **A bridge that was killed left a saved session's Chrome running, signed in and out of sight, for good.** The next start ends it. It also deletes session folders that no longer belong to a saved session.
+- **`keep-safe down` was undone by an agent that was waiting for a sign-in**, which started it again. Asking about a request starts nothing now. Only a new request does.
+- **`keep-safe down` forgot the route.** The next start, which can be an agent's, opened a public link even if you had chosen `--route local` or `--route tailscale`. The route and port you choose by name are kept in `settings.json`.
+- **The tick to save a login stayed on for the next site**, even one whose form has no such box.
+
+Running it:
+
+- **Auto-approve never worked in desktop sign-in.** The sign-in browser cannot be read while a page loads, so every page was taken for a login page and you were asked each time. A saved session is now checked in the browser the agent gets, on the same private display. If you step in, that one closes and you get one to sign in with.
+- **Pairing stopped working after about 45 seconds.** The QR page and the terminal both ask whether the code was used, and together they used up the limit the phone's scan counts against. The phone was refused, the terminal said the code had expired, and the QR page never changed again.
+- **A pairing link did nothing while the app was already open**, as it is when a phone has it installed, or during the demo.
+- **An agent with an older release replaced a newer bridge**, and any agent with another release ended a sign-in that was open. An older one is now replaced when no sign-in is open.
+- **A saved session was not used while the browser that saved it was still open**, up to thirty minutes, so the next request asked for a sign-in again.
+- **`-h` ran the command.** `keep-safe down -h` stopped Keep Safe.
+- `--allow-local-urls` was ignored when a bridge was running, and lost when it was replaced. It now lasts until `keep-safe down`.
+- Handing back from desktop sign-in before the page had loaded gave the agent Chrome's error page instead of the website.
+- A tunnel that was still opening when the bridge stopped was left running with no record of it.
+- A foreground bridge skipped its cleanup when its terminal closed, or when Ctrl+C reached it twice, as it does through `keep-safe run`.
+- Websites whose first address does not answer, such as an IPv6 one on a network without it, could not be opened. The other checked addresses are tried.
+
+On the phone:
+
+- A pairing link that was used up or damaged left a paired phone looking unpaired until it was reloaded.
+- Pairing with a second computer that has no encryption kept the first one's key, so it never connected.
+- A press held for more than a third of a second did not raise the keyboard in desktop sign-in.
+- A saved login that could not be filled was reported only after twelve seconds.
+- Keeping a site signed in while another sign-in has its saved session open is refused with the reason, instead of writing to the folder under that browser.
+- Settings and the MCP server show the release that is running. They said 0.11.0 and 0.8.1. Remembering a phone said it lasts 7 days, and it lasts 30.
+
 ### Ten bugs (0.13.1)
 
 Each has a test that fails on 0.13.0.

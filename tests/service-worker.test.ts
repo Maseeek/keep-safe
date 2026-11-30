@@ -13,11 +13,12 @@ type TestClient = { url: string; frameType: string; focus: ReturnType<typeof vi.
 function client(url = origin + '/', frameType = 'top-level'): TestClient {
   return { url, frameType, focus: vi.fn().mockResolvedValue(undefined), postMessage: vi.fn() };
 }
-function worker(clients: TestClient[] = [], globals: object = {}) {
+const keyBytes = (key: string) => { const bytes = Buffer.from(key, 'base64url'); return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength); };
+function worker(clients: TestClient[] = [], globals: object = {}, subscribedTo: string | null = sourceKey) {
   const listeners = new Map<string, (event: unknown) => void>();
   const showNotification = vi.fn().mockResolvedValue(undefined); const openWindow = vi.fn().mockResolvedValue(null);
   const matchAll = vi.fn().mockResolvedValue(clients);
-  runInNewContext(script, { self: { location: { origin }, registration: { showNotification }, clients: { matchAll, openWindow }, addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener) }, URL, URLSearchParams, atob, btoa, ...globals });
+  runInNewContext(script, { self: { location: { origin }, registration: { showNotification, pushManager: { getSubscription: async () => subscribedTo ? { options: { applicationServerKey: keyBytes(subscribedTo) } } : null } }, clients: { matchAll, openWindow }, addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener) }, URL, URLSearchParams, atob, btoa, ...globals });
   async function dispatch(type: string, fields: object) {
     const pending: Promise<unknown>[] = [];
     listeners.get(type)!({ ...fields, waitUntil: (promise: Promise<unknown>) => pending.push(promise) }); await Promise.all(pending);
@@ -42,6 +43,17 @@ describe('source-bound notification worker routing', () => {
     expect(put).toHaveBeenCalledOnce(); expect(warm.postMessage).toHaveBeenCalledOnce();
     // A browser without cache storage still shows the notification.
     const bare = worker(); expect((await bare.push({ notificationIntent: intent, bridge: 'https://new-words.trycloudflare.com' })).data).toEqual({ notificationIntent: intent });
+  });
+
+  it('follows an address only for the computer its notifications were set up with', async () => {
+    // Another computer the owner once paired sends this phone's notifications and names the paired one.
+    for (const sender of [webpush.generateVAPIDKeys().publicKey, null]) {
+      const put = vi.fn().mockResolvedValue(undefined); const open = vi.fn().mockResolvedValue({ put });
+      const warm = client(); const test = worker([warm], { caches: { open }, Response, Date }, sender);
+      const shown = await test.push({ body: 'Synthetic', notificationIntent: intent, bridge: 'https://other-computer.example' });
+      expect(shown.data).toEqual({ notificationIntent: intent });
+      expect(put).not.toHaveBeenCalled(); expect(warm.postMessage).not.toHaveBeenCalled();
+    }
   });
 
   it('keeps only a canonical public source and UUID, bounds text and separates notification tags', async () => {

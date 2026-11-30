@@ -14,7 +14,9 @@ A phone pairs with a one-time code. Only the owner key can create one, through `
 
 The pairing link carries the code and the bridge address in the URL fragment. The bridge builds it from its current public address and returns it with the code. The app removes the fragment before any network request. Neither the link, the QR code, nor the desktop pairing page contains a key. The desktop page is opened as `/#qr=CODE` on loopback. It asks `POST /api/pair/status` about that one code and learns only whether it is waiting, claimed or expired, and while it is waiting, its link.
 
-A phone that is already paired can claim a new code without getting a new key. It sends its device ID and an HMAC of the code, keyed by the SHA-256 digest of its device key. The bridge holds that digest, checks the proof, and answers with the existing device. The key itself is never sent to the scanned address, the proof is useless for any other code, and a wrong proof simply pairs a new phone. This is how a phone moves to a new bridge address with one scan.
+A phone that is already paired can claim a new code without getting a new key. It sends its device ID, the address it was given, and an HMAC of the code and that address, keyed by the SHA-256 digest of its device key. The bridge holds that digest, checks that the address is one of its own, checks the proof, and answers with the existing device and an HMAC of its own over the code, the address and its encryption key. The phone checks that answer before it uses the address: anyone can put an address in a link and claim to know the phone, but only the computer it paired with holds the digest. Someone who passes both messages on cannot use them, because the bridge answers only for its own addresses. So the key itself is never sent to a scanned address that has not proven to be that computer. A wrong proof simply pairs a new phone. This is how a phone moves to a new bridge address with one scan.
+
+When a link opened on a paired phone leads to a computer that has not proven this, the phone names both computers and asks before it leaves its own. A key the other computer made is given back if the owner stays. The same question comes before an owner link with another address. A link that does not work changes nothing.
 
 Device keys are stored as digests. A key expires 30 days after its last use and is renewed at most once a day while in use. Revocation is immediate. A device key cannot create pairing codes, and the agent key cannot either, so neither can add a phone.
 
@@ -30,7 +32,7 @@ The default route is a Cloudflare quick tunnel, so a phone needs nothing install
 
 The tunnel process is detached and recorded in `tunnel.json`. A bridge restart adopts it when the recorded process is still `cloudflared`, serves the same port and its address still answers, so the address survives restarts and updates. The bridge checks it every five seconds and opens a new tunnel when it has ended. A recorded process ID is only ever stopped after confirming it is `cloudflared`.
 
-The address changes when the computer restarts. There is no directory service. Instead each request notification carries the current address, which Web Push encrypts for that phone, and the service worker stores it against the bridge's notification key. The app adopts it when its connection fails, only for the computer it is paired with. A phone without notifications scans a new code, as described under Pairing.
+The address changes when the computer restarts. There is no directory service. Instead each request notification carries the current address, which Web Push encrypts for that phone, and the service worker stores it against the bridge's notification key, if that is the key this browser's notifications were subscribed with. The app adopts it when its connection fails, only for the computer it is paired with. A phone without notifications scans a new code, as described under Pairing.
 
 ## Live view
 

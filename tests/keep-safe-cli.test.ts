@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmod, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -9,6 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { startLoginFixture } from './fixtures/login-site';
+import { waitForPhone } from '../packages/cli/src/pairing';
 import { qrHtml, svgQr, terminalQr } from '../packages/cli/src/qr';
 
 const bin = resolve('bin/keep-safe.mjs');
@@ -227,6 +229,152 @@ setInterval(() => {}, 1000);
     expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
     await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
   }, 120_000);
+
+  const health = (port: number) => fetch(`http://127.0.0.1:${port}/api/health`).then(response => response.ok, () => false);
+  const keys = async (directory: string) => JSON.parse(await readFile(join(directory, 'config.json'), 'utf8')) as { ownerToken: string; agentToken: string };
+  const agentOf = async (directory: string, port: number, env: NodeJS.ProcessEnv = {}) => {
+    const transport = new StdioClientTransport({ command: process.execPath, args: [bin, 'mcp', '--config-dir', directory, '--port', String(port)], env: { ...process.env as Record<string, string>, KEEP_SAFE_ROUTE: 'local', ...env as Record<string, string> }, stderr: 'pipe' });
+    const client = new Client({ name: 'keep-safe-cli-test', version: '1.0.0' });
+    cleanup.push(() => client.close());
+    await client.connect(transport);
+    return { request: (ttl = 120) => client.callTool({ name: 'request_login', arguments: { agent: 'CLI test', title: 'Sign in', url: 'https://example.com/login', ttl_seconds: ttl } }), wait: (id: string) => client.callTool({ name: 'wait_for_login', arguments: { request_id: id, timeout_seconds: 60 } }) };
+  };
+
+  it('shows help for -h and never runs the command', async () => {
+    const { directory, port, common } = await workspace();
+    for (const command of ['up', 'setup', 'pair', 'service']) expect((await run([command, '-h', ...common])).stdout, command).toContain('Usage: keep-safe <command>');
+    await expect(stat(join(directory, 'daemon.json'))).rejects.toThrow();
+    expect((await run(['up', '--route', 'local', '--port', String(port), ...common])).code).toBe(0);
+    for (const args of [['down', '-h'], ['-h'], ['rotate-keys', '-h']]) expect((await run([...args, ...common])).code, args.join(' ')).toBe(0);
+    expect(await health(port)).toBe(true);
+  }, 60_000);
+
+  it('stays stopped while an agent waits for a sign-in, until an agent asks for a new one', async () => {
+    const { directory, port, common } = await workspace();
+    const agent = await agentOf(directory, port);
+    const { request } = (await agent.request()).structuredContent as { request: { id: string } };
+    const waiting = agent.wait(request.id);
+    await new Promise(done => setTimeout(done, 1000));
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
+    const result = await waiting;
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify(result.content)).toContain('Keep Safe was stopped');
+    expect(JSON.stringify((await agent.wait(request.id)).content)).toContain('Keep Safe was stopped');
+    expect(await health(port)).toBe(false);
+    expect(((await agent.request()).structuredContent as { request: { status: string } }).request.status).toBe('pending');
+    expect(await health(port)).toBe(true);
+  }, 90_000);
+
+  it('starts again on the private route the owner chose, never on a public link instead', async () => {
+    const { directory, port, common } = await workspace();
+    const helper = join(directory, 'cloudflared');
+    await writeFile(helper, `#!/usr/bin/env node\nrequire('fs').writeFileSync(__dirname + '/opened', '1');\nsetTimeout(() => console.error('INF |  https://public-link.trycloudflare.com  |'), 100);\nsetInterval(() => {}, 1000);\n`);
+    await chmod(helper, 0o755);
+    const env = { KEEP_SAFE_ROUTE: '', KEEP_SAFE_PORT: '', KEEP_SAFE_CLOUDFLARED: helper, KEEP_SAFE_TUNNEL_CHECK: 'off' };
+    const up = async (...args: string[]) => JSON.parse((await run(['up', '--json', ...args, ...common], env)).stdout) as { port: number; route: { kind: string } };
+    await up('--route', 'local', '--port', String(port));
+    await run(['down', ...common], env);
+    // Started by hand, and by an agent that names neither.
+    expect(await up()).toMatchObject({ port, route: { kind: 'local' } });
+    await run(['down', ...common], env);
+    const transport = new StdioClientTransport({ command: process.execPath, args: [bin, 'mcp', ...common], env: { ...process.env as Record<string, string>, ...env }, stderr: 'pipe' });
+    const client = new Client({ name: 'keep-safe-cli-test', version: '1.0.0' });
+    cleanup.push(() => client.close());
+    await client.connect(transport);
+    await expect.poll(() => health(port), { timeout: 15_000 }).toBe(true);
+    await expect.poll(async () => (JSON.parse((await run(['status', '--json', ...common], env)).stdout) as { route?: { kind: string } }).route?.kind, { timeout: 15_000 }).toBe('local');
+    await expect(stat(join(directory, 'opened'))).rejects.toThrow();
+    expect((await stat(join(directory, 'settings.json'))).mode & 0o077).toBe(0);
+    // Until they choose another.
+    await client.close();
+    await run(['down', ...common], env);
+    expect(await up('--route', 'auto')).toMatchObject({ route: { kind: 'cloudflare' } });
+    await run(['down', ...common], env);
+    expect(await up()).toMatchObject({ port, route: { kind: 'cloudflare' } });
+  }, 120_000);
+
+  it('leaves a newer bridge, and one with a sign-in open, to the agents that use it', async () => {
+    const { directory, port, common } = await workspace();
+    const up = async (...args: string[]) => (JSON.parse((await run(['up', '--json', ...args, ...common])).stdout) as { started: boolean }).started;
+    const runsAs = async (build: string | undefined) => { const file = join(directory, 'daemon.json'); await writeFile(file, JSON.stringify({ ...JSON.parse(await readFile(file, 'utf8')) as object, build })); };
+    await up('--route', 'local', '--port', String(port));
+    // Two agents with two releases must not take turns stopping each other's bridge.
+    await runsAs('99.0.0');
+    expect(await up()).toBe(false);
+    // An older one is replaced, but not under somebody's sign-in.
+    const { agentToken, ownerToken } = await keys(directory);
+    const call = async (path: string, token: string, body: unknown) => (await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json() as Promise<{ id: string }>;
+    const { id } = await call('/api/requests', agentToken, { agent: 'CLI test', title: 'Open sign-in', url: 'https://example.com/login', ttlSeconds: 300 });
+    for (const build of ['0.0.1', undefined]) {
+      await runsAs(build);
+      expect(await up(), String(build)).toBe(false);
+    }
+    // Asked for by name, it is.
+    await call(`/api/requests/${id}/deny`, ownerToken, {});
+    await runsAs('0.0.1');
+    expect(await up()).toBe(true);
+    await call('/api/requests', agentToken, { agent: 'CLI test', title: 'Open sign-in', url: 'https://example.com/login', ttlSeconds: 300 });
+    expect(await up('--restart')).toBe(true);
+  }, 120_000);
+
+  it('applies --allow-local-urls to a bridge that is running and keeps it until Keep Safe is stopped', async () => {
+    const { directory, port, common } = await workspace();
+    const local = async () => (await fetch(`http://127.0.0.1:${port}/api/requests`, { method: 'POST', headers: { Authorization: `Bearer ${(await keys(directory)).agentToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ agent: 'CLI test', title: 'Local site', url: 'http://127.0.0.1:9/', ttlSeconds: 1 }) })).status;
+    const up = (...args: string[]) => run(['up', '--route', 'local', '--port', String(port), ...args, ...common]);
+    await up();
+    expect(await local()).toBe(400);
+    await up('--allow-local-urls');
+    expect(await local()).toBe(201);
+    await up('--restart');
+    expect(await local()).toBe(201);
+    await run(['down', ...common]);
+    await up();
+    expect(await local()).toBe(400);
+  }, 90_000);
+
+  it.skipIf(process.platform === 'win32')('finishes cleaning up when its terminal closes, and when Ctrl+C arrives twice', async () => {
+    const fixture = await startLoginFixture();
+    cleanup.push(() => fixture.close());
+    for (const signals of [['SIGHUP'], ['SIGINT', 'SIGINT'], ['SIGHUP', 'SIGHUP', 'SIGTERM']] as const) {
+      const { directory, port } = await workspace();
+      const child = spawn(process.execPath, ['--import', resolve('node_modules/tsx/dist/loader.mjs'), resolve('packages/bridge/src/cli.ts'), '--daemon', '--port', String(port), '--config-dir', directory, '--allow-local-urls'], { stdio: 'ignore', env: { ...process.env, KEEP_SAFE_BROWSER: 'bundled' } });
+      cleanup.push(async () => { child.kill('SIGKILL'); });
+      const exited = new Promise(done => child.once('exit', done));
+      await expect.poll(() => health(port), { timeout: 15_000 }).toBe(true);
+      const { agentToken, ownerToken } = await keys(directory);
+      const post = async (path: string, token: string, body: unknown) => (await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json() as Promise<{ id: string }>;
+      const { id } = await post('/api/requests', agentToken, { agent: 'CLI test', title: 'Live session', url: fixture.origin + '/login', ttlSeconds: 120 });
+      await post(`/api/requests/${id}/approve`, ownerToken, {});
+      const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      cleanup.push(async () => { socket.terminate(); });
+      socket.on('error', () => {});
+      const seen = new Set<string>();
+      socket.on('message', raw => { seen.add((JSON.parse(String(raw)) as { type: string }).type); });
+      await new Promise<void>((done, fail) => { socket.once('open', () => done()); socket.once('error', fail); });
+      socket.send(JSON.stringify({ type: 'auth', token: ownerToken }));
+      socket.send(JSON.stringify({ type: 'watch', requestId: id }));
+      await expect.poll(() => seen.has('frame'), { timeout: 30_000 }).toBe(true);
+      for (const signal of signals) { child.kill(signal); await new Promise(done => setTimeout(done, 10)); }
+      await exited;
+      expect(child.signalCode, signals.join(' ')).toBeNull();
+      expect(child.exitCode, signals.join(' ')).toBe(0);
+      await expect(stat(join(directory, 'bridge.lock'))).rejects.toThrow();
+    }
+  }, 120_000);
+
+  it('keeps waiting for the phone when the bridge is too busy to say whether the code was used', async () => {
+    const answers = [429, 503, 200];
+    const server = createHttpServer((_request, response) => {
+      const status = answers.shift() ?? 200;
+      response.writeHead(status, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(status === 200 ? { state: 'claimed', name: 'Pixel' } : { error: 'Too many requests. Try again shortly.' }));
+    });
+    await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+    cleanup.push(async () => { server.closeAllConnections(); server.close(); });
+    const state = { port: (server.address() as { port: number }).port } as Parameters<typeof waitForPhone>[0];
+    const invitation = { code: 'ABCD2345', expiresAt: new Date(Date.now() + 60_000).toISOString() } as Parameters<typeof waitForPhone>[1];
+    expect(await waitForPhone(state, invitation)).toEqual({ state: 'claimed', name: 'Pixel' });
+  }, 20_000);
 
   it('rejects unknown options and routes with a plain message', async () => {
     const { common } = await workspace();

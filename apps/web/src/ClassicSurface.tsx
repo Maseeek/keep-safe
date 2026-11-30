@@ -21,6 +21,8 @@ interface Gesture {
   dragging: boolean;
   /** True after a 350ms still hold: forwards finger moves as XTEST mouse drags (sliders, drag/hold CAPTCHAs). */
   mouseDrag: boolean;
+  /** The finger left the spot it pressed. */
+  moved: boolean;
   holdTimer?: ReturnType<typeof setTimeout>;
   x: number;
   y: number;
@@ -191,6 +193,8 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
     const location = point(active.scope, event.clientX, event.clientY);
     if (!location) { cancel(); return; }
     if (active.mouseDrag) {
+      // A resting finger trembles. That is not yet a drag.
+      if (Math.hypot(event.clientX - active.startX, event.clientY - active.startY) >= 8) active.moved = true;
       active.x = location.x; active.y = location.y;
       sender.current({ type: "mouse", phase: "move", x: location.x, y: location.y });
       return;
@@ -223,7 +227,7 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
       }
       cancelScroll();
       const created: Gesture = { pointerId: event.pointerId, scope, startX: event.clientX, startY: event.clientY,
-        lastX: event.clientX, lastY: event.clientY, started: performance.now(), dragging: false, mouseDrag: false, x: location.x, y: location.y };
+        lastX: event.clientX, lastY: event.clientY, started: performance.now(), dragging: false, mouseDrag: false, moved: false, x: location.x, y: location.y };
       created.holdTimer = setTimeout(() => {
         if (gesture.current !== created || created.dragging || !valid(created.scope)) return;
         created.holdTimer = undefined;
@@ -244,7 +248,12 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
       if (active.mouseDrag) {
         gesture.current = null;
         const releasePoint = location ?? { x: active.x, y: active.y };
-        sender.current({ type: "mouse", phase: "up", x: releasePoint.x, y: releasePoint.y });
+        // A finger that rested and then left the same spot pressed it, only slowly.
+        const tap = !active.moved && !!location && valid(active.scope);
+        if (sender.current({ type: "mouse", phase: "up", x: releasePoint.x, y: releasePoint.y, ...(tap ? { tap } : {}) }) && tap) {
+          lastTapAt.current = performance.now();
+          tapped.current?.({ clientX: event.clientX, clientY: event.clientY });
+        }
         try { if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* Capture already ended. */ }
         return;
       }

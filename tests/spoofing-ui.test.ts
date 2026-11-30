@@ -27,12 +27,12 @@ describe('a page or an agent that passes for another website', () => {
     const session = {
       cdpUrl: undefined, pageUrl: undefined,
       async frame() { return { data: image, width: 500, height: 720, url, addressInView: true, navigationAvailable: true }; },
-      async input(message: { type: string }) { inputs.push(message); return message.type === 'click' || message.type === 'key' ? { editable: true, kind: 'password' } : undefined; },
+      async input(message: { type: string }) { inputs.push(message); return message.type === 'click' || message.type === 'key' || (message as { tap?: boolean }).tap === true ? { editable: true, kind: 'password' } : undefined; },
       async inspectForm() { return current; },
       onFormState(listener: (state: FormState) => void) { push = listener; return () => {}; },
       async submitForm(values: unknown, expectedOrigin?: string) { submitted.push({ values, expectedOrigin }); return { ok: true, state: current }; },
       async clickSso(provider: string, expectedOrigin?: string) { pressed.push({ provider, expectedOrigin }); return { ok: true, state: current }; },
-      ...(fill ? { async fillField(value: string, isSecret: boolean, expectedOrigin: string) { if (refuse) return { ok: false, message: refuse }; filled.push({ value, secret: isSecret, expectedOrigin }); return { ok: true }; } } : {}),
+      ...(fill ? { async fillField(value: string, isSecret: boolean, expectedOrigin: string) { if (refuse === 'fail') throw new Error('Synthetic failure.'); if (refuse) return { ok: false, message: refuse }; filled.push({ value, secret: isSecret, expectedOrigin }); return { ok: true }; } } : {}),
       async close() {},
     } as unknown as BrowserSession;
     const bridge = await createBridge({ ownerToken: 'spoof-owner', agentToken: 'spoof-agent', port: 0, staticDir: resolve('apps/web/dist'), browserFactory: async () => session });
@@ -194,8 +194,49 @@ describe('a page or an agent that passes for another website', () => {
       await fill.click();
       await page.getByRole('alert').filter({ hasText: 'The website address changed' }).waitFor();
       expect(test.filled).toHaveLength(1);
+      // A browser that failed says so at once, instead of after the longest it could have taken.
+      test.refuse('fail');
+      await fill.click();
+      await page.getByRole('alert').filter({ hasText: 'The requested action was not accepted' }).waitFor({ timeout: 5000 });
+      await expect.poll(() => fill.isEnabled(), { timeout: 5000 }).toBe(true);
     } finally { await test.close(); }
   });
+
+  it('raises the keyboard for a slow press in the live view, and not for a drag', async () => {
+    const test = await open(github, form(github));
+    const { page } = test;
+    try {
+      await page.getByRole('tab', { name: 'Live browser' }).click();
+      const screen = page.locator('.remote-screen img');
+      await screen.waitFor();
+      await page.waitForTimeout(400);
+      const box = (await screen.boundingBox())!;
+      const cdp = await page.context().newCDPSession(page);
+      const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      const touch = (type: 'touchStart' | 'touchMove' | 'touchEnd', point?: { x: number; y: number }) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [{ ...point, id: 0 }] : [] });
+      const mouse = () => test.inputs.filter(item => item.type === 'mouse');
+      const keyboard = page.locator('.live-keyboard-input');
+      const typing = () => keyboard.evaluate(element => element === document.activeElement);
+      // Held for longer than a tap. A finger is never quite still.
+      await touch('touchStart', at);
+      await page.waitForTimeout(500);
+      await touch('touchMove', { x: at.x + 2, y: at.y + 1 });
+      await touch('touchEnd');
+      await expect.poll(() => mouse().at(-1)).toMatchObject({ phase: 'up', tap: true });
+      await expect.poll(typing).toBe(true);
+      // Held and dragged, as for a slider: not a press.
+      await page.getByRole('button', { name: 'Hide keyboard', exact: true }).click();
+      await expect.poll(typing).toBe(false);
+      await touch('touchStart', at);
+      await page.waitForTimeout(500);
+      for (const step of [10, 25, 40]) await touch('touchMove', { x: at.x + step, y: at.y });
+      await touch('touchEnd');
+      await expect.poll(() => mouse().at(-1)?.phase).toBe('up');
+      expect(mouse().at(-1)!.tap).toBeUndefined();
+      await page.waitForTimeout(300);
+      expect(await typing()).toBe(false);
+    } finally { await test.close(); }
+  }, 60_000);
 
   it('fills nothing through a browser that cannot check the site', async () => {
     const test = await open(github, form(github), { fill: false });

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it } from 'vitest';
@@ -19,6 +20,7 @@ describe('MCP wire compatibility', () => {
     try {
       await server.connect(serverTransport);
       await client.connect(clientTransport);
+      expect(client.getServerVersion()).toMatchObject({ name: 'keep-safe', version: (JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string }).version });
       const tools = await client.listTools();
       expect(tools.tools.map(tool => tool.name)).toEqual(['request_login', 'get_login_request', 'wait_for_login']);
       const response = await client.callTool({ name: 'request_login', arguments: { agent: 'Any MCP client', title: 'Sign in', url: 'https://example.com/login', cdp_url: 'http://127.0.0.1:9222', ttl_seconds: 600, fields: ['Email', 'Password'] } });

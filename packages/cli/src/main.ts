@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { chmod, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -9,7 +9,7 @@ import { connectionPort } from '../../bridge/src/connection-options';
 import { BridgeAuthError, BridgeClient } from '../../mcp/src/client';
 import { createMcpServer, type LoginClient } from '../../mcp/src/server';
 import { mcpSnippet, registerAgents, type Registration } from './agents';
-import { bridgeStatus, CliError, down, ownerConfig, readState, runForeground, running, up, type DaemonState } from './daemon';
+import { bridgeStatus, CliError, down, keepSettings, ownerConfig, readState, runForeground, running, startWith, up, type DaemonState } from './daemon';
 import { invite, openInBrowser, waitForPhone, type Invitation } from './pairing';
 import { bridgeCli, configDirectory, tsxLoader } from './paths';
 import { qrHtml, terminalQr } from './qr';
@@ -55,7 +55,7 @@ Use --route tailscale to keep the connection inside your own Tailscale network i
 Docs: https://github.com/Maseeek/keep-safe#readme`;
 
 const valued = new Set(['--route', '--port', '--config-dir', '--agents', '--html']);
-const switches = new Set(['--restart', '--no-open', '--no-wait', '--no-agents', '--no-service', '--json', '--allow-local-urls', '--help', '-h']);
+const switches = new Set(['--restart', '--no-open', '--no-wait', '--no-agents', '--no-service', '--json', '--allow-local-urls']);
 
 function parse(args: string[]) {
   const values = new Map<string, string>();
@@ -180,8 +180,9 @@ async function serviceCommand(action: string | undefined, rest: string[]) {
   let result: ServiceResult;
   if (sub === 'install') {
     const previous = await readState(options.directory);
-    const port = options.port ?? previous?.port ?? Number(process.env.KEEP_SAFE_PORT ?? 4318);
-    const route: RouteChoice = options.route ?? previous?.requested ?? 'auto';
+    const { port, route } = await startWith(options.directory, options, previous);
+    await mkdir(options.directory, { recursive: true, mode: 0o700 });
+    await keepSettings(options.directory, options);
     // Stop any standalone bridge before systemd/launchd starts the managed one.
     if (previous) await down(options.directory, { keepRoute: route === 'cloudflare' || route === 'auto' }).catch(() => {});
     result = await installService({ directory: options.directory, port, route, allowLocalUrls: options.flags.has('--allow-local-urls') });
@@ -222,11 +223,32 @@ async function mcp(options: Options) {
       return call(await ready(true));
     }
   };
+  // A request lives in the bridge that took it, so asking about one never starts
+  // another. The owner may have stopped Keep Safe, and it stays stopped until an
+  // agent has something new to ask for.
+  const follow = async <T>(call: (bridge: BridgeClient) => Promise<T>): Promise<T> => {
+    const connect = async () => {
+      await starting?.catch(() => {});
+      let state = await running(options.directory);
+      // A bridge that is only slow to answer, or is being replaced, still has its record.
+      for (let attempt = 0; attempt < 8 && !state && await readState(options.directory); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        state = await running(options.directory);
+      }
+      if (!state) throw new Error('Keep Safe was stopped, and every request ended with it. Stop this login attempt. Do not retry without a new user request.');
+      return client = new BridgeClient({ url: `http://127.0.0.1:${state.port}`, token: (await ownerConfig(options.directory)).agentToken });
+    };
+    try { return await call(client ?? await connect()); }
+    catch (error) {
+      if (!(error instanceof BridgeAuthError) && !(error instanceof Error && error.message.startsWith('Cannot reach'))) throw error;
+      return call(await connect());
+    }
+  };
   const login: LoginClient = {
     create: input => attempt(bridge => bridge.create(input)),
-    get: id => attempt(bridge => bridge.get(id)),
-    wait: (id, seconds, signal) => attempt(bridge => bridge.wait(id, seconds, signal)),
-    status: () => attempt(bridge => bridge.status()),
+    get: id => follow(bridge => bridge.get(id)),
+    wait: (id, seconds, signal) => follow(bridge => bridge.wait(id, seconds, signal)),
+    status: () => follow(bridge => bridge.status()).catch(() => undefined),
   };
   void ready().catch(error => process.stderr.write(`Keep Safe: ${error instanceof Error ? error.message : 'could not start the bridge.'}\n`));
   await createMcpServer(login).connect(new StdioServerTransport());
@@ -246,8 +268,9 @@ async function passThrough(command: string, rest: string[], directory: string) {
 }
 
 async function main() {
-  const [command = 'connect', ...rest] = process.argv.slice(2);
-  if (['help', '--help', '-h'].includes(command) || rest.includes('--help') && !['doctor', 'rehearse', 'rotate-keys'].includes(command)) { console.log(help); return; }
+  // `-h` is `--help` everywhere. Anything else would run the command itself.
+  const [command = 'connect', ...rest] = process.argv.slice(2).map(item => item === '-h' ? '--help' : item);
+  if (['help', '--help'].includes(command) || rest.includes('--help') && !['doctor', 'rehearse', 'rotate-keys'].includes(command)) { console.log(help); return; }
   if (['doctor', 'rehearse', 'rotate-keys'].includes(command)) {
     const index = rest.indexOf('--config-dir');
     await passThrough(command, rest, configDirectory(index >= 0 ? rest[index + 1] : undefined));

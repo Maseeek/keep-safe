@@ -131,7 +131,7 @@ Cookies remain on the developer's computer: in memory in the hidden browser, and
 All API requests except `/api/health`, `/api/pair` and `/api/pair/status` require `Authorization: Bearer <token>`. Tokens must not be put in URL queries. A paired phone key can use owner routes, but cannot create agent requests or pair another phone.
 
 - Pairing: the owner token calls `POST /api/pairing` for `{code, expiresAt}`. A phone calls `POST /api/pair` with `{code, name}` and receives `{device, token, info}` once. `POST /api/pair/status` with `{code}` returns `{state}` as `waiting`, `claimed` or `expired`. See [architecture](architecture.md#pairing).
-- Agent or owner token: `GET /api/status` returns `{phones, notifications, browserAvailable}` counts.
+- Agent or owner token: `GET /api/status` returns `{phones, notifications, browserAvailable}` counts, and `busy` while a sign-in is open or an agent still has the browser of one.
 
 - Agent token: `POST /api/requests` with JSON matching `CreateRequestInput`; `GET /api/requests/:id` to check the result.
 - Long polling: `GET /api/requests/:id?wait=<1–30>` holds the response until the request's `updatedAt` changes, it reaches `completed`/`denied`/`expired`, or the wait ends, then returns the same body as a plain `GET`. Pass `&since=<updatedAt>` from your previous response so a change between calls returns at once. An unchanged request returns after the wait with no change in its fields. Terminal requests return immediately. Held responses are also released when the bridge stops; at most 32 are held at once and further calls answer immediately. Invalid `wait`, or `since` without `wait`, returns 400. Allow at least `wait` + 15 seconds in your HTTP client timeout. Owner tokens can use it too.

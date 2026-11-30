@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createBridge, type BridgeOptions } from '../src/server';
@@ -87,6 +88,23 @@ describe('one-time pairing codes', () => {
     expect((await bridge.call('/api/devices', undefined, ownerToken)).data.devices).toEqual([]);
   });
 
+  it('lets the QR page and the terminal ask about a code for as long as it lasts without blocking the phone', async () => {
+    const bridge = await start();
+    const { code } = await bridge.invite();
+    // Both ask every 1.5 seconds, and a tunnel puts the phone at the same address.
+    for (let asked = 0; asked < 120; asked++) expect((await bridge.call('/api/pair/status', { code })).data.state).toBe('waiting');
+    expect((await bridge.call('/api/pair', { code, name: 'Pixel' })).status).toBe(201);
+    expect((await bridge.call('/api/pair/status', { code })).data.state).toBe('claimed');
+    // A stranger's requests are still limited, and do not use up what the owner has.
+    const second = await bridge.invite();
+    const strangers: number[] = [];
+    for (let guess = 0; guess < 70; guess++) strangers.push((await bridge.call('/api/pair/status', { code: guess < 9 ? 'AAAAAAAA' : undefined }, undefined)).status);
+    expect(strangers.at(-1)).toBe(429);
+    const third = await bridge.invite();
+    expect((await bridge.call('/api/pair', { code: third.code })).status).toBe(201);
+    expect(second.code).not.toBe(third.code);
+  });
+
   it('keeps the allowed-origin check on the unauthenticated pairing route', async () => {
     const bridge = await start({ appUrl: 'https://app.example' });
     const { code } = await bridge.invite();
@@ -135,6 +153,34 @@ describe('scanning again and a changing public address', () => {
     expect((await bridge.call('/api/pair', { code: 'AAAAAAAA', device: { id: device.id, proof: relinkProof(token, 'AAAAAAAA') } })).status).toBe(401);
   });
 
+  it('proves to a paired phone that it is the computer the phone paired with, at its own addresses only', async () => {
+    const bridge = await start({ publicUrl: 'https://own-words.example' });
+    const first = await bridge.call('/api/pair', { code: (await bridge.invite()).code, name: 'Pixel' });
+    const { token, device } = first.data as { token: string; device: { id: string } };
+    const key = createHash('sha256').update(token).digest();
+    const sign = (message: string) => createHmac('sha256', key).update(message).digest('hex');
+    const scan = async (address: string) => {
+      const { code } = await bridge.invite();
+      return { code, answer: await bridge.call('/api/pair', { code, device: { id: device.id, address, proof: sign(`keep-safe-relink:${code}:${address}`) } }) };
+    };
+    for (const address of [bridge.url, bridge.url.replace('127.0.0.1', 'localhost'), 'https://own-words.example']) {
+      const { code, answer } = await scan(address);
+      expect(answer.status, address).toBe(200);
+      expect(answer.data.relinked).toBe(true);
+      expect(answer.data.proof, address).toBe(sign(`keep-safe-relinked:${code}:${address}:${answer.data.info.e2eePublicKey}`));
+    }
+    // Someone in between passes the phone's proof on. It names an address this bridge
+    // does not have, so they get no answer that would make the phone trust them.
+    const { answer } = await scan('https://in-between.example');
+    expect(answer.data.relinked).toBeUndefined();
+    expect(answer.data.proof).toBeUndefined();
+    expect(answer.data.device.id).not.toBe(device.id);
+    // Nor can a proof made for one address be used for another.
+    const { code } = await bridge.invite();
+    const moved = await bridge.call('/api/pair', { code, device: { id: device.id, address: bridge.url, proof: sign(`keep-safe-relink:${code}:https://own-words.example`) } });
+    expect(moved.data.relinked).toBeUndefined();
+  });
+
   it('builds the pairing link from the current public address and accepts that origin', async () => {
     let address: string | undefined;
     let state = 'starting';
@@ -142,7 +188,7 @@ describe('scanning again and a changing public address', () => {
     // No address yet: a code would be useless, so none is created.
     const early = await bridge.call('/api/pairing', {}, ownerToken);
     expect(early.status).toBe(503);
-    expect((await bridge.call('/api/status', undefined, agentToken)).data).toMatchObject({ link: 'starting', version: '0.11.0' });
+    expect((await bridge.call('/api/status', undefined, agentToken)).data).toMatchObject({ link: 'starting', version: (JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string }).version });
     expect((await bridge.call('/api/status', undefined, agentToken)).data.publicUrl).toBeUndefined();
 
     address = 'https://first-words.trycloudflare.com'; state = 'ready';

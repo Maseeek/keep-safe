@@ -1,6 +1,7 @@
 import { timingSafeEqual, randomUUID, randomInt } from 'node:crypto';
 import { createServer, type ClientRequest, type IncomingMessage, type RequestOptions, type ServerResponse } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
+import { readFileSync } from 'node:fs';
 import { readFile, stat, realpath } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -52,10 +53,17 @@ export interface BridgeOptions {
   link?: { url(): string | undefined; state(): string; ready(timeoutMs: number): Promise<boolean> };
 }
 
+/** The release this bridge runs, from the package it belongs to. */
+const release = (JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
 interface Entry {
   request: LoginRequest;
   cdpUrl?: string;
+  /** The saved site session this request's browser is signed in with, or was saved as. */
   profileId?: string;
+  /** Set while this request's browser has that session's folder open. One that
+   * was only saved into it, from a folder of its own, does not. */
+  profileDir?: string;
   browser?: BrowserSession;
   opening?: Promise<BrowserSession>;
   controller?: Client;
@@ -250,7 +258,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: '0.11.0', browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -268,12 +276,24 @@ export async function createBridge(options: BridgeOptions) {
   const pairingCodes = new Map<string, { expiresAt: number; claimed?: { name: string; at: number } }>();
   let pairingFailures = 0;
   const prunePairing = () => { for (const [code, item] of pairingCodes) if (now() >= item.expiresAt + (item.claimed ? 120_000 : 0)) pairingCodes.delete(code); };
-  function findPairing(value: unknown) {
+  /** Every address a phone can reach this bridge at. */
+  const ownAddress = (value: unknown) => typeof value === 'string' &&
+    [options.link?.url(), options.publicUrl, ...(options.extraOrigins ?? []), localUrl, localUrl.replace('127.0.0.1', 'localhost')]
+      .some(address => !!address && new URL(address).origin === value);
+  function knownPairing(value: unknown) {
     prunePairing();
     const supplied = typeof value === 'string' ? value.toUpperCase().replace(/[^A-Z0-9]/g, '') : '';
     let found: { code: string; item: { expiresAt: number; claimed?: { name: string; at: number } } } | undefined;
     for (const [code, item] of pairingCodes) if (equalToken(supplied, code)) found = { code, item };
-    if (found) return found;
+    return found;
+  }
+  /** A phone's scan, the QR page and the terminal that waits for it all arrive
+   * from one address. Whoever knows a code has an allowance of its own, so they
+   * cannot use up each other's, and neither can a stranger's requests. */
+  function pairingFrom(request: IncomingMessage, value: unknown) {
+    const known = knownPairing(value);
+    rate(request, known ? `pairing:${known.code}` : undefined);
+    if (known) return known;
     // Guessing must not be free: ten misses cancel every unclaimed code.
     if (++pairingFailures >= 10) { pairingFailures = 0; for (const [code, item] of pairingCodes) if (!item.claimed) pairingCodes.delete(code); }
     return undefined;
@@ -422,13 +442,30 @@ export async function createBridge(options: BridgeOptions) {
     if (!browser) return Promise.resolve();
     // Retain the reference until close succeeds. Other expiry/cleanup calls must
     // not remove a record while its browser is still closing, or after a failure.
-    const closing = Promise.resolve().then(() => browser.close()).then(() => {
+    const closing = Promise.resolve().then(() => browser.close()).then(async () => {
+      // A session that was wiped or ended while this browser had its folder open
+      // can have been written back since.
+      const dir = entry.profileDir;
+      entry.profileDir = undefined;
+      if (dir) await profiles.discard(dir).catch(() => {});
       if (entry.browser === browser) entry.browser = undefined;
     }, () => { /* A later expiry pass can retry this browser without losing its reference. */ }).finally(() => {
       if (entry.closing === closing) entry.closing = undefined;
     });
     entry.closing = closing;
     return closing;
+  }
+  /** Whether another request's browser has a saved session's folder open. */
+  function profileInUse(dir: string, except: Entry) {
+    return [...entries.values()].some(other => other !== except && other.profileDir === dir && (other.browser || other.opening || other.closing));
+  }
+  /** The saved session this request's browser was opened on is gone. */
+  const wiped = (entry: Entry) => !!entry.profileDir && !(entry.profileId && profiles.getById(entry.profileId));
+  /** Closes a browser on a saved session that was wiped. What it showed is nobody's any more. */
+  async function discardBrowser(entry: Entry) {
+    await closeEntry(entry);
+    entry.profileId = undefined;
+    delete entry.request.savedSession;
   }
   function removable(entry: Entry) {
     return terminal.has(entry.request.status) && now() >= Date.parse(entry.request.expiresAt) &&
@@ -628,6 +665,22 @@ export async function createBridge(options: BridgeOptions) {
     });
     return feed;
   }
+  /** Opens a request's browser, with the website's saved session if there is one and nothing else has it open. */
+  async function openFor(entry: Entry, viewport?: ViewportRequest) {
+    if (!entry.opening) {
+      if ([...entries.values()].filter(item => item.browser || item.opening).length >= 5) throw new Error('Five browser sessions are already open. Complete or expire an existing session first.');
+      const saved = entry.cdpUrl ? undefined : profiles.getByOrigin(entry.request.origin);
+      entry.profileDir = saved && !profileInUse(saved.dir, entry) ? saved.dir : undefined;
+      if (saved && entry.profileDir) {
+        entry.profileId = saved.profile.id;
+        void profiles.touch(saved.profile.id).catch(() => {});
+      }
+      entry.opening = (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}), ...(entry.profileDir ? { profileDir: entry.profileDir } : {}) });
+    }
+    const opened = await entry.opening;
+    entry.opening = undefined;
+    entry.browser = opened;
+  }
   async function watch(client: Client, id: unknown, requestedViewport?: unknown, stream?: unknown, acks?: unknown) {
     if (typeof id !== 'string') throw new Error('Choose a valid request.');
     const viewport = viewportOf(requestedViewport);
@@ -641,22 +694,29 @@ export async function createBridge(options: BridgeOptions) {
     // Frames of an earlier view no longer hold this one back.
     client.acked = client.seq;
     entry.controller = client;
+    const watching = () => entry.controller === client && active(entry, client) && ['approved', 'active'].includes(entry.request.status);
     try {
+      // One that is on its way out is never shown.
+      if (entry.closing) { await entry.closing; if (!watching()) return; }
       if (!entry.browser) {
-        if (!entry.opening && [...entries.values()].filter(item => item.browser || item.opening).length >= 5) throw new Error('Five browser sessions are already open. Complete or expire an existing session first.');
-        const saved = !entry.cdpUrl ? profiles.getByOrigin(entry.request.origin) : undefined;
-        const profileBusy = saved ? [...entries.values()].some(other => other !== entry && other.profileId === saved.profile.id && (other.browser || other.opening)) : false;
-        const profileDir = saved && !profileBusy ? saved.dir : undefined;
-        if (saved && profileDir) {
-          entry.profileId = saved.profile.id;
-          void profiles.touch(saved.profile.id).catch(() => {});
+        await openFor(entry, viewport);
+        // Wiped while it opened: nobody is shown that session. They get a browser without it.
+        if (wiped(entry)) {
+          await discardBrowser(entry);
+          if (entry.controller || client.watching || !['approved', 'active'].includes(entry.request.status) || entry.finalizing) return;
+          entry.controller = client;
+          client.watching = id;
+          if (!watching()) { unwatch(client); return; }
+          await openFor(entry, viewport);
         }
-        entry.opening ??= (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}), ...(profileDir ? { profileDir } : {}) });
-        entry.browser = await entry.opening;
-        entry.opening = undefined;
       } else if (viewport) await entry.browser.resize?.(viewport).catch(() => { /* The previous size stays usable. */ });
       if (now() >= Date.parse(entry.request.expiresAt) || ['denied', 'expired'].includes(entry.request.status)) { await closeEntry(entry); return; }
-      if (!active(entry, client)) return;
+      if (!active(entry, client) || !entry.browser) return;
+      // It may have been opened to check a saved session without them.
+      if (entry.browser.attend) {
+        try { await entry.browser.attend(); } catch (error) { await closeEntry(entry); throw error; }
+        if (!watching() || !entry.browser) return;
+      }
       entry.request.status = 'active';
       entry.request.updatedAt = new Date(now()).toISOString();
       broadcast();
@@ -666,7 +726,7 @@ export async function createBridge(options: BridgeOptions) {
       }
       await frame(entry, client);
       if (active(entry, client)) client.frames = startFrames(entry, client);
-    } catch { unwatch(client); entry.opening = undefined; throw new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.'); }
+    } catch { unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined; throw new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.'); }
   }
   async function handleMessage(client: Client, message: Record<string, unknown> | undefined, move?: number) {
     // Receipt can precede a close while an earlier browser operation holds the
@@ -1045,19 +1105,17 @@ export async function createBridge(options: BridgeOptions) {
     // Pairing by one-time code. The code is the only credential here, so both
     // routes share the unauthenticated rate bucket and count wrong guesses.
     if (url.pathname === '/api/pair/status' && request.method === 'POST') {
-      rate(request);
       const body = await jsonBody(request);
-      const found = findPairing(body.code);
+      const found = pairingFrom(request, body.code);
       const state: PairingState = !found || (!found.item.claimed && now() >= found.item.expiresAt) ? 'expired' : found.item.claimed ? 'claimed' : 'waiting';
       const link = found && state === 'waiting' ? pairingLink(found.code) : undefined;
       json(response, 200, { state, ...(found?.item.claimed ? { name: found.item.claimed.name } : {}), ...(found && state === 'waiting' ? { expiresAt: new Date(found.item.expiresAt).toISOString(), ...(link ? { link } : {}) } : {}) }); return;
     }
     if (url.pathname === '/api/pair' && request.method === 'POST') {
-      rate(request);
       const body = await jsonBody(request);
+      const found = pairingFrom(request, body.code);
       const name = safeText(body.name, 'Device name', 80, 'Phone');
       const e2eePublicKey = body.e2eePublicKey === undefined ? undefined : (isValidE2eePublicKey(body.e2eePublicKey) ? body.e2eePublicKey : (() => { throw new HttpError(400, 'Invalid device encryption key.'); })());
-      const found = findPairing(body.code);
       if (!found || found.item.claimed || now() >= found.item.expiresAt) throw new HttpError(401, 'This pairing code is not valid any more. Create a fresh one on your computer.');
       // Single use: mark before the first await so a second claim cannot race it.
       const claim = { name, at: now() };
@@ -1065,7 +1123,12 @@ export async function createBridge(options: BridgeOptions) {
       // A phone that is already paired and scans again keeps its key: only
       // the address it uses changes. It proves the key instead of sending it.
       const again = body.device && typeof body.device === 'object' && !Array.isArray(body.device) ? body.device as Record<string, unknown> : undefined;
-      const known = again ? devices.prove(again.id, `keep-safe-relink:${found.code}`, again.proof) : undefined;
+      // It names the address it was given, and this bridge answers only for its
+      // own. Someone in between, who passes both on, is left with an answer for
+      // an address that is not theirs. A phone page from before this names none.
+      const address = again?.address;
+      const known = !again || (address !== undefined && !ownAddress(address)) ? undefined
+        : devices.prove(again.id, `keep-safe-relink:${found.code}${address === undefined ? '' : `:${String(address)}`}`, again.proof);
       if (known) {
         if (e2eePublicKey) {
           if (known.e2eePublicKey && known.e2eePublicKey !== e2eePublicKey) {
@@ -1076,7 +1139,8 @@ export async function createBridge(options: BridgeOptions) {
         }
         claim.name = known.name;
         pairingFailures = 0;
-        json(response, 200, { device: e2eePublicKey ? { ...known, e2eePublicKey } : known, relinked: true, info }); return;
+        const answer = address === undefined ? undefined : devices.answer(known.id, `keep-safe-relinked:${found.code}:${String(address)}:${e2eeKeys.publicKey}`);
+        json(response, 200, { device: e2eePublicKey ? { ...known, e2eePublicKey } : known, relinked: true, ...(answer ? { proof: answer } : {}), info }); return;
       }
       const pairing = devicePairing.then(() => devices.pair(name, e2eePublicKey));
       devicePairing = pairing.then(() => {}, () => {});
@@ -1182,7 +1246,9 @@ export async function createBridge(options: BridgeOptions) {
           throw new HttpError(msg.includes('not found') ? 404 : 400, msg);
         }
       }
-      // Close any browser session currently holding this profile directory before wiping it.
+      // Close every browser signed in with this session before wiping it. One that
+      // is still opening is closed as soon as it has, by whoever opened it: from
+      // here on the session does not exist, and nobody is shown or handed it.
       await Promise.all([...entries.values()].filter(item => item.profileId === profileId).map(item => closeEntry(item)));
       const removed = await profiles.revoke(profileId);
       if (!removed) throw new HttpError(404, 'Saved site session not found.');
@@ -1193,7 +1259,7 @@ export async function createBridge(options: BridgeOptions) {
       json(response, 200, { ok: true }); return;
     }
     // Counts only: lets an agent tell its user that no phone is paired yet.
-    if (url.pathname === '/api/status' && request.method === 'GET') { json(response, 200, { phones: devices.list().length, notifications: subscriptions.size, browserAvailable: info.browserAvailable, ...(managedBrowser ? { browser: managedBrowser } : {}), ...(desktopSignIn ? { signIn: desktopSignIn.server.kind } : {}), version: info.version, ...(options.link ? { link: options.link.state(), ...(options.link.url() ? { publicUrl: options.link.url() } : {}) } : {}) }); return; }
+    if (url.pathname === '/api/status' && request.method === 'GET') { json(response, 200, { phones: devices.list().length, notifications: subscriptions.size, browserAvailable: info.browserAvailable, busy: [...entries.values()].some(entry => !terminal.has(entry.request.status) || entry.browser || entry.opening), ...(managedBrowser ? { browser: managedBrowser } : {}), ...(desktopSignIn ? { signIn: desktopSignIn.server.kind } : {}), version: info.version, ...(options.link ? { link: options.link.state(), ...(options.link.url() ? { publicUrl: options.link.url() } : {}) } : {}) }); return; }
     if (url.pathname === '/api/info' && request.method === 'GET') { if (!owner) throw new HttpError(403, 'Owner access is required.'); json(response, 200, info); return; }
     if (url.pathname === '/api/history/clear' && request.method === 'POST') {
       requireOwner();
@@ -1247,14 +1313,15 @@ export async function createBridge(options: BridgeOptions) {
         notifications.add(notification);
         void notification.then(() => notifications.delete(notification));
       };
-      const profileBusy = savedProfile ? [...entries.values()].some(other => other !== createdEntry && other.profileId === savedProfile.profile.id && (other.browser || other.opening)) : false;
-      if (savedProfile && savedProfile.profile.autoApprove && !savedProfile.profile.highRisk && !profileBusy && !stopping) {
+      if (savedProfile && savedProfile.profile.autoApprove && !savedProfile.profile.highRisk && !profileInUse(savedProfile.dir, createdEntry) && !stopping) {
         // Auto-approve low-risk saved session only if the website still recognizes the cookies.
         createdEntry.profileId = savedProfile.profile.id;
+        createdEntry.profileDir = savedProfile.dir;
         const opening = (options.browserFactory ?? openBrowser)({
           url: item.url,
           allowLocalUrls: !!options.allowLocalUrls,
           profileDir: savedProfile.dir,
+          unattended: true,
         });
         createdEntry.opening = opening;
         void opening.then(async browser => {
@@ -1267,10 +1334,14 @@ export async function createBridge(options: BridgeOptions) {
           // The owner approved it themselves while the browser opened. From then
           // on only they hand it back, and the browser stays theirs.
           const owners = () => createdEntry.request.status === 'approved' || createdEntry.request.status === 'active';
+          // They wiped the session, or took back its auto-approve, meanwhile.
+          const allowed = () => profiles.getById(savedProfile.profile.id)?.profile.autoApprove === true;
           if (owners()) return;
+          const ask = async () => { await closeEntry(createdEntry); if (!stopping && createdEntry.request.status === 'pending') sendNotification(); };
+          if (!allowed()) { await ask(); return; }
           const form = await browser.inspectForm?.().catch(() => undefined);
           if (owners()) return;
-          if (!form || form.origin !== item.origin || ['credentials', 'otp', 'challenge'].includes(form.stage)) {
+          if (!allowed() || !form || form.origin !== item.origin || ['credentials', 'otp', 'challenge'].includes(form.stage)) {
             // Session expired, 2FA, another site, or a page that could not be read:
             // only a page seen to be past sign-in on this site goes to the agent unattended.
             await closeEntry(createdEntry);
@@ -1283,6 +1354,7 @@ export async function createBridge(options: BridgeOptions) {
             await closeEntry(createdEntry);
             return;
           }
+          if (!allowed()) { await ask(); return; }
           // Nothing is awaited between the checks above and the outcome, so an
           // approval or a decline comes before it or finds the request ended.
           createdEntry.request.status = 'completed';
@@ -1292,6 +1364,7 @@ export async function createBridge(options: BridgeOptions) {
           await profiles.touch(savedProfile.profile.id).catch(() => {});
         }).catch(async () => {
           createdEntry.opening = undefined;
+          if (!createdEntry.browser) createdEntry.profileDir = undefined;
           // Whoever approved it meanwhile sees the failure, or still has the browser.
           if (createdEntry.request.status === 'approved' || createdEntry.request.status === 'active') return;
           await closeEntry(createdEntry);
@@ -1325,14 +1398,19 @@ export async function createBridge(options: BridgeOptions) {
       if (request.method !== 'POST' || !match[2]) throw new HttpError(405, 'Method not allowed.');
       if (!owner) throw new HttpError(403, 'Owner access is required.');
       const action = match[2];
-      if (entry.finalizing) throw new HttpError(409, 'This request is already being handed back.');
-      if (terminal.has(entry.request.status)) throw new HttpError(409, 'This request has already ended.');
-      if (action === 'approve' && entry.request.status !== 'pending') throw new HttpError(409, 'This request is already approved.');
-      if (action === 'complete' && !['approved', 'active'].includes(entry.request.status)) throw new HttpError(409, 'Approve this request before completing it.');
+      const checkOpen = () => {
+        if (entry.finalizing) throw new HttpError(409, 'This request is already being handed back.');
+        if (terminal.has(entry.request.status)) throw new HttpError(409, 'This request has already ended.');
+        if (action === 'approve' && entry.request.status !== 'pending') throw new HttpError(409, 'This request is already approved.');
+        if (action === 'complete' && !['approved', 'active'].includes(entry.request.status)) throw new HttpError(409, 'Approve this request before completing it.');
+      };
+      checkOpen();
       let keepSignedIn: { ttlHours?: number; autoApprove?: boolean } | undefined;
       if (action === 'complete' && request.headers['content-type']?.startsWith('application/json')) {
         const body = await jsonBody(request);
         requireOwner();
+        // A decline, or a handback from another phone, can have come while the body did.
+        checkOpen();
         if (body.keepSignedIn !== undefined && body.keepSignedIn !== false) {
           if (!profiles.enabled) throw new HttpError(409, 'Persistent site profiles are not enabled on this bridge.');
           if (entry.cdpUrl) throw new HttpError(400, 'Persistent site profiles are only available for Keep Safe managed browsers.');
@@ -1369,7 +1447,12 @@ export async function createBridge(options: BridgeOptions) {
           }
           if (entry.opening) entry.browser = await entry.opening;
           if (now() >= Date.parse(entry.request.expiresAt) || entry.request.status === 'expired') { await expire(); throw new HttpError(409, 'This request has expired.'); }
+          if (wiped(entry)) await discardBrowser(entry);
           if (!entry.browser) throw new HttpError(409, 'Open the browser session before completing the handoff.');
+          if (keepSignedIn) {
+            // A second browser on a folder that one has open would damage what it keeps there.
+            if (profileInUse(profiles.dirFor(entry.request.origin), entry)) throw new HttpError(409, 'The saved session for this site is open in another sign-in. Hand this one back without keeping it signed in, or finish the other one first.');
+          }
           await entry.browser.prepareHandoff?.();
           if (keepSignedIn) {
             let record;
@@ -1381,6 +1464,8 @@ export async function createBridge(options: BridgeOptions) {
           }
           requireOwner();
           if (now() >= Date.parse(entry.request.expiresAt)) { await expire(); throw new HttpError(409, 'This request has expired.'); }
+          // Its saved session was wiped meanwhile, and the browser closed with it.
+          if (!entry.browser || entry.closing) throw new HttpError(409, 'The browser was closed before it was handed back. Open the session again.');
           prepared = true;
         } catch (error) {
           if (now() >= Date.parse(entry.request.expiresAt) || entry.request.status === 'expired') { await expire(); throw new HttpError(409, 'This request has expired.'); }

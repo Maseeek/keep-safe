@@ -99,6 +99,43 @@ describe('the site a sign-in form is for', () => {
     } finally { await test.close(); }
   });
 
+  it('saves a login only for the site whose box the owner ticked', async () => {
+    const test = await open(ready(requested), [], true);
+    const { page } = test;
+    const savedFor = () => page.evaluate(() => (JSON.parse(localStorage.getItem('keep-safe.vault.v1') ?? '{"entries":[]}') as { entries: Array<{ origin: string }> }).entries.map(entry => entry.origin).sort());
+    const tick = page.getByRole('checkbox', { name: /Save .*login on this phone/ });
+    const submit = async () => {
+      await page.locator('#guided-username').fill('owner@example.invalid');
+      await page.locator('#guided-password').fill('synthetic-site-form-9');
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    };
+    try {
+      const before = await savedFor();
+      await tick.check();
+      // The page moved on before anything was sent.
+      test.push(ready(elsewhere));
+      await page.getByRole('heading', { name: 'Sign in to accounts.example.net' }).waitFor();
+      expect(await tick.isChecked()).toBe(false);
+      await submit();
+      await expect.poll(() => test.submitted.length).toBe(1);
+      expect(await savedFor()).toEqual(before);
+      // Nor where there is no box to tick, because the connection is not protected.
+      test.push(ready(requested));
+      await page.getByRole('heading', { name: 'Sign in to accounts.example.com' }).waitFor();
+      await tick.check();
+      test.push(ready('http://accounts.example.com'));
+      await expect.poll(() => tick.count()).toBe(0);
+      await submit();
+      await expect.poll(() => test.submitted.length).toBe(2);
+      expect(await savedFor()).toEqual(before);
+      // And where it was ticked, it is saved.
+      test.push(ready(requested));
+      await tick.check();
+      await submit();
+      await expect.poll(savedFor).toEqual([...before, requested].sort());
+    } finally { await test.close(); }
+  }, 60_000);
+
   it('says why nothing was typed when the page turned out to be another site', async () => {
     const test = await open(ready(requested), [{ ok: false, message: 'The website address changed, so nothing more was typed. Check the address and try again.', state: ready(elsewhere) }]);
     try {
