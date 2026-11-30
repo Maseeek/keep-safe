@@ -141,6 +141,11 @@ function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
   return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
 }
+/** The address a request asks for. Anyone who can reach the bridge chooses the
+ * text, and some of it, such as "//", is no address at all. */
+function requestAddress(request: IncomingMessage): URL | undefined {
+  try { return new URL(request.url ?? '/', 'http://localhost'); } catch { return undefined; }
+}
 function safeText(value: unknown, name: string, max: number, fallback?: string, lines = false) {
   if (value === undefined && fallback !== undefined) return fallback;
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) throw new HttpError(400, `${name} must be 1–${max} characters.`);
@@ -1010,7 +1015,8 @@ export async function createBridge(options: BridgeOptions) {
     response.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     response.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     if (request.method === 'OPTIONS') { response.writeHead(204); response.end(); return; }
-    const url = new URL(request.url ?? '/', 'http://localhost');
+    const url = requestAddress(request);
+    if (!url) throw new HttpError(400, 'Malformed URL path.');
     if (url.pathname === '/api/health' && request.method === 'GET') { json(response, 200, { ok: true }); return; }
     if (!url.pathname.startsWith('/api/')) {
       if (request.method !== 'GET' || !options.staticDir) throw new HttpError(404, 'Not found.');
@@ -1258,7 +1264,12 @@ export async function createBridge(options: BridgeOptions) {
             await closeEntry(createdEntry);
             return;
           }
+          // The owner approved it themselves while the browser opened. From then
+          // on only they hand it back, and the browser stays theirs.
+          const owners = () => createdEntry.request.status === 'approved' || createdEntry.request.status === 'active';
+          if (owners()) return;
           const form = await browser.inspectForm?.().catch(() => undefined);
+          if (owners()) return;
           if (!form || form.origin !== item.origin || ['credentials', 'otp', 'challenge'].includes(form.stage)) {
             // Session expired, 2FA, another site, or a page that could not be read:
             // only a page seen to be past sign-in on this site goes to the agent unattended.
@@ -1267,17 +1278,22 @@ export async function createBridge(options: BridgeOptions) {
             return;
           }
           await browser.prepareHandoff?.();
+          if (owners()) return;
           if (stopping || terminal.has(createdEntry.request.status) || now() >= Date.parse(createdEntry.request.expiresAt)) {
             await closeEntry(createdEntry);
             return;
           }
-          await profiles.touch(savedProfile.profile.id).catch(() => {});
+          // Nothing is awaited between the checks above and the outcome, so an
+          // approval or a decline comes before it or finds the request ended.
           createdEntry.request.status = 'completed';
           createdEntry.request.savedSession = { profileId: savedProfile.profile.id, expiresAt: savedProfile.profile.expiresAt, autoApproved: true };
           createdEntry.request.updatedAt = new Date(now()).toISOString();
           broadcast();
+          await profiles.touch(savedProfile.profile.id).catch(() => {});
         }).catch(async () => {
           createdEntry.opening = undefined;
+          // Whoever approved it meanwhile sees the failure, or still has the browser.
+          if (createdEntry.request.status === 'approved' || createdEntry.request.status === 'active') return;
           await closeEntry(createdEntry);
           if (!stopping && createdEntry.request.status === 'pending') sendNotification();
         });
@@ -1405,7 +1421,12 @@ export async function createBridge(options: BridgeOptions) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 32_768, perMessageDeflate: false });
   const upgrade = (request: IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
     if (stopping) { socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n', () => socket.destroy()); return; }
-    const url = new URL(request.url ?? '/', 'http://localhost');
+    // Nothing above this listener catches an error, so one would end the bridge
+    // for every phone and agent: not a target that is no address, such as "//",
+    // and not a connection that breaks before the upgrade.
+    socket.on('error', () => socket.destroy());
+    const url = requestAddress(request);
+    if (!url) { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n', () => socket.destroy()); return; }
     if (url.pathname !== '/ws' || url.search || (request.headers.origin && !allowedOrigin(request.headers.origin))) { socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
     if (clients.size >= 10) { socket.destroy(); return; }
     sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws));

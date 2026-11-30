@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile } from 'node:fs/promises';
+import { access, chmod, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { SiteProfile } from '../../shared/src/protocol';
 import { initializeProfileDir, removeProfile } from './chrome';
@@ -29,7 +29,8 @@ const highRiskHostPattern = /(^|\.)(bank|banking|pay|payments|wallet|sso|auth|ac
  * origins always require manual owner approval and cannot enable auto-approve. */
 export function isHighRiskOrigin(origin: string): boolean {
   let host: string;
-  try { host = new URL(origin).hostname.toLowerCase(); } catch { return true; }
+  // A dot at the end names the same site.
+  try { host = new URL(origin).hostname.toLowerCase().replace(/\.+$/, ''); } catch { return true; }
   if (highRiskDomains.some(domain => host === domain || host.endsWith(`.${domain}`))) return true;
   if (highRiskHostPattern.test(`${host}.`)) return true;
   return false;
@@ -134,7 +135,10 @@ export async function createSiteProfileStore(rootDir: string | undefined, now: (
       }
       const dirName = existing?.dirName ?? createHash('sha256').update(normalized).digest('hex').slice(0, 24);
       const dir = join(rootDir, dirName);
-      await initializeProfileDir(dir);
+      // A folder without a record is left from an ended session and still holds
+      // its sign-in. One with a record is set up already, and a browser may have it open.
+      if (!existing) await removeProfile(dir);
+      if (!await access(dir).then(() => true, () => false)) await initializeProfileDir(dir);
       const item: StoredSiteProfile = {
         id: existing?.id ?? randomUUID(),
         origin: normalized,

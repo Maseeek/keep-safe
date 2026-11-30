@@ -233,7 +233,8 @@ async function mcp(options: Options) {
 }
 
 async function passThrough(command: string, rest: string[], directory: string) {
-  const state = await readState(directory);
+  // The bridge knows its address now. The recorded one can be older, or not there yet.
+  const state = (command === 'doctor' ? await running(directory) : undefined) ?? await readState(directory);
   const has = (flag: string) => rest.includes(flag);
   const args = [command, ...rest,
     ...(has('--config-dir') ? [] : ['--config-dir', directory]),

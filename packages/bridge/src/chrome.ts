@@ -68,6 +68,8 @@ export interface ChromeProcess {
   /** Loopback debugging address of this Chrome, read from the file Chrome writes. */
   port: number;
   endpoint: string;
+  /** Whether Chrome has ended by itself within this time. */
+  waitForExit(milliseconds: number): Promise<boolean>;
   /** Ends Chrome. Deletes its temporary profile, cookies included, unless the caller supplied the profile. */
   close(): Promise<void>;
 }
@@ -106,7 +108,7 @@ export async function initializeProfileDir(profile: string): Promise<void> {
   // No file picker, so an upload button cannot reach the computer's files.
   await writeFile(join(profile, 'Local State'), JSON.stringify({ select_file_dialogs: { allowed: false } }), { mode: 0o600 });
   // Chrome opens mail links, folders and other apps with xdg-open. This one opens nothing.
-  await mkdir(join(profile, 'bin'), { mode: 0o700 });
+  await mkdir(join(profile, 'bin'), { recursive: true, mode: 0o700 });
   await writeFile(join(profile, 'bin', 'xdg-open'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
 }
 
@@ -227,7 +229,7 @@ export async function launchChrome(options: ChromeOptions & { restore?: boolean 
     const deadline = Date.now() + 20_000;
     while (!chrome.exited() && Date.now() < deadline) {
       const [port, path] = (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n');
-      if (/^\d{2,5}$/.test(port ?? '') && path?.startsWith('/devtools/browser/')) return { port: Number(port), endpoint: `ws://127.0.0.1:${port}${path.trim()}`, close };
+      if (/^\d{2,5}$/.test(port ?? '') && path?.startsWith('/devtools/browser/')) return { port: Number(port), endpoint: `ws://127.0.0.1:${port}${path.trim()}`, waitForExit: chrome.waitForExit, close };
       await new Promise<void>(resolve => { setTimeout(resolve, 50); });
     }
     throw new Error('Google Chrome did not start.');

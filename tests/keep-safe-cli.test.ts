@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -174,6 +174,59 @@ setInterval(() => {}, 1000);
     expect(Date.now() - started).toBeLessThan(10_000);
     await expect(fetch(`${base}/api/health`)).rejects.toThrow();
   }, 90_000);
+
+  it('never stops a program that only has the process number of a bridge from before a restart', async () => {
+    const { directory, port, common } = await workspace();
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    cleanup.push(async () => { bystander.kill('SIGKILL'); });
+    const leftover = async () => {
+      await writeFile(join(directory, 'daemon.json'), JSON.stringify({ version: 1, pid: bystander.pid, port, startedAt: new Date().toISOString(), route: { kind: 'local', publicUrl: `http://127.0.0.1:${port}`, appUrl: `http://127.0.0.1:${port}`, listen: [], allowOrigins: [], tailnetHttp: false, stable: true, notes: [] } }));
+      // The computer lost power, so the lock is still there too.
+      await writeFile(join(directory, 'bridge.lock'), JSON.stringify({ version: 1, pid: bystander.pid, hostname: hostname(), purpose: 'bridge', nonce: randomUUID(), createdAt: new Date().toISOString() }));
+    };
+    await leftover();
+    expect(JSON.parse((await run(['status', '--json', ...common])).stdout)).toEqual({ running: false });
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe was not running.');
+    expect(bystander.exitCode ?? bystander.signalCode).toBeNull();
+    await leftover();
+    const started = await run(['up', '--route', 'local', '--json', ...common]);
+    expect(started.stderr).toBe('');
+    expect(JSON.parse(started.stdout)).toMatchObject({ started: true, port });
+    expect(bystander.exitCode ?? bystander.signalCode).toBeNull();
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
+    expect(bystander.exitCode ?? bystander.signalCode).toBeNull();
+  }, 90_000);
+
+  it('starts one bridge when several agents start it at the same moment, and can still stop it', async () => {
+    const { directory, port, common } = await workspace();
+    const results = await Promise.all([1, 2, 3, 4].map(() => run(['up', '--route', 'local', '--port', String(port), '--json', ...common])));
+    expect(results.map(result => [result.code, result.stderr])).toEqual(results.map(() => [0, '']));
+    const started = results.map(result => JSON.parse(result.stdout) as { started: boolean; port: number });
+    expect(started.filter(result => result.started)).toHaveLength(1);
+    expect(started.every(result => result.port === port)).toBe(true);
+    const json = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8')) as { pid: number };
+    // The recorded process is the bridge that answers, not one that found the folder locked.
+    expect((await json('daemon.json')).pid).toBe((await json('bridge.lock')).pid);
+    expect(JSON.parse((await run(['status', '--json', ...common])).stdout)).toMatchObject({ running: true, port });
+    expect(JSON.parse((await run(['up', '--json', ...common])).stdout)).toMatchObject({ started: false, port });
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
+
+    // A command that starts while another one's bridge is up but not recorded yet waits for the record.
+    expect((await run(['up', '--route', 'local', '--port', String(port), '--json', ...common])).code).toBe(0);
+    const record = await readFile(join(directory, 'daemon.json'), 'utf8');
+    await unlink(join(directory, 'daemon.json'));
+    const waiting = run(['up', '--route', 'local', '--port', String(port), '--json', ...common]);
+    await new Promise(done => setTimeout(done, 1500));
+    await writeFile(join(directory, 'daemon.json'), record);
+    expect(JSON.parse((await waiting).stdout)).toMatchObject({ started: false, port });
+
+    // A bridge that an older release lost track of can be stopped.
+    await writeFile(join(directory, 'daemon.json'), JSON.stringify({ ...JSON.parse(record) as object, pid: 999_999_999 }));
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
+    await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
+  }, 120_000);
 
   it('rejects unknown options and routes with a plain message', async () => {
     const { common } = await workspace();

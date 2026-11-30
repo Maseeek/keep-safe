@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -449,5 +452,117 @@ describe('guided form-first sign-in over bridge WebSocket', () => {
     expect(await kinds('/named')).toEqual(['email', 'password']);
     expect((await inspect('/named')).providers?.map(item => item.provider)).toEqual(['github']);
     expect((await inspect('/none')).providers).toBeUndefined();
+  }, 60_000);
+});
+
+describe('which boxes the sign-in form fills', () => {
+  const cleanup: Array<() => Promise<unknown>> = [];
+  afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close().catch(() => {}); });
+
+  /** A page in a real browser, and everything its forms sent. */
+  async function site(html: string, options: { answer?: string } = {}) {
+    const sent: string[] = [];
+    const server = createServer((request, response) => {
+      let body = '';
+      request.on('data', chunk => { body += String(chunk); });
+      request.on('end', () => {
+        if (request.method === 'POST' || request.url!.includes('?')) sent.push(`${request.url} ${body}`.trim());
+        response.setHeader('Content-Type', 'text/html; charset=utf-8');
+        response.end(request.url === '/' && request.method === 'GET' ? `<!doctype html><title>Synthetic</title>${html}` : options.answer ?? '<h1>Account</h1>');
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const browser = await chromium.launch(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {});
+    cleanup.push(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(`${origin}/`);
+    return { origin, sent, page, form: createLoginFormController(() => page, `${origin}/`) };
+  }
+  const login = [{ kind: 'username' as const, value: 'synthetic-user' }, { kind: 'password' as const, value: 'synthetic-pass' }];
+  const loginForm = '<form method=post action=/login><label>Username<input name=user></label><label>Password<input name=pass type=password></label><button>Log in</button></form>';
+
+  it.each([
+    ['a search box in the header', `<header><form action=/search><input type=text name=q placeholder="Search the site"><button>Go</button></form></header>${loginForm}`],
+    ['a search box outside any form', `<input type=text id=find aria-label="Search products">${loginForm}`],
+    ['a newsletter box', `<form action=/news method=post><input type=email name=news placeholder="Your email"><button>Subscribe</button></form>${loginForm}<form action=/news method=post><input type=email name=more placeholder="Your email"><button>Subscribe</button></form>`],
+    ['a guest checkout', `<form action=/guest method=post><label>Email<input type=email name=guest></label><button>Continue</button></form>${loginForm}`],
+  ])('signs in beside %s', async (_name, html) => {
+    const { origin, sent, form } = await site(html);
+    expect((await form.inspect()).fields.map(field => field.kind)).toEqual(['username', 'password']);
+    expect((await form.submit(login, origin)).ok).toBe(true);
+    // Nothing the owner typed went anywhere but the sign-in.
+    expect(sent).toEqual(['/login user=synthetic-user&pass=synthetic-pass']);
+  }, 60_000);
+
+  it('still finds a username box that is not in the password box’s form, and a page that only asks for a password', async () => {
+    const apart = await site('<label>Email<input type=email id=mail></label><form method=post action=/login><label>Password<input name=pass type=password></label><button>Log in</button></form>');
+    expect((await apart.form.inspect()).fields.map(field => field.kind)).toEqual(['email', 'password']);
+    const formless = await site('<header><form action=/search><input name=q></form></header><div><input aria-label="Username"><input type=password aria-label="Password"><button>Sign in</button></div>');
+    expect((await formless.form.inspect()).fields.map(field => field.kind)).toEqual(['username', 'password']);
+    const second = await site('<header><form action=/search><input name=q></form></header><form method=post action=/login><input name=pass type=password><button>Log in</button></form>');
+    expect((await second.form.inspect()).fields.map(field => field.kind)).toEqual(['password']);
+  }, 60_000);
+
+  /** One box per digit, moving the focus along as sites do. */
+  const digits = (after = '', box = 'maxlength=1') => `<form method=post action=/code><label>Verification code<input name=c0 autocomplete=one-time-code inputmode=numeric ${box}></label>${[1, 2, 3, 4, 5].map(index => `<input name=c${index} inputmode=numeric ${box} aria-label="Digit ${index + 1}">`).join('')}<button>Verify</button></form>
+<script>const boxes = [...document.querySelectorAll('input')]; boxes.forEach((box, index) => box.addEventListener('input', () => { ${after} if (box.value && boxes[index + 1]) boxes[index + 1].focus(); }));</script>`;
+  const code = [{ kind: 'otp' as const, value: '123456' }];
+  const whole = '/code c0=1&c1=2&c2=3&c3=4&c4=5&c5=6';
+
+  it.each([
+    ['moves on at once', digits()],
+    ['moves on after a moment', digits().replace('boxes[index + 1].focus()', 'setTimeout(() => boxes[index + 1].focus(), 20)')],
+    ['has narrow boxes without a length', digits('', 'style="width:40px"')],
+  ])('types a code into a page with a box per digit that %s', async (_name, html) => {
+    const { origin, sent, form } = await site(html);
+    expect((await form.inspect()).stage).toBe('otp');
+    expect(await form.submit(code, origin)).toMatchObject({ ok: true, state: { stage: 'signed-in' } });
+    expect(sent).toEqual([whole]);
+  }, 60_000);
+
+  it.each([
+    ['a box per digit', digits('if (boxes.every(item => item.value)) boxes[0].form.submit();'), whole],
+    ['one box', `<form method=post action=/code><label>Verification code<input name=code autocomplete=one-time-code maxlength=6 oninput="if (value.length === 6) form.submit()"></label><button>Verify</button></form>`, '/code code=123456'],
+  ])('sends a code once to a page with %s that sends it by itself', async (_name, html, expected) => {
+    const { origin, sent, form } = await site(html);
+    expect(await form.submit(code, origin)).toMatchObject({ ok: true, state: { stage: 'signed-in' } });
+    expect(sent).toEqual([expected]);
+  }, 60_000);
+
+  it('shows the code card again when a page refuses the code it sent by itself', async () => {
+    const again = '<!doctype html><form method=post action=/code><label>Verification code<input name=code autocomplete=one-time-code maxlength=6></label><button>Verify</button></form>';
+    const { origin, sent, form } = await site(`<form method=post action=/code><label>Verification code<input name=code autocomplete=one-time-code maxlength=6 oninput="if (value.length === 6) form.submit()"></label><button>Verify</button></form>`, { answer: again });
+    expect(await form.submit(code, origin)).toMatchObject({ ok: true, state: { stage: 'otp' } });
+    expect(sent).toEqual(['/code code=123456']);
+  }, 60_000);
+
+  it('types a code in the page as the installed bridge runs it, through tsx', async () => {
+    // tsx wraps a function inside another in a helper that no page has. These
+    // tests are compiled without it, so a page function that nests one passes
+    // all of them and fails for everybody.
+    const { origin, sent } = await site(digits());
+    const script = `import { chromium } from 'playwright';
+import { createLoginFormController } from ${JSON.stringify(pathToFileURL(resolve('packages/bridge/src/login-form.ts')).href)};
+const browser = await chromium.launch(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {});
+const page = await browser.newPage();
+await page.goto(${JSON.stringify(`${origin}/`)});
+const result = await createLoginFormController(() => page, ${JSON.stringify(`${origin}/`)}).submit([{ kind: 'otp', value: '123456' }], ${JSON.stringify(origin)});
+await browser.close();
+console.log(JSON.stringify({ ok: result.ok, message: result.message }));`;
+    const output = await new Promise<string>((done, fail) => execFile(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], { cwd: resolve('.'), timeout: 45_000 }, (error, stdout, stderr) => error ? fail(new Error(stderr)) : done(stdout)));
+    expect(JSON.parse(output)).toEqual({ ok: true });
+    expect(sent).toEqual([whole]);
+  }, 60_000);
+
+  it('does not follow the focus of a code out of its own boxes', async () => {
+    // Another form, another kind of box, and an ordinary box beside the first.
+    for (const target of ['<form><input id=other maxlength=1 inputmode=numeric></form>', '', '']) {
+      const beside = target ? '' : '<input id=other name=other>';
+      const { origin, page, form } = await site(`<form method=post action=/code><label>Verification code<input id=first name=c0 autocomplete=one-time-code maxlength=1></label>${beside}<button>Verify</button></form>${target}<script>first.addEventListener('input', () => other.focus())</script>`);
+      expect((await form.submit(code, origin)).ok).toBe(false);
+      expect((await page.locator('#other').inputValue()).length).toBeLessThanOrEqual(1);
+    }
   }, 60_000);
 });
