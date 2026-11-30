@@ -42,9 +42,14 @@ export interface ServiceResult {
 }
 
 function systemdQuote(value: string): string {
-  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$').replace(/%/g, '%%');
+  const escaped = value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/%/g, '%%');
   return `"${escaped}"`;
 }
+/** Only a command line has variables to escape. In `Environment=` a `$` is a `$`. */
+const systemdArgument = (value: string) => systemdQuote(value.replace(/\$/g, '$$$$'));
+/** `WorkingDirectory=` takes the rest of its line as the path. A quote would be part
+ * of it, and systemd refuses to start a unit whose path does not begin with "/". */
+const systemdPath = (value: string) => value.replace(/%/g, '%%');
 
 function xmlEscape(value: string): string {
   return value
@@ -64,7 +69,9 @@ function commandArgs(options: ServiceOptions): string[] {
     ...(options.allowLocalUrls ? ['--allow-local-urls'] : []),
   ];
   if (options.npx ?? runningFromNpx) {
-    return ['npx', '--yes', installSpec, ...runArgs];
+    // systemd and launchd look a bare name up in their own folders, not in the PATH
+    // set below, and never find the npx of a version manager such as nvm.
+    return ['/usr/bin/env', 'npx', '--yes', installSpec, ...runArgs];
   }
   return [options.nodePath ?? process.execPath, binPath, ...runArgs];
 }
@@ -101,9 +108,9 @@ export function renderSystemdUnit(options: ServiceOptions): string {
     '',
     '[Service]',
     'Type=simple',
-    `WorkingDirectory=${systemdQuote((options.npx ?? runningFromNpx) ? options.directory : packageRoot)}`,
+    `WorkingDirectory=${systemdPath((options.npx ?? runningFromNpx) ? options.directory : packageRoot)}`,
     ...envLines,
-    `ExecStart=${argv.map(systemdQuote).join(' ')}`,
+    `ExecStart=${argv.map(systemdArgument).join(' ')}`,
     'Restart=on-failure',
     'RestartSec=3',
     'KillMode=mixed',

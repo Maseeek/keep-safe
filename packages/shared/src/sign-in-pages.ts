@@ -15,6 +15,8 @@ export function isSignInPage(address: string): boolean {
   try {
     const url = new URL(address);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return false;
+    // A dot at the end of the name reaches the same site, so it is held to the same pages.
+    url.hostname = url.hostname.replace(/\.+$/, '');
     const pages = signInPages[url.origin];
     return !pages || pages.test(url.pathname);
   } catch { return false; }

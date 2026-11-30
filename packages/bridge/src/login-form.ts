@@ -1,4 +1,4 @@
-import type { ElementHandle, Frame, JSHandle, Page } from 'playwright';
+import type { ElementHandle, Frame, JSHandle, Page, Request } from 'playwright';
 import { isSignInPage } from '../../shared/src/sign-in-pages';
 import type { FormField, FormFieldKind, FormSsoOption, FormState, FormSubmitValue, SsoProvider } from '../../shared/src/protocol';
 
@@ -191,12 +191,28 @@ const inspectFormSource = String.raw`(() => {
       }
     }
 
-    const hasPassword = rawInputs.some(item => item.type === 'password');
+    // The boxes of one sign-in. A site's search box in the header and a
+    // newsletter's in the footer are other forms, and typing a username into
+    // one would send it there.
+    const search = (item) => item.type !== 'password' && (
+      /^(q|s|query|search|keywords?)$/.test(item.name) || /^(q|query|search)$/.test(item.id) ||
+      /\bsearch\b/i.test(item.label) || (item.el.getAttribute('role') || '').toLowerCase() === 'searchbox' ||
+      inLandmark(item.el, 'search,[role="search"]'));
+    const candidates = rawInputs.filter(item => !search(item));
+    const password = candidates.find(item => item.type === 'password');
+    let inputs = candidates;
+    if (password) {
+      const beside = candidates.filter(item => item.el.form === password.el.form);
+      // Web components keep a username box outside the password's form.
+      inputs = beside.some(item => item.type !== 'password') ? beside
+        : candidates.filter(item => item.el.form === password.el.form || !item.el.form);
+    }
+    const hasPassword = !!password;
     const fields = [];
     const elements = [];
     const seenKinds = new Set();
 
-    for (const item of rawInputs) {
+    for (const item of inputs) {
       const clue = [item.label, item.name, item.id, item.ac].join(' ');
       let kind = null;
       if (item.type === 'password') {
@@ -346,6 +362,21 @@ const holdsFocus = (element: Element, args: { origin: string; secret: boolean })
   return active === element;
 };
 
+/** In the page: the same question for a verification code. Many sites draw one
+ * box per character and move the focus along as each is typed, so the focus may
+ * also be in another such box beside this one: same site, same form, same kind. */
+const holdsCodeFocus = (element: Element, args: { origin: string }) => {
+  if (!(element instanceof HTMLInputElement) || !element.isConnected || location.origin !== args.origin || !document.hasFocus()) return false;
+  let active: Element | null = document.activeElement;
+  for (let depth = 0; active?.shadowRoot?.activeElement && depth < 24; depth++) active = active.shadowRoot.activeElement;
+  if (!(active instanceof HTMLInputElement) || active.disabled || active.readOnly) return false;
+  if (active === element) return true;
+  if (active.type !== element.type || active.form !== element.form || active.getRootNode() !== element.getRootNode()) return false;
+  // No function inside this one: tsx would name it with a helper that the page does not have.
+  for (const box of [element, active]) if (box.maxLength !== 1 && !(box.maxLength < 0 && box.getBoundingClientRect().width <= 80)) return false;
+  return true;
+};
+
 /** In the page: the middle of an element, if a press there would reach it. */
 const pressPoint = (element: Element, args: { origin: string }) => {
   if (!element.isConnected || location.origin !== args.origin) return null;
@@ -397,22 +428,24 @@ async function findPressPoint(element: ElementHandle<Element>, expectedOrigin: s
 }
 
 /** Whether the keyboard types into this element, on that site, now. */
-async function keyboardOn(element: ElementHandle<Element>, expectedOrigin: string, secret: boolean): Promise<boolean> {
+async function keyboardOn(element: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code = false): Promise<boolean> {
   try {
     const frame = await element.ownerFrame();
     if (!frame || originOf(frame.url()) !== expectedOrigin || !isSignInPage(frame.url())) return false;
-    return await element.evaluate(holdsFocus, { origin: expectedOrigin, secret });
+    return code ? await element.evaluate(holdsCodeFocus, { origin: expectedOrigin }) : await element.evaluate(holdsFocus, { origin: expectedOrigin, secret });
   } catch { return false; } // The page or the element went away.
 }
 
 /** Human-like typing cadence with slight jitter, bounded so even long secrets finish quickly.
  * `holds` is asked before every character: a page can leave for another site,
- * or move the focus into another site's frame, while a value is being typed. */
-export async function humanTypeCdp(page: Page, value: string, holds: () => Promise<boolean>): Promise<boolean> {
+ * or move the focus into another site's frame, while a value is being typed.
+ * A page may send a `code` by itself once it is whole, so leaving after the last
+ * character is not a reason to stop. */
+export async function humanTypeCdp(page: Page, value: string, holds: () => Promise<boolean>, code = false): Promise<boolean> {
   const chars = [...value];
   // Cap total typing time near ~450ms for very long passwords while keeping per-key jitter.
   const maxPerChar = chars.length > 0 ? Math.min(28, Math.max(4, Math.floor(450 / chars.length))) : 15;
-  const minPerChar = Math.max(2, Math.floor(maxPerChar * 0.45));
+  const minPerChar = Math.max(2, Math.floor(maxPerChar * 0.45)) + (code ? 40 : 0);
   for (const char of chars) {
     if (char === '\n' || char === '\r') continue;
     if (!await holds()) return false;
@@ -421,10 +454,11 @@ export async function humanTypeCdp(page: Page, value: string, holds: () => Promi
     } else {
       await page.keyboard.insertText(char);
     }
+    // Boxes that move on by themselves need a moment before the next character.
     const jitter = minPerChar + Math.floor(Math.random() * Math.max(1, maxPerChar - minPerChar + 1));
     await sleep(jitter);
   }
-  return holds();
+  return code || holds();
 }
 
 interface ScanResult {
@@ -620,7 +654,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     try { await page.mouse.click(point.x, point.y); return true; } catch { return false; }
   }
 
-  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, expectedOrigin: string): Promise<boolean> {
+  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, code: boolean, expectedOrigin: string): Promise<boolean> {
     try {
       // An earlier field on this form may have taken the page or frame elsewhere.
       const frameOrigin = originOf((await element.ownerFrame().catch(() => null))?.url() ?? page.url());
@@ -628,7 +662,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       // A covered box is not pressed: whatever is over it would take the press
       // and the keys. It is given the focus itself.
       if (!await clickElement(page, element, expectedOrigin)) await element.focus();
-      const holds = () => keyboardOn(element, expectedOrigin, isPassword);
+      const holds = () => keyboardOn(element, expectedOrigin, isPassword, code);
       if (!await holds()) {
         await element.focus();
         if (!await holds()) return false;
@@ -636,16 +670,16 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       await page.keyboard.press('ControlOrMeta+A');
       if (!await holds()) return false;
       await page.keyboard.press('Backspace');
-      return await humanTypeCdp(page, value, holds);
+      return await humanTypeCdp(page, value, holds, code);
     } catch {
       return false;
     }
   }
 
-  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null, last: ElementHandle<Element>, expectedOrigin: string, secret: boolean): Promise<boolean> {
+  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null, last: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code: boolean): Promise<boolean> {
     if (submitEl && await clickElement(page, submitEl, expectedOrigin)) return true;
     // Covered, or no button: Enter, where the value was typed.
-    if (!await keyboardOn(last, expectedOrigin, secret)) return false;
+    if (!await keyboardOn(last, expectedOrigin, secret, code)) return false;
     await page.keyboard.press('Enter');
     return true;
   }
@@ -727,25 +761,41 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       };
 
       if (!isSignInPage(scan.url)) return { filledKinds: new Set(), submitted: false, stopped: true, state: toFormState(scan, page.url()) };
-      let last: { element: ElementHandle<Element>; secret: boolean } | undefined;
+      let last: { element: ElementHandle<Element>; secret: boolean; code: boolean } | undefined;
+      const pageUrl = page.url();
+      /** The page went to another by itself while a code was typed: it sends whole codes. */
+      let leaving = false;
+      const requested = (request: Request) => { try { if (request.isNavigationRequest() && request.frame() === page.mainFrame()) leaving = true; } catch { /* Its frame is gone. */ } };
       for (const field of scan.detected.fields) {
         const candidate = valueFor(field.kind);
         if (!candidate) continue;
         const el = scan.elements[field.index];
         if (!el) continue;
         const secret = field.kind === 'password';
+        const code = field.kind === 'otp';
         // Typing that had to stop is never carried on in the next field.
-        if (!await clickAndType(page, el, candidate.value, secret, scan.origin)) return { filledKinds, submitted: false, stopped: true };
-        last = { element: el, secret };
+        if (code) page.on('request', requested);
+        try {
+          if (!await clickAndType(page, el, candidate.value, secret, code, scan.origin)) return { filledKinds, submitted: false, stopped: true };
+          if (code) await sleep(150);
+        } finally { page.off('request', requested); }
+        last = { element: el, secret, code };
         filledKinds.add(field.kind);
         filledKinds.add(candidate.kind);
       }
 
       if (!last) return { filledKinds, submitted: false, state: toFormState(scan, page.url()) };
-      const previousUrl = page.url();
+      // A page that sends a code by itself may have left already.
+      const previousUrl = last.code ? pageUrl : page.url();
       const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
       submittedOnce = true;
-      if (!await triggerSubmit(page, scan.submitEl, last.element, scan.origin, last.secret).catch(() => false)) return { filledKinds, submitted: false, stopped: true };
+      // A code the page has sent is not sent again: it works once.
+      if (!leaving && !await triggerSubmit(page, scan.submitEl, last.element, scan.origin, last.secret, last.code).catch(() => false)) {
+        // Nothing took the press. A page that checks a code without leaving may still be doing so.
+        const checked = last.code ? await waitForTransition(page, previousUrl, previousKinds, 3500) : undefined;
+        if (!checked || checked.stage === 'otp') return { filledKinds, submitted: false, stopped: true, ...(checked ? { state: checked } : {}) };
+        return { filledKinds, submitted: true, state: checked };
+      }
       const nextState = await waitForTransition(page, previousUrl, previousKinds, 3500);
       return { filledKinds, submitted: true, state: nextState };
     } finally {

@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -47,10 +47,32 @@ describe('persistent login service (#20)', () => {
 
   it('uses npx in unit files when running from a temporary _npx cache', () => {
     const unit = renderSystemdUnit({ directory: '/tmp/ks', port: 4318, route: 'auto', npx: true, env: { PATH: '/usr/bin' } });
-    expect(unit).toContain('ExecStart="npx" "--yes" "github:Maseeek/keep-safe" "run"');
+    // systemd and launchd find no npx of a version manager by its name alone.
+    expect(unit).toContain('ExecStart="/usr/bin/env" "npx" "--yes" "github:Maseeek/keep-safe" "run"');
     const plist = renderLaunchdPlist({ directory: '/tmp/ks', port: 4318, route: 'auto', npx: true, env: { PATH: '/usr/bin' } });
-    expect(plist).toContain('<string>npx</string>');
+    expect(plist).toMatch(/<array>\s*<string>\/usr\/bin\/env<\/string>\s*<string>npx<\/string>/);
     expect(plist).toContain('<string>github:Maseeek/keep-safe</string>');
+  });
+
+  it('writes a unit systemd accepts, whatever is in its paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'keep-safe-unit-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    for (const [index, options] of [
+      { directory: '/tmp', npx: true },
+      { directory: '/tmp/my dir/100%/$keep', npx: true },
+      { directory: '/tmp', npx: false, nodePath: process.execPath },
+    ].entries()) {
+      const unit = renderSystemdUnit({ port: 4318, route: 'auto', env: { PATH: '/opt/$tools/bin:/usr/bin', XAUTHORITY: '/run/100%/auth' }, ...options });
+      // Not a quoted value: systemd takes the quote for the first character of the path and refuses the unit.
+      expect(unit).toContain(`WorkingDirectory=${options.npx ? options.directory.replace('%', '%%') : resolve('.')}\n`);
+      // A dollar sign means something only in a command.
+      expect(unit).toContain('Environment="PATH=/opt/$tools/bin:/usr/bin"\n');
+      expect(unit).toContain('Environment="XAUTHORITY=/run/100%%/auth"\n');
+      const path = join(root, `keep-safe-check-${index}.service`);
+      await writeFile(path, unit);
+      const checked = await new Promise<string | undefined>(done => execFile('systemd-analyze', ['--user', 'verify', path], { timeout: 20_000 }, (error, stdout, stderr) => done((error as NodeJS.ErrnoException | null)?.code === 'ENOENT' ? undefined : String(stdout) + String(stderr))));
+      if (checked !== undefined) expect(checked).not.toMatch(/keep-safe-check[^\n]*(?:not absolute|fatal error|bad unit file|not executable)/);
+    }
   });
 
   it('renders a launchd plist with XML escaping and RunAtLoad', () => {
@@ -165,5 +187,22 @@ describe('persistent login service (#20)', () => {
     child.kill('SIGTERM');
     expect(await exited).toBe(0);
     await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
+  }, 45_000);
+
+  it('ends with a failure when its bridge is killed, so the service manager starts it again', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'keep-safe-run-'));
+    cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    const port = await freePort();
+    const child = spawn(process.execPath, [resolve('bin/keep-safe.mjs'), 'run', '--config-dir', directory, '--port', String(port), '--route', 'local'], {
+      env: { ...process.env, KEEP_SAFE_ROUTE: 'local' },
+      stdio: 'ignore',
+    });
+    cleanup.push(async () => { if (child.exitCode === null) child.kill('SIGTERM'); });
+    const recorded = async () => { try { return JSON.parse(await readFile(join(directory, 'daemon.json'), 'utf8')).pid as number; } catch { return 0; } };
+    await expect.poll(recorded, { timeout: 30_000 }).toBeGreaterThan(0);
+    const exited = new Promise<number | null>(done => child.once('exit', code => done(code)));
+    // What the kernel does when memory runs out. The unit restarts on failure only.
+    process.kill(await recorded(), 'SIGKILL');
+    expect(await exited).toBe(1);
   }, 45_000);
 });

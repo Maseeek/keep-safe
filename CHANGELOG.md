@@ -2,6 +2,23 @@
 
 ## 30 November 2026
 
+### Ten bugs (0.13.1)
+
+Each has a test that fails on 0.13.0.
+
+- **Anyone who could reach the bridge could stop it, without a key.** A WebSocket request for `//` ended the process, and every open session with it. It is refused now.
+- **The Linux login service never started.** systemd refused the unit because its `WorkingDirectory` was in quotes, and did not find the `npx` of a version manager such as nvm. Run `keep-safe service install` again to replace an installed unit.
+- **The login service did not restart a bridge that was killed**, such as when memory ran out, because that was reported as a normal end.
+- **After a reboot, `up`, `down` and the login service could end an unrelated program** that had been given the old bridge's process number. Only a process that is a Keep Safe bridge is stopped, and a lock that names any other program no longer keeps Keep Safe from starting.
+- **Several agents starting Keep Safe at the same moment lost the running bridge.** The wrong process was recorded, so `status` and `down` said nothing was running and `up` said the port was taken. One bridge is started and shared. `down` also stops a bridge an earlier release lost.
+- **Choosing Keep signed in again for a site always failed**, and the renewed time did not reach cookies that last for one session, or Chrome's profile on disk.
+- **Auto-approve could take a session from the owner.** If they approved it themselves while the saved session was being checked, the bridge could hand it to the agent or close it. Once they approve it, only they hand it back, and a decline always stands.
+- **Codes could not be typed into pages with one box per digit**, or into pages that send a code by themselves. The typing stopped at the first change of focus. The focus may now move along the boxes of one code, on the same site and in the same form only, and a code a page has sent is not sent again.
+- **The sign-in form could type the username into the site's search box**, a newsletter or a guest checkout, send it there, and say **Looks like you're signed in**. Only the boxes that belong with the password box are used.
+- **A dot at the end of a site's name got around rules made for that site.** `github.com.` was not a high-risk site for auto-approve, and its device-code page was not kept in the live browser. Names ending in a dot are refused, and the rules ignore the dot.
+
+Also, `keep-safe doctor` checks the tunnel's current address instead of the recorded one.
+
 ### Fake pages, boxes, buttons and addresses (0.13.0)
 
 Security fixes. Each was shown by an attack that worked before it, and that attack is now a test.

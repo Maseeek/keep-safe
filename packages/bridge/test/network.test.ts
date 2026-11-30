@@ -17,6 +17,9 @@ it('rejects DNS answers resolving to private, reserved, or mixed network address
   await expect(resolveDestination('alias.example', true, async () => [{ address: '127.0.0.1', family: 4 }])).rejects.toThrow();
   expect(await resolveDestination('localhost', true)).toEqual({ address: '127.0.0.1', family: 4 });
   for (const url of ['https://2130706433', 'https://0x7f000001', 'https://[::ffff:127.0.0.1]', 'https://[::]']) expect(() => validateTargetUrl(url)).toThrow();
+  // Another name for the same website, which no rule made for that website would know.
+  for (const url of ['https://github.com./login/device', 'https://accounts.google.com.:443/', 'https://printer.local./', 'https://a..']) expect(() => validateTargetUrl(url), url).toThrow('ending in a dot');
+  expect(validateTargetUrl('https://github.com/login')).toBe('https://github.com/login');
 });
 
 it('blocks private DNS at the proxy CONNECT boundary', async () => {

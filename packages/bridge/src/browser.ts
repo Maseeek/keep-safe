@@ -1,5 +1,6 @@
-import { access } from 'node:fs/promises';
+import { access, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { join } from 'node:path';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page, type Route } from 'playwright';
 import { createOutboundProxy, validateTargetUrl, resolveDestination } from './network';
 import { createPageControls } from './page-controls';
@@ -534,6 +535,12 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       await Promise.race([pageControls?.clear(), new Promise<void>(resolve => { setTimeout(resolve, 2000).unref(); })]);
       // Closing a connected Playwright browser disconnects; it does not terminate the agent's browser.
       if (owned && (!chrome || persistentContext)) await context.close().catch(() => {});
+      // Chrome skips recent changes when it is simply ended. A kept profile is
+      // closed from inside and waited for, so a renewed session is written to it.
+      if (chrome && profileDir) {
+        void browser?.newBrowserCDPSession().then(control => control.send('Browser.close')).catch(() => {});
+        await chrome.waitForExit(5000);
+      }
       await browser?.close().catch(() => {});
       // Ends the Chrome window and deletes its temporary profile and cookies.
       await chrome?.close();
@@ -972,14 +979,24 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       const cookies = await context.cookies([origin]).catch(() => []);
       if (!cookies.length) return;
       const fallbackExpires = expiresAtMs ? Math.floor(expiresAtMs / 1000) : Math.floor(Date.now() / 1000) + 86_400;
-      const normalized = cookies.map(cookie => ({
-        ...cookie,
+      // Names and dates only: which cookies the website meant for one browsing
+      // session, and the end an earlier save gave them. Without it a renewal
+      // would take that end for the website's own and never move it.
+      const listFile = join(targetDir, 'keep-safe-session-cookies.json');
+      const earlier = await readFile(listFile, 'utf8').then(text => JSON.parse(text) as Record<string, number> | null).catch(() => null) ?? {};
+      const bounded: Record<string, number> = {};
+      const normalized = cookies.map(cookie => {
+        const key = `${cookie.domain}|${cookie.path}|${cookie.name}`;
+        const session = cookie.expires === -1 || Math.abs(cookie.expires - (earlier[key] ?? 0)) < 2;
+        if (session) bounded[key] = fallbackExpires;
         // Persist session-only cookies only up to the profile's bounded expiry.
-        expires: cookie.expires === -1 ? fallbackExpires : Math.min(cookie.expires, fallbackExpires),
-      }));
-      if (profileDir === targetDir && persistentContext) {
-        // Re-write session cookies with bounded expiry directly on the active persistent context.
+        return { ...cookie, expires: session ? fallbackExpires : Math.min(cookie.expires, fallbackExpires) };
+      });
+      if (profileDir === targetDir) {
+        // This browser has the profile open, and no second one can be started
+        // on it: the cookies are written where they are.
         await context.addCookies(normalized).catch(() => {});
+        await writeFile(listFile, JSON.stringify(bounded), { mode: 0o600 }).catch(() => {});
         return;
       }
       const seed = await chromium.launchPersistentContext(targetDir, {
@@ -993,6 +1010,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       } finally {
         await seed.close().catch(() => {});
       }
+      await writeFile(listFile, JSON.stringify(bounded), { mode: 0o600 }).catch(() => {});
     },
     close: closeSession,
   };

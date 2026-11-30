@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { mkdtemp, stat, readFile, rm, writeFile, symlink, mkdir } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBridge, type BridgeOptions } from '../src/server';
@@ -54,6 +55,29 @@ async function socket(url: string) {
 }
 
 describe('bridge authorization and validation', () => {
+  it('answers a request target that is not an address, and keeps running', async () => {
+    const bridge = await start();
+    const raw = (lines: string[]) => new Promise<string>((resolve, reject) => {
+      const connection = connect(bridge.port, '127.0.0.1', () => connection.write(lines.join('\r\n') + '\r\n\r\n'));
+      let answer = '';
+      const timer = setTimeout(() => { connection.destroy(); resolve(answer); }, 2000);
+      connection.on('data', chunk => { answer += String(chunk); });
+      connection.once('close', () => { clearTimeout(timer); resolve(answer); });
+      connection.once('error', reject);
+    });
+    const upgrade = ['Host: bridge', 'Connection: Upgrade', 'Upgrade: websocket', 'Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=='];
+    // An error thrown for one of these ends the process: nobody needs a key to send it.
+    for (const target of ['//', 'http://[', '//:0']) {
+      expect(await raw([`GET ${target} HTTP/1.1`, ...upgrade]), target).toMatch(/^HTTP\/1\.1 400 /);
+      expect(await raw([`GET ${target} HTTP/1.1`, 'Host: bridge', 'Connection: close']), target).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect(await raw(['GET /ws HTTP/1.1', ...upgrade, 'Origin: https://elsewhere.example'])).toMatch(/^HTTP\/1\.1 403 /);
+    expect((await bridge.request('/api/health', undefined)).status).toBe(200);
+    const peer = await socket(bridge.url);
+    await peer.auth();
+    peer.ws.close();
+  });
+
   it('shows the owner the field names an agent gave, and refuses anything that looks like a value', async () => {
     const bridge = await start();
     const base = { agent: 'Codex', title: 'Sign into Example', url: 'https://example.com/login' };

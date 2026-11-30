@@ -21,6 +21,9 @@ export function validateTargetUrl(raw: unknown, allowLocalUrls = false): string 
   const local = isLoopback(url.hostname);
   if (!(url.protocol === 'https:' || (allowLocalUrls && local && url.protocol === 'http:'))) throw new Error('Only HTTPS websites are allowed. Local HTTP needs --allow-local-urls.');
   const host = url.hostname.replace(/^\[|\]$/g, '');
+  // "github.com." is the same website as "github.com" to the network, but another
+  // one to every rule here that knows a site by its name. No real sign-in uses it.
+  if (host.endsWith('.')) throw new Error('Website names ending in a dot are not allowed.');
   if ((local || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || (isIP(host) && !publicAddress(host))) && !(allowLocalUrls && local)) throw new Error('Private network website URLs are disabled.');
   url.hash = '';
   return url.href;
