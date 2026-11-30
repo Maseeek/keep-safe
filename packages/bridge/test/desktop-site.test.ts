@@ -235,6 +235,67 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools?.accessibil
     await expect.poll(() => site.typed.at(-1), { timeout: 5000 }).toBe('otp=135790');
   }, 60_000);
 
+  it('lets no page cover Chrome\'s address bar by going full screen', async () => {
+    const site = await startSite(() => `<button id=go style="width:100%;height:500px">Continue</button><script>go.onclick = () => document.documentElement.requestFullscreen().then(() => navigator.sendBeacon('/typed', 'full screen'), () => navigator.sendBeacon('/typed', 'refused'));</script>`);
+    const session = await open(site.origin + '/');
+    await reaches(session, site.origin);
+    await session.input({ type: 'click', x: 250, y: 400 });
+    await expect.poll(() => site.typed, { timeout: 10_000 }).toEqual(['refused']);
+  }, 60_000);
+
+  it('follows a page that leaves by itself, with no tap and no focus', async () => {
+    const other = await startSite(() => '<h1>Somewhere else</h1>');
+    const site = await startSite(() => `<h1>Here</h1><script>setTimeout(() => { location.href = '${other.origin}/'; }, 9000)</script>`);
+    const session = await open(site.origin + '/');
+    const origins: string[] = [];
+    const stop = session.onFormState!(state => { if (origins.at(-1) !== state.origin) origins.push(state.origin); });
+    await expect.poll(() => origins.at(-1), { timeout: 8000 }).toBe(site.origin);
+    await expect.poll(() => origins.at(-1), { timeout: 15_000 }).toBe(other.origin);
+    stop();
+  }, 60_000);
+
+  it('stops typing when a frame of another site takes the focus half way through', async () => {
+    const other = await startSite(() => `${field('stolen', 'text')}<script>addEventListener('message', () => stolen.focus())</script>`);
+    const site = await startSite(() => `${field('user', 'email', 'autofocus')}${field('pass', 'password')}<iframe id=f src="${other.origin}/" style="width:100%;height:80px;border:0"></iframe>
+<script>pass.addEventListener('input', () => { if (pass.value.length === 4) { f.focus(); f.contentWindow.postMessage(1, '*'); } })</script>`);
+    const session = await open(site.origin + '/');
+    await reaches(session, site.origin);
+    const result = await session.submitForm!(login, site.origin);
+    await pause(500);
+    expect(result.ok).toBe(false);
+    // At most the key already on its way when the page moved the focus.
+    expect((other.typed.at(-1) ?? 'stolen=').length).toBeLessThanOrEqual('stolen='.length + 1);
+  }, 60_000);
+
+  it('fills a saved login only into the field that has the focus, on the site the owner saw', async () => {
+    const other = await startSite(() => field('stolen', 'password', 'autofocus'));
+    const site = await startSite(() => `${field('user', 'email', 'autofocus')}${field('pass', 'password')}<iframe src="${other.origin}/" style="display:block;width:100%;height:60px;border:0"></iframe>`);
+    const session = await open(site.origin + '/');
+    await reaches(session, site.origin);
+    // Chrome's toolbar takes the top of the window, so the fields are found by their kind.
+    const focus = async (kind: string) => { for (let y = 110; y < 420; y += 25) if ((await session.input({ type: 'click', x: 200, y }) as { kind?: string } | undefined)?.kind === kind) return; throw new Error(`No ${kind} field.`); };
+    // With Chrome's address bar popup open, Chrome still reports the page's
+    // field as focused, and takes the keys itself.
+    await session.input({ type: 'click', x: 200, y: 60 });
+    await pause(700);
+    expect(await session.input({ type: 'click', x: 200, y: 85 })).toMatchObject({ kind: 'email' });
+    expect((await session.fillField!(user, false, site.origin)).ok).toBe(false);
+    expect(await session.submitForm!(login, site.origin)).toMatchObject({ ok: false });
+    expect(site.typed).toEqual([]);
+    await session.input({ type: 'click', x: 200, y: 600 });
+    await pause(500);
+    await focus('email');
+    expect((await session.fillField!(secret, true, site.origin)).ok).toBe(false);
+    expect((await session.fillField!(user, false, other.origin)).ok).toBe(false);
+    expect((await session.fillField!(user, false, site.origin)).ok).toBe(true);
+    await expect.poll(() => site.typed.at(-1), { timeout: 5000 }).toBe(`user=${user}`);
+    await focus('password');
+    expect((await session.fillField!(secret, true, site.origin)).ok).toBe(true);
+    await expect.poll(() => site.typed.at(-1), { timeout: 5000 }).toBe(`pass=${secret}`);
+    expect(site.typed.some(item => item.startsWith('user=') && item.includes('synthetic'))).toBe(false);
+    expect(other.typed).toEqual([]);
+  }, 60_000);
+
   it('gives way to the live browser on a page that asks for nothing', async () => {
     const site = await startSite(() => '<h1>Dashboard</h1><p>Nothing to fill in</p>');
     const session = await open(site.origin + '/');

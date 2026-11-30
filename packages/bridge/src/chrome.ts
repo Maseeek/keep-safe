@@ -93,6 +93,11 @@ export async function initializeProfileDir(profile: string): Promise<void> {
     // or extensions. These are the preferences Chrome's policies set.
     // Chrome's own interface, such as the address bar's suggestion popup, is
     // made of pages under top-chrome, which stay allowed.
+    // The owner reads the address in Chrome's own bar, so no page may cover it
+    // by going full screen and drawing another. A wrong certificate stays an
+    // error: the address above it proves nothing.
+    fullscreen: { allowed: false },
+    ssl: { error_override_allowed: false },
     policy: { url_blocklist: ['file://*', 'chrome://*', 'chrome-untrusted://*'], url_allowlist: ['chrome://top-chrome'] },
     download_restrictions: 3,
     printing: { enabled: false },
@@ -103,6 +108,18 @@ export async function initializeProfileDir(profile: string): Promise<void> {
   // Chrome opens mail links, folders and other apps with xdg-open. This one opens nothing.
   await mkdir(join(profile, 'bin'), { mode: 0o700 });
   await writeFile(join(profile, 'bin', 'xdg-open'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+}
+
+/** Profiles saved by an earlier release, or rewritten by Chrome, are opened
+ * with the preferences that keep a page from passing for another. */
+async function hardenPreferences(profile: string): Promise<void> {
+  const path = join(profile, 'Default', 'Preferences');
+  const preferences = await readFile(path, 'utf8').then(text => JSON.parse(text) as Record<string, unknown>, () => undefined);
+  if (!preferences) return;
+  const set = (name: string, values: Record<string, unknown>) => { preferences[name] = { ...(preferences[name] as object | undefined), ...values }; };
+  set('fullscreen', { allowed: false });
+  set('ssl', { error_override_allowed: false });
+  await writeFile(path, JSON.stringify(preferences), { mode: 0o600 });
 }
 
 /** A fresh profile in a private temporary folder. A throwaway profile never
@@ -194,6 +211,7 @@ function spawnChrome(executable: string, args: string[], env: NodeJS.ProcessEnv 
 export async function launchChrome(options: ChromeOptions & { restore?: boolean }): Promise<ChromeProcess> {
   const platform = options.platform ?? process.platform;
   const profile = options.profile ?? await createProfile();
+  if (options.profile) await hardenPreferences(profile);
   const chrome = spawnChrome(options.executable, [
     ...chromeArgs(options, profile, platform), '--remote-debugging-port=0',
     `--window-size=${Math.max(500, options.width)},${options.height + 140}`,
@@ -229,6 +247,7 @@ export async function launchSignInChrome(options: ChromeOptions & { profile: str
   // A private accessibility bus tells the bridge when a text field takes
   // focus, so the phone can raise its keyboard. It can start no programs.
   if (options.accessibilityBus) env.AT_SPI_BUS_ADDRESS = options.accessibilityBus;
+  await hardenPreferences(options.profile);
   const chrome = spawnChrome(options.executable, [
     ...chromeArgs(options, options.profile, platform),
     ...(options.accessibilityBus ? ['--force-renderer-accessibility'] : []),

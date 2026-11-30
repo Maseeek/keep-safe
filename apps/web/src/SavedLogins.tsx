@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Fingerprint, KeyRound, LoaderCircle, LockKeyhole, Trash2 } from "lucide-react";
-import type { ClientMessage, EditableKind, SsoProvider } from "../../../packages/shared/src/protocol";
+import type { EditableKind, SsoProvider } from "../../../packages/shared/src/protocol";
 import {
   browserAuthenticator,
   canonicalSaveOrigin,
@@ -52,14 +52,15 @@ export function ProviderIcon({ provider, size = 16 }: { provider: SsoProvider; s
 }
 
 interface Props {
-  /** The site the live page is on, or the request's site when the address is only in the picture. */
+  /** The site the live page is on, as the bridge reports it. Null when it cannot tell. */
   origin: string | null;
-  addressInView: boolean;
+  /** This site is doubtful, so nothing is filled into it or saved for it. */
+  doubtful: boolean;
   /** What the owner last tapped on this page: null when nothing editable, or the tap is older than the page. */
   field: EditableKind | null;
   canSend: boolean;
-  /** Sends to the live page. Returns false when nothing was sent. */
-  send: (message: ClientMessage) => boolean;
+  /** Has the bridge type a value into the focused field, only on that site. */
+  fill: (value: string, secret: boolean, expectedOrigin: string) => Promise<{ ok: boolean; message?: string }>;
   /** What a password manager put in the two boxes, for saving. */
   boxes: () => { username: string; password: string };
   onNotice: (text: string) => void;
@@ -73,7 +74,7 @@ interface Props {
  * the app forgets the key. A password is decrypted only to be typed, and only
  * into a field the page reports as a password field.
  */
-export function SavedLogins({ origin, addressInView, field, canSend, send, boxes, onNotice, children }: Props) {
+export function SavedLogins({ origin, doubtful, field, canSend, fill: fillField, boxes, onNotice, children }: Props) {
   const [support, setSupport] = useState<"yes" | "no" | "maybe" | null>(null);
   const [entries, setEntries] = useState<VaultEntrySummary[]>(() => loginsFor(origin));
   const [unlocked, setUnlocked] = useState<UnlockedVault | null>(null);
@@ -113,13 +114,18 @@ export function SavedLogins({ origin, addressInView, field, canSend, send, boxes
     // The origin is part of what decrypts the entry; check it is still this page's.
     if (!originMatchesLogin(login.origin, origin)) throw new VaultError("This login is for another website.", "damaged");
     const wantsPassword = field === "password";
+    if (!origin || doubtful) throw new VaultError("Keep Safe could not confirm this website, so nothing was filled.", "damaged");
     const value = wantsPassword ? login.password : login.username;
     if (!value) { onNotice(wantsPassword ? "This saved login has no password." : "This saved login has no username. Tap the password field."); return; }
-    // Replace what the field holds, as a password manager does.
-    if (send({ type: "key", key: "ControlOrMeta+A" }) && send({ type: "text", text: value.slice(0, 4096) })) onNotice(wantsPassword ? `Password for ${host(entry.origin)} filled.` : "Username filled. Tap the password field next.");
+    // Replaces what the field holds, as a password manager does. The page may
+    // have moved on since the tap, so the bridge checks the site as it types.
+    const result = await fillField(value.slice(0, 4096), wantsPassword, origin);
+    if (!result.ok) throw new VaultError(result.message || "Nothing was filled. Check the page and try again.", "locked");
+    onNotice(wantsPassword ? `Password for ${host(entry.origin)} filled.` : "Username filled. Tap the password field next.");
   });
   const saveBoxes = () => run(async () => {
     const { username, password } = boxes();
+    if (doubtful) throw new VaultError("This website is doubtful, so no login is saved for it.", "damaged");
     if (!origin) throw new VaultError("This page has no website address to save a login for.", "damaged");
     if (!password) { onNotice("Put the password in the Password box first."); return; }
     const vault = await unlock();
@@ -141,7 +147,6 @@ export function SavedLogins({ origin, addressInView, field, canSend, send, boxes
             <LockKeyhole size={15} aria-hidden="true" />
             <strong>Saved on this phone for {site}</strong>
           </div>
-          {addressInView && entries.length ? <p className="saved-logins-note">Check that Chrome’s address bar in the picture shows {site} before filling.</p> : null}
           {entries.length === 0 ? <p className="saved-logins-note">Nothing saved yet. Fill the boxes below, then save them.</p> : !unlocked ? (
             <button className="button button-dark button-small" type="button" disabled={busy} onClick={() => { void run(async () => { await unlock(); }); }}>
               {busy ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Fingerprint size={16} aria-hidden="true" />}
@@ -169,7 +174,7 @@ export function SavedLogins({ origin, addressInView, field, canSend, send, boxes
       {children}
       {unavailable ? <small>Saving logins needs a phone passkey, which this browser does not offer.</small> : (
         <>
-          <button className="button button-light button-small" type="button" disabled={busy || !origin} onClick={() => { void saveBoxes(); }}>
+          <button className="button button-light button-small" type="button" disabled={busy || !origin || doubtful} onClick={() => { void saveBoxes(); }}>
             Save to this phone
           </button>
           <small>Saved logins are encrypted on this phone and open with your passkey. Keep Safe’s computer and website never store them, and your agent never receives them.</small>

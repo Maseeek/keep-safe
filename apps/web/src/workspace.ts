@@ -484,6 +484,14 @@ export function useWorkspace(onError: (message: string) => void) {
   const [tabs, setTabs] = useState<BrowserTab[]>([]);
   /** A copy the owner asked for and the bridge has not answered yet. */
   const copyAttempt = useRef<{ id: string; resolve: (text: string | null) => void; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const fillAttempt = useRef<{ id: string; resolve: (result: { ok: boolean; message?: string }) => void; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const endFill = useCallback((result: { ok: boolean; message?: string }) => {
+    const pending = fillAttempt.current;
+    if (!pending) return;
+    fillAttempt.current = null;
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  }, []);
   const endCopy = useCallback((text: string | null) => {
     const pending = copyAttempt.current;
     if (!pending) return;
@@ -504,7 +512,7 @@ export function useWorkspace(onError: (message: string) => void) {
     pending.resolve(result);
   }, []);
   const setFrame = useCallback((next: BrowserFrame | null, image?: string | Blob, onShown?: () => void) => {
-    if (!next || image === undefined) { onShown?.(); screen.current!.clear(); setFrameState(null); setTabs([]); endCopy(null); endForm({ ok: false, message: "Browser view closed before sign-in finished." }); setFormState(null); return; }
+    if (!next || image === undefined) { onShown?.(); screen.current!.clear(); setFrameState(null); setTabs([]); endCopy(null); endFill({ ok: false, message: "Browser view closed before filling finished." }); endForm({ ok: false, message: "Browser view closed before sign-in finished." }); setFormState(null); return; }
     screen.current!.show(image, onShown);
     // Most frames change only the picture, which React does not need to see.
     setFrameState(previous => previous && previous.requestId === next.requestId && previous.width === next.width && previous.height === next.height &&
@@ -840,6 +848,9 @@ export function useWorkspace(onError: (message: string) => void) {
         else if (message.type === "form-result" && receivingBrowser() && message.requestId === watchId.current && message.submitId === formAttempt.current?.id) {
           if (message.state) setFormState({ requestId: message.requestId, state: message.state });
           endForm({ ok: message.ok === true, message: message.message, state: message.state });
+        }
+        else if (message.type === "fill-result" && receivingBrowser() && message.requestId === watchId.current && message.fillId === fillAttempt.current?.id) {
+          endFill({ ok: message.ok === true, message: typeof message.message === "string" ? message.message : undefined });
         }
         else if (message.type === "editable" && receivingBrowser() && message.requestId === watchId.current) {
           setTypingTarget({ requestId: message.requestId, editable: message.editable === true, kind: message.kind, at: Date.now() });
@@ -1238,7 +1249,7 @@ export function useWorkspace(onError: (message: string) => void) {
   const send = useCallback((message: ClientMessage) => {
     // Navigation must use its correlated intent/epoch lifecycle below.
     if (message.type === "navigate") return false;
-    const remoteAction = ["click", "scroll", "touch", "mouse", "tab", "close-tab", "copy-selection", "text", "key", "inspect-controls", "inspect-form", "form-submit", "form-sso", "focus", "resize"].includes(message.type);
+    const remoteAction = ["click", "scroll", "touch", "mouse", "tab", "close-tab", "copy-selection", "text", "key", "inspect-controls", "inspect-form", "form-submit", "form-sso", "fill", "focus", "resize"].includes(message.type);
     if (remoteAction && (navigationAttempt.current || paused.current || !visible() || !watchId.current ||
       transportWatchId.current !== watchId.current || !activeRequest(watchId.current) ||
       freshFrame.current?.socket !== socket.current || freshFrame.current?.requestId !== watchId.current ||
@@ -1259,7 +1270,7 @@ export function useWorkspace(onError: (message: string) => void) {
     const recoversFocus = tap ||
       (message.type === "key" && (message.key === "Tab" || message.key === "Shift+Tab"));
     if ((focusBlockedRef.current || focusAttempt.current !== null) && !recoversFocus &&
-        (message.type === "text" || message.type === "key")) {
+        (message.type === "text" || message.type === "key" || message.type === "fill")) {
       const notice = "Confirm a field before sending input.";
       setControlsError(notice);
       errorCallback.current(notice);
@@ -1280,6 +1291,15 @@ export function useWorkspace(onError: (message: string) => void) {
     copyAttempt.current = { id, resolve, timer: setTimeout(() => { if (copyAttempt.current?.id === id) endCopy(null); }, 4000) };
     if (!send({ type: "copy-selection", copyId: id })) endCopy(null);
   }), [endCopy, send]);
+  /** Fills a saved login's value into the field that has the focus. The bridge
+   * types it only while that field is on `expectedOrigin`. */
+  const fillField = useCallback((value: string, secret: boolean, expectedOrigin: string) => new Promise<{ ok: boolean; message?: string }>(resolve => {
+    endFill({ ok: false, message: "Replaced by a newer fill." });
+    if (!currentInfo.current?.checkedFillAvailable) { resolve({ ok: false, message: "Update Keep Safe on your computer to fill saved logins here." }); return; }
+    const id = crypto.randomUUID();
+    fillAttempt.current = { id, resolve, timer: setTimeout(() => { if (fillAttempt.current?.id === id) endFill({ ok: false, message: "The browser took too long to answer. Check the page." }); }, 12000) };
+    if (!send({ type: "fill", fillId: id, value, secret, expectedOrigin })) endFill({ ok: false, message: "The browser is not ready yet. Wait a moment and try again." });
+  }), [endFill, send]);
   /** Sends guided form values to the bridge to type and submit with trusted input. */
   const submitForm = useCallback((values: FormSubmitValue[], expectedOrigin?: string) => new Promise<{ ok: boolean; message?: string; state?: FormState }>(resolve => {
     endForm({ ok: false, message: "Replaced by a newer submission." });
@@ -1497,7 +1517,7 @@ export function useWorkspace(onError: (message: string) => void) {
     screen: screen.current,
     /** The windows of the live session. More than one only after the website opened another. */
     tabs, copySelection,
-    formState, formBusy, submitForm, startSso, inspectForm,
+    fillField, formState, formBusy, submitForm, startSso, inspectForm,
     navigationBusy, navigationError, navigationAvailable, navigationUncertain, navigateBrowser,
     browserPaused, browserVisible, resumeBrowser,
     pageControls, focusedControl, controlsBusy, focusBusy, focusBlocked, controlsError, inspectControls, focusControl,

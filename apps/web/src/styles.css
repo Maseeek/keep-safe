@@ -233,8 +233,9 @@ dialog::backdrop { background: rgb(10 12 14 / 55%); }
 .request-card.is-selected { border-color: var(--accent); }
 .request-card-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .request-card-top { display: flex; align-items: baseline; gap: 8px; font-size: 0.875rem; color: var(--muted); min-width: 0; }
-.request-card-top strong { color: var(--text); font-weight: 600; white-space: nowrap; }
-.request-site { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* An agent names itself, so its name may not push the website out of view. */
+.request-card-top strong { color: var(--text); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; max-width: 35%; }
+.request-site { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .request-card-title { font-size: 1.0625rem; font-weight: 650; line-height: 1.3; letter-spacing: -0.01em; }
 .request-card-bottom { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
 .request-time { display: inline-flex; align-items: center; gap: 4px; font-size: 0.8125rem; color: var(--muted); font-variant-numeric: tabular-nums; }
@@ -709,6 +710,14 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .guided-card-head p { font-size: 0.875rem; }
 .guided-site-pill { display: inline-flex; align-items: center; align-self: flex-start; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font-size: 0.8125rem; font-weight: 600; max-width: 100%; overflow-wrap: anywhere; }
 .guided-warn { color: var(--warn) !important; background: var(--warn-soft); padding: 8px 10px; border-radius: 10px; }
+.guided-note-site { color: var(--text) !important; background: var(--accent-soft); padding: 8px 10px; border-radius: 10px; overflow-wrap: anywhere; }
+.guided-doubt { display: flex; flex-direction: column; gap: 10px; padding: 18px 16px; border-radius: var(--r-m); background: var(--warn-soft); border: 1px solid var(--warn); color: var(--text); overflow-wrap: anywhere; }
+.guided-doubt > svg, .guided-doubt h3 { color: var(--warn); }
+.guided-doubt h3 { font-size: 1.25rem; line-height: 1.25; }
+.guided-doubt p { font-size: 0.9375rem; color: var(--text); }
+.site-doubt { display: flex; gap: 10px; padding: 10px 14px; background: var(--warn-soft); border-bottom: 1px solid var(--warn); color: var(--text); font-size: 0.8125rem; overflow-wrap: anywhere; text-align: left; }
+.site-doubt svg { flex: none; color: var(--warn); margin-top: 2px; }
+.site-doubt div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .guided-vault-box { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--r-m); background: var(--surface-2); border: 1px solid var(--line); }
 .guided-vault-box > strong { font-size: 0.9375rem; overflow-wrap: anywhere; }
 .guided-pm-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: var(--surface-2); font-size: 0.8125rem; color: var(--muted); }
@@ -814,3 +823,6 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   font-size: 0.78rem;
   color: var(--ink-muted);
 }
+
+/* The end of an address says whose site it is, so a long one is cut at its start. */
+.address .address-label { direction: rtl; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

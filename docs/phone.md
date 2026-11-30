@@ -81,6 +81,14 @@ If the app shows **Looking for your computer**, the computer is asleep, Keep Saf
 
 **Update pairing** connects with an owner token. It is for advanced setups and for older bridges that have no pairing codes.
 
+## Fake websites
+
+- The address at the top of the screen comes from the browser, not from the picture, and a long one is cut at its start because its end says whose site it is. If the picture shows another address, believe the one at the top.
+- **This is not…** means the website's name can be mistaken for Google, GitHub, Apple or a site you saved a login for. It appears before you approve and above the live page, and the form stays closed until you choose **I know this website, show the form**. It is a comparison of names made on your phone, so it can be wrong in both directions: a fake with an unrelated name is not recognised.
+- **Google's, GitHub's or Apple's own sign-in page** appears only on the provider's real address and only on its sign-in pages. Any other site the agent did not ask for shows a warning.
+- The form's words are Keep Safe's. A page cannot put its own there. The live picture is the page's, and it can draw anything, including something that looks like Keep Safe.
+- After a provider's login, its page may ask whether to give a website access to your account. Keep Safe never answers that. Read the name there before you do.
+
 ## Saved logins
 
 Save logins during a sign-in from **Sign-in form** or **Passwords**, or connect your **Google**, **GitHub**, and **Apple** accounts ahead of time in **Connectors**. The first time, your phone asks you to make a passkey called "Keep Safe saved logins".
@@ -93,7 +101,8 @@ During a regular sign-in, you can also open **Passwords** and choose **Unlock wi
 
 - A login fills only on the exact site it was saved for: scheme, host and port. A password goes only into a field the page reports as a password field. Anything else gets the username.
 - The values are encrypted on the phone with a key that only your passkey can unlock (WebAuthn PRF). Keep Safe's computer and website never store them. The computer sees a value only as typing into the page, the same as when you type it, and your agent never receives it. Password fields are cleared before the handback as usual.
-- In the **Sign-in form**, a login matches the site the browser reports and the bridge checks it again before each character. The **Passwords** panel over the live page of a Chrome window does not have that check: a login matches the site the agent asked for. Check Chrome's address bar in the picture before filling.
+- A login matches the site the browser itself reports, in the **Sign-in form** and in **Passwords**, and the bridge checks the site and the field again before each character. Where it cannot tell the site, or an older bridge cannot check it, nothing is filled.
+- What you type or paste yourself in the live browser goes wherever the page's cursor is. Read the address at the top first.
 - Saved logins belong to this phone and the address the app was opened at. Clearing the browser's site data removes them, and Safari may clear the data of a site you have not opened for seven days unless the app is on your Home Screen. **Settings → Saved logins** lists the sites and can delete one or forget them all.
 - The phone's browser needs passkeys with the PRF extension: recent Chrome on Android, Safari on iOS 18 or later. Elsewhere **Passwords** works as before, without saving. Not yet checked on a physical phone.
 

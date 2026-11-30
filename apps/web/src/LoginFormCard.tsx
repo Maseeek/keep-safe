@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -13,9 +13,11 @@ import {
   LoaderCircle,
   LockKeyhole,
   ShieldCheck,
+  TriangleAlert,
 } from "lucide-react";
 import type { FormState, FormSubmitValue, SsoProvider } from "../../../packages/shared/src/protocol";
 import { ProviderIcon } from "./SavedLogins";
+import { doubtText, siteDoubt } from "./lookalike";
 import {
   browserAuthenticator,
   canonicalSaveOrigin,
@@ -25,9 +27,11 @@ import {
   loginOrigin,
   loginsFor,
   originMatchesLogin,
+  protectedOrigin,
   providerForOrigin,
   providerLogins,
   readLogin,
+  savedOrigins,
   saveLogin,
   SSO_PROVIDERS,
   unlockVault,
@@ -87,6 +91,11 @@ export function LoginFormCard({
   const requestedOrigin = loginOrigin(requestUrl);
   const otherSite = !!expectedOrigin && !!requestedOrigin && expectedOrigin !== requestedOrigin;
   const ownProvider = providerForOrigin(origin);
+  // A site made to look like one the owner knows gets no boxes and no buttons
+  // until they have read its real name and chosen it.
+  const doubt = useMemo(() => siteDoubt(origin, savedOrigins()), [origin]);
+  const [acceptedSite, setAcceptedSite] = useState("");
+  const doubted = !!doubt && acceptedSite !== origin;
 
   const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -214,7 +223,7 @@ export function LoginFormCard({
   /** Opens a saved login of this site with the passkey, and signs in with it
    * or only fills the boxes for the owner to check and send. */
   const openSavedLogin = async (then: "sign-in" | "fill", entryId?: string) => {
-    if (busy || vaultBusy || ssoBusy || disabled || waiting) return;
+    if (doubted || busy || vaultBusy || ssoBusy || disabled || waiting) return;
     setVaultBusy(true);
     setError("");
     setNotice("");
@@ -255,7 +264,7 @@ export function LoginFormCard({
   };
 
   const runSsoSignIn = async (provider: SsoProvider, entryId?: string) => {
-    if (busy || vaultBusy || ssoBusy || disabled || !onSso || !expectedOrigin) return;
+    if (doubted || busy || vaultBusy || ssoBusy || disabled || !onSso || !expectedOrigin) return;
     const meta = SSO_PROVIDERS[provider];
     setSsoBusy(provider);
     setError("");
@@ -357,7 +366,7 @@ export function LoginFormCard({
     setError("");
     setNotice("");
     clearInputs();
-    if (saveToVault && origin && password && support !== "no") {
+    if (saveToVault && !doubt && origin && password && support !== "no") {
       try {
         const vault = unlocked ?? (hasVault() ? await unlockVault(authenticator) : await createVault(authenticator));
         await saveLogin(vault, canonicalSaveOrigin(origin), { username, password });
@@ -412,6 +421,7 @@ export function LoginFormCard({
         <div className="state-emblem guided-success-emblem"><CheckCheck size={28} aria-hidden="true" /></div>
         <h3>Looks like you’re signed in</h3>
         <p>{formState.hint || "You can check the live browser first, or hand control back to your agent."}</p>
+        {otherSite ? <p>The browser is now on <strong>{siteHost}</strong>.</p> : null}
         {canKeepSignedIn ? (
           <div className="keep-signed-in-picker" role="group" aria-label="Keep signed in on this computer">
             <span>Keep signed in on computer:</span>
@@ -432,13 +442,37 @@ export function LoginFormCard({
     );
   }
 
+  if (doubt && doubted) {
+    const { title, text } = doubtText(doubt);
+    return (
+      <div className="guided-card">
+        <div className="guided-doubt" role="alert">
+          <TriangleAlert size={24} aria-hidden="true" />
+          <h3>{title}</h3>
+          <p>{text}</p>
+          <p>Your agent asked for <strong>{hostOf(requestedOrigin ?? requestUrl)}</strong>. If you did not expect this website, end the session.</p>
+        </div>
+        <button type="button" className="button button-light" onClick={() => setAcceptedSite(origin)}>I know this website, show the form</button>
+        <button type="button" className="button button-quiet guided-switch-link" onClick={onOpenBrowser}>
+          <Globe size={15} aria-hidden="true" /> Look at it in the live browser
+        </button>
+      </div>
+    );
+  }
+
+  /** Where this page stands to the one the agent asked for. */
+  const siteNote = !otherSite ? null : ownProvider
+    ? <p className="guided-note-site">This is <strong>{SSO_PROVIDERS[ownProvider].name}’s own sign-in page</strong>. Your agent asked for <strong>{hostOf(requestedOrigin ?? "")}</strong>, so continue only if you chose to sign in there with {SSO_PROVIDERS[ownProvider].name}.</p>
+    : <p className="guided-warn" role="alert">Your agent asked for <strong>{requestedOrigin}</strong>, but this page is <strong>{expectedOrigin}</strong>. {formState.stage === "otp" ? "Enter a code only if you expect that." : "Sign in only if you expect that."}</p>;
+
   if (formState.stage === "otp") {
     return (
       <div className="guided-card">
         <div className="guided-card-head">
           <span className="guided-site-pill"><ShieldCheck size={14} aria-hidden="true" /> {siteHost}</span>
           <h3>Two-factor verification</h3>
-          <p>{formState.hint || "Enter the code from your SMS, email, or authenticator app."}</p>
+          {siteNote}
+          <p>Enter a code you asked for on <strong>{siteHost}</strong>, from your SMS, email or authenticator app. Never one that somebody sent you or told you to enter.</p>
         </div>
         <form className="guided-login-form" method="post" action="#verify" autoComplete="on" onFocus={onFocusForm} onBlur={onBlurForm} onSubmit={event => { void submitOtp(event); }}>
           <label htmlFor="guided-otp">{otpLabel}</label>
@@ -486,9 +520,7 @@ export function LoginFormCard({
         <h3>Sign in to {siteHost}</h3>
         {waiting ? (
           <p role="status">{formState.hint || "Waiting for the website to load."}</p>
-        ) : otherSite ? (
-          <p className="guided-warn" role="alert">Your agent asked for <strong>{requestedOrigin}</strong>, but this page is <strong>{expectedOrigin}</strong>. Sign in only if you expect that.</p>
-        ) : (
+        ) : siteNote ? siteNote : (
           <p>Typed directly into the browser on your computer. Your agent never sees your password.</p>
         )}
       </div>
@@ -680,7 +712,7 @@ export function LoginFormCard({
               </div>
             </div>
 
-            {support !== "no" && entries.length === 0 && expectedOrigin ? (
+            {support !== "no" && entries.length === 0 && expectedOrigin && !doubt && protectedOrigin(origin) ? (
               <label className="checkbox-label guided-save-check">
                 <input type="checkbox" checked={saveToVault} onChange={event => setSaveToVault(event.target.checked)} disabled={working || disabled || waiting} />
                 {ownProvider

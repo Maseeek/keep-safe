@@ -302,9 +302,13 @@ export interface FocusTarget {
    * window. Empty when they differ or any has no web address, as in another
    * site's frame, Chrome's own address bar or an error page. */
   origin: string;
+  /** The address of the page that field is on. Never sent to the phone. */
+  url: string;
   /** Whether the same field still has focus, in the same window and on the
    * same pages. Cheap enough to ask before each key press. */
   holds(): Promise<boolean>;
+  /** How many characters the field holds, never which ones. */
+  length(): Promise<number | undefined>;
   /** The controls of the page that field is on. Undefined when they could not be read. */
   page(timeoutMs?: number): Promise<PageControls | undefined>;
 }
@@ -554,11 +558,18 @@ export async function startFocusWatch(tools: AccessibilityTools, folder: string,
       return {
         state, code,
         origin: origins.size === 1 ? [...origins][0] : '',
+        url: documents.at(-1)?.address ?? '',
         async holds() {
           try {
             const [field, frame, ...addresses] = await Promise.all([statesOf(sender, path), statesOf(sender, window), ...documents.map(item => addressOf(sender, item.path))]);
             return !!(field[0] & focusedBit) && !!(frame[0] & activeBit) && documents.every((item, index) => item.address === addresses[index]);
           } catch { return false; } // The page went away.
+        },
+        async length() {
+          try {
+            const [count] = await bridge.call(sender, path, 'org.freedesktop.DBus.Properties', 'Get', 'ss', ['org.a11y.atspi.Text', 'CharacterCount']);
+            return typeof count === 'number' ? count : undefined;
+          } catch { return undefined; }
         },
         async page(timeoutMs = 1500) {
           const top = documents.at(-1);

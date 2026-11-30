@@ -56,7 +56,7 @@ describe('per-bridge notification management', () => {
     await bridge.push('subscribe'); const request = await bridge.create();
     await expect.poll(() => vi.mocked(webpush.sendNotification).mock.calls.length).toBe(1);
     const payload = JSON.parse(String(vi.mocked(webpush.sendNotification).mock.calls[0][1]));
-    expect(payload).toEqual({ body: 'Synthetic agent: Synthetic notification test', notificationIntent: { version: 1, requestId: request.id, sourceKey: keys.publicKey }, bridge: address });
+    expect(payload).toEqual({ body: 'example.com · Synthetic agent: Synthetic notification test', notificationIntent: { version: 1, requestId: request.id, sourceKey: keys.publicKey }, bridge: address });
     expect(JSON.stringify(payload)).not.toContain(ownerToken); expect(JSON.stringify(payload)).not.toContain(agentToken); expect(JSON.stringify(payload)).not.toContain(keys.privateKey);
     address = undefined; await bridge.create();
     await expect.poll(() => vi.mocked(webpush.sendNotification).mock.calls.length).toBe(2);
@@ -64,12 +64,23 @@ describe('per-bridge notification management', () => {
   });
 
 
+  it('names the website first, and lets an agent hide or reorder none of it', async () => {
+    const keys = webpush.generateVAPIDKeys(); const bridge = await start({ vapid: keys, appUrl: 'https://synthetic-app.example' });
+    await bridge.push('subscribe');
+    const response = await bridge.request('/api/requests', agentToken, { agent: 'Helper\u202e', title: 'github.com\n\u200bSign in to \u202egithub', reason: 'One\u2066 line\nAnother', url: 'https://githup.example/login' });
+    const request = await response.json();
+    expect(request).toMatchObject({ agent: 'Helper', title: 'github.com Sign in to github', reason: 'One line\nAnother' });
+    await expect.poll(() => vi.mocked(webpush.sendNotification).mock.calls.length).toBe(1);
+    expect(JSON.parse(String(vi.mocked(webpush.sendNotification).mock.calls[0][1])).body).toBe('githup.example · Helper: github.com Sign in to github');
+    expect((await bridge.request('/api/requests', agentToken, { agent: '\u200b', title: 'x', url: 'https://example.com/' })).status).toBe(400);
+  });
+
   it('sends only a nested public source-bound intent so old workers cannot extract a targeted request ID', async () => {
     const keys = webpush.generateVAPIDKeys(); const bridge = await start({ vapid: keys, appUrl: 'https://synthetic-app.example', publicUrl: 'https://synthetic-private-tunnel.example' });
     await bridge.push('subscribe'); const request = await bridge.create();
     await expect.poll(() => vi.mocked(webpush.sendNotification).mock.calls.length).toBe(1);
     const payload = JSON.parse(String(vi.mocked(webpush.sendNotification).mock.calls[0][1]));
-    expect(payload).toEqual({ body: 'Synthetic agent: Synthetic notification test', notificationIntent: { version: 1, requestId: request.id, sourceKey: keys.publicKey } });
+    expect(payload).toEqual({ body: 'example.com · Synthetic agent: Synthetic notification test', notificationIntent: { version: 1, requestId: request.id, sourceKey: keys.publicKey } });
     expect(payload.requestId).toBeUndefined(); expect(payload.url).toBeUndefined();
     expect(JSON.stringify(payload)).not.toContain(keys.privateKey); expect(JSON.stringify(payload)).not.toContain(ownerToken); expect(JSON.stringify(payload)).not.toContain(agentToken);
     expect(JSON.stringify(payload)).not.toContain('synthetic-private-tunnel'); expect(JSON.stringify(payload)).not.toContain('synthetic-app.example');
