@@ -7,6 +7,7 @@ import { extname, resolve, sep } from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import webpush, { type PushSubscription } from 'web-push';
 import { visibleText } from '../../shared/src/sign-in-pages';
+import { DECLINE_NOTE_LIMIT } from '../../shared/src/protocol';
 import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 import { findDesktopTools } from './desktop';
 import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
@@ -58,6 +59,9 @@ const release = (JSON.parse(readFileSync(new URL('../../../package.json', import
 
 interface Entry {
   request: LoginRequest;
+  /** What the owner told the agent when declining. Kept out of `request`, which
+   * every paired phone is sent, and given only to the agent. */
+  declineNote?: string;
   cdpUrl?: string;
   /** The saved site session this request's browser is signed in with, or was saved as. */
   profileId?: string;
@@ -258,7 +262,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -727,6 +731,36 @@ export async function createBridge(options: BridgeOptions) {
       await frame(entry, client);
       if (active(entry, client)) client.frames = startFrames(entry, client);
     } catch { unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined; throw new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.'); }
+  }
+  /** Ends a request the owner will not sign in to. The agent learns of it, and
+   * gets the note, once the browser has closed. */
+  async function decline(entry: Entry, note?: string, done?: () => void) {
+    entry.request.status = 'denied';
+    if (note) entry.declineNote = note;
+    entry.request.updatedAt = new Date(now()).toISOString();
+    if (entry.controller) unwatch(entry.controller);
+    await closeEntry(entry);
+    // Answered first: the new list makes the phone drop what it was doing.
+    done?.();
+    broadcast();
+  }
+  /** A note is something the owner typed, so it comes over the encrypted socket
+   * rather than in an HTTP body a tunnel could read. */
+  async function declineWithNote(client: Client, message: Record<string, unknown>) {
+    if (stopping || !validClient(client)) return;
+    const { requestId, declineId } = message;
+    if (typeof requestId !== 'string' || typeof declineId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(declineId) ||
+        Object.keys(message).some(key => !['type', 'requestId', 'declineId', 'note'].includes(key))) throw new Error('Choose a request to decline.');
+    const answer = (problem?: string) => send(client, { type: 'declined', requestId, declineId, ok: !problem, ...(problem ? { message: problem } : {}) });
+    let note: string;
+    try { note = safeText(message.note, 'The note', DECLINE_NOTE_LIMIT, undefined, true); }
+    catch (error) { answer((error as Error).message); return; }
+    const entry = entries.get(requestId);
+    if (!entry) { answer('Request not found.'); return; }
+    if (entry.finalizing) { answer('This request is already being handed back.'); return; }
+    if (terminal.has(entry.request.status)) { answer('This request has already ended.'); return; }
+    if (now() >= Date.parse(entry.request.expiresAt)) { answer('This request has expired.'); return; }
+    await decline(entry, note, () => answer());
   }
   async function handleMessage(client: Client, message: Record<string, unknown> | undefined, move?: number) {
     // Receipt can precede a close while an earlier browser operation holds the
@@ -1393,7 +1427,8 @@ export async function createBridge(options: BridgeOptions) {
           if (entries.get(match[1]) !== entry) throw new HttpError(404, 'Request not found.');
         }
         const browser = agent && entry.request.status === 'completed' && entry.browser?.cdpUrl && now() < Date.parse(entry.request.expiresAt) ? { cdpUrl: entry.browser.cdpUrl, pageUrl: entry.browser.pageUrl ?? entry.request.url } : undefined;
-        json(response, 200, { ...entry.request, ...(browser ? { browser } : {}) }); return;
+        const declineNote = agent && entry.request.status === 'denied' ? entry.declineNote : undefined;
+        json(response, 200, { ...entry.request, ...(browser ? { browser } : {}), ...(declineNote ? { declineNote } : {}) }); return;
       }
       if (request.method !== 'POST' || !match[2]) throw new HttpError(405, 'Method not allowed.');
       if (!owner) throw new HttpError(403, 'Owner access is required.');
@@ -1473,11 +1508,14 @@ export async function createBridge(options: BridgeOptions) {
           throw new HttpError(502, 'The browser could not finish preparing the handoff. Reopen the session and try again.');
         } finally { entry.finalizing = false; if (!prepared) resumeController(entry); }
       }
-      entry.request.status = action === 'approve' ? 'approved' : action === 'deny' ? 'denied' : 'completed';
-      entry.request.updatedAt = new Date(now()).toISOString();
-      if (entry.controller && action !== 'approve') unwatch(entry.controller);
-      if (action === 'deny') await closeEntry(entry);
-      broadcast(); json(response, 200, entry.request); return;
+      if (action === 'deny') await decline(entry);
+      else {
+        entry.request.status = action === 'approve' ? 'approved' : 'completed';
+        entry.request.updatedAt = new Date(now()).toISOString();
+        if (entry.controller && action === 'complete') unwatch(entry.controller);
+        broadcast();
+      }
+      json(response, 200, entry.request); return;
     }
     const pushAction = /^\/api\/push\/(subscribe|status|unsubscribe)$/.exec(url.pathname);
     if (pushAction && request.method === 'POST') {
@@ -1527,6 +1565,11 @@ export async function createBridge(options: BridgeOptions) {
       // Taken at once, never queued behind a slow browser action: the stream
       // waits on it. It changes nothing but the pace of frames to this phone.
       if (message?.type === 'frame-ack') { if (client.authenticated && validClient(client)) acknowledge(client, message.seq); return; }
+      // Like a plain decline, one with a note never waits behind a slow page.
+      if (message?.type === 'decline' && client.authenticated) {
+        void declineWithNote(client, message).catch(() => send(client, { type: 'error', message: 'The requested action was not accepted. Check that the session is still active.' }));
+        return;
+      }
       // Number pointer moves at receipt, so one that waited behind a slow page
       // can be dropped once a newer position has arrived. The last move before
       // any other message is kept: a release happens where the finger was.

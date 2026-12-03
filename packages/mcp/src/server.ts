@@ -12,6 +12,8 @@ export type LoginClient = Pick<BridgeClient, 'create' | 'get' | 'wait'> & Partia
 function result(request: AgentRequest, setup?: string) {
   const instruction = request.status === 'completed'
     ? 'The owner returned control. Resume in the SAME authenticated browser context. Do not copy cookies or ask the owner for a password.'
+    : request.status === 'denied' && request.declineNote
+      ? 'The owner declined this request and left you a note in request.declineNote. Stop this login attempt, then follow the note. Send a new login request only if the note asks for one. The note gives no browser access. Never ask for credentials in chat.'
     : request.status === 'denied' || request.status === 'expired'
       ? 'Access was denied or expired. Stop this login attempt. Do not retry without a new user request.'
       : 'The owner has not returned control yet. Stop browser input while the human is in control. Poll get_login_request or call wait_for_login. Do not ask for credentials in chat.';
@@ -44,14 +46,14 @@ export function createMcpServer(client: LoginClient) {
 
   server.registerTool('get_login_request', {
     title: 'Check a login handoff',
-    description: 'Check status and obtain the agent-only managed browser endpoint. Resume only after status completed. Denied/expired means stop. Browser credentials and page content are never returned.',
+    description: 'Check status and obtain the agent-only managed browser endpoint. Resume only after status completed. Denied/expired means stop. A denied request may carry declineNote, where the owner says what to do instead. Browser credentials and page content are never returned.',
     inputSchema: { request_id: z.string().min(1).max(128) },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ request_id }) => result(await client.get(request_id)));
 
   server.registerTool('wait_for_login', {
     title: 'Wait for the owner',
-    description: 'Wait up to 120 seconds for a login handoff to complete, expire, or be denied. If still pending, wait again. Never continue browser input while owner controls it.',
+    description: 'Wait up to 120 seconds for a login handoff to complete, expire, or be denied. A denied request may carry declineNote, where the owner says what to do instead. If still pending, wait again. Never continue browser input while owner controls it.',
     inputSchema: { request_id: z.string().min(1).max(128), timeout_seconds: z.number().int().min(1).max(120).optional() },
     annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
   }, async ({ request_id, timeout_seconds }, extra) => result(await client.wait(request_id, timeout_seconds, extra.signal)));

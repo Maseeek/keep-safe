@@ -41,7 +41,7 @@ flowchart LR
 1. An agent calls `request_login` over MCP (or HTTP) and waits on `wait_for_login`.
 2. Your phone receives a request in the inbox (with optional Web Push notifications).
 3. You approve it and sign in through the native **Sign-in form** or the **Live browser** stream.
-4. You tap **Done, hand back**. The bridge drains in-flight input, clears any leftover password fields, and returns the local debugging endpoint (`cdpUrl`) to the agent.
+4. You tap **Done, hand back**. The bridge drains in-flight input, clears any leftover password fields, and returns the local debugging endpoint (`cdpUrl`) to the agent. If you decline instead, you can add a note that tells the agent what to do.
 
 ## Engineering highlights
 
@@ -193,7 +193,7 @@ npm run typecheck               # strict TypeScript check across all packages
 npm test                        # build apps/web, then run the full Vitest + Chromium suite
 ```
 
-The test suite spans 500+ automated tests across 66 test files covering auth role boundaries, single-use pairing, WebSocket E2EE replay/downgrade rejection, private-network DNS blocking, password clearing across frames and popups, MCP wire compatibility, CLI/daemon lifecycle, and end-to-end real Chromium sign-in and agent resume flows through the built phone UI.
+The test suite spans 500+ automated tests across 70 test files covering auth role boundaries, single-use pairing, WebSocket E2EE replay/downgrade rejection, private-network DNS blocking, password clearing across frames and popups, MCP wire compatibility, CLI/daemon lifecycle, and end-to-end real Chromium sign-in and agent resume flows through the built phone UI.
 
 ## Documentation
 

@@ -317,8 +317,16 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .dialog-docs { align-self: center; }
 .device-confirm-dialog h2, .history-confirm-dialog h2, .inline-confirm h3 { font-size: 1.25rem; margin-bottom: 8px; }
 .device-confirm-dialog p, .history-confirm-dialog p, .inline-confirm p { margin-bottom: 16px; }
-.device-confirm-actions, .inline-confirm > div, .history-confirm-dialog > div:last-child { display: flex; flex-direction: column-reverse; gap: 10px; }
+.device-confirm-actions, .inline-confirm > div:last-child, .history-confirm-dialog > div:last-child { display: flex; flex-direction: column-reverse; gap: 10px; }
 .device-confirm-actions .button, .inline-confirm .button, .history-confirm-dialog .button { width: 100%; }
+.decline-note-add { margin: -8px 0 12px; }
+.decline-note { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; margin-bottom: 12px; }
+.decline-note textarea {
+  width: 100%; min-height: 96px; padding: 12px 14px; border-radius: var(--r-m); border: 1px solid var(--line-strong);
+  background: var(--surface); color: var(--text); line-height: 1.4; resize: vertical; outline: none;
+}
+.decline-note textarea:focus-visible { border-color: var(--accent); outline: 2px solid color-mix(in srgb, var(--accent) 35%, transparent); outline-offset: 0; }
+.decline-note small { color: var(--muted); font-size: 0.8125rem; }
 .sheet-body { display: flex; flex-direction: column; gap: 14px; padding: 20px 20px calc(var(--safe-bottom) + 20px); }
 .sheet-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin: -4px -8px 0 0; }
 .sheet-head h2 { padding-right: 0; padding-top: 6px; }
@@ -665,7 +673,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   .connect-dialog, .device-confirm-dialog, .history-confirm-dialog, .inline-confirm, .sheet { margin: auto; border-radius: var(--r-l); }
   .connect-dialog, .device-confirm-dialog, .history-confirm-dialog, .inline-confirm { padding: 28px; }
   .sheet-body { padding: 28px; }
-  .device-confirm-actions, .inline-confirm > div, .history-confirm-dialog > div:last-child { flex-direction: row; justify-content: flex-end; }
+  .device-confirm-actions, .inline-confirm > div:last-child, .history-confirm-dialog > div:last-child { flex-direction: row; justify-content: flex-end; }
   .device-confirm-actions .button, .inline-confirm .button, .history-confirm-dialog .button { width: auto; }
   .notification-actions { flex-direction: row; flex-wrap: wrap; }
   .welcome { justify-content: center; }

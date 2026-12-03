@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import type { LoginRequest } from "../../../packages/shared/src/protocol";
 import { AgentMark, BrowserPanel, domain, timeLeft } from "./BrowserPanel";
-import { useWorkspace, validateConnection, type Connection, type Workspace } from "./workspace";
+import { useWorkspace, validateConnection, type Connection, type RequestActionOptions, type Workspace } from "./workspace";
 import { notificationMessage, readNotificationEntry, verifyNotificationIntent, withoutNotificationEntry, type NotificationIntent } from "./notification-intent";
 import { DeviceManager } from "./DeviceManager";
 import { Connectors } from "./Connectors";
@@ -606,7 +606,7 @@ export function App() {
   const takeAction = async (
     id: string,
     action: "approve" | "deny" | "complete",
-    options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } },
+    options?: RequestActionOptions,
   ) => {
     setBusy(true);
     try {
@@ -620,7 +620,11 @@ export function App() {
             ? options?.keepSignedIn
               ? `Handed back. Session saved on your computer for ${options.keepSignedIn.ttlHours === 168 ? "7 days" : `${options.keepSignedIn.ttlHours} hours`}.`
               : "Handed back. Your agent can keep going."
-            : "Request declined. Your agent has been notified.",
+            : options?.note
+              ? isDemo
+                ? "Demo request declined. No agent was sent your note."
+                : "Request declined. Your agent has your note."
+              : "Request declined. Your agent has been notified.",
       );
     } catch (reason) {
       notify(

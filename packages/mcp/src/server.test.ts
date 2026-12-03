@@ -28,4 +28,28 @@ describe('MCP wire compatibility', () => {
       expect(response.structuredContent).toMatchObject({ request: { id: 'test-request', status: 'pending' } });
     } finally { await client.close(); await server.close(); }
   });
+
+  it('points the agent at the owner\'s note when there is one, and only tells it to stop otherwise', async () => {
+    const declined = { agent: 'Any MCP client', title: 'Sign in', url: 'https://example.com/login', origin: 'https://example.com', reason: '', status: 'denied' as const, createdAt: '', updatedAt: '', expiresAt: '' };
+    const note = 'Use the staging site instead: staging.example.com';
+    const answers = { noted: { ...declined, id: 'noted', declineNote: note }, plain: { ...declined, id: 'plain' } };
+    const find = async (id: string) => answers[id as keyof typeof answers];
+    const server = createMcpServer({ create: async () => answers.plain, get: find, wait: find });
+    const client = new Client({ name: 'decline-note-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      for (const name of ['get_login_request', 'wait_for_login']) {
+        const noted = (await client.callTool({ name, arguments: { request_id: 'noted' } })).structuredContent as { request: { declineNote?: string }; instruction: string };
+        expect(noted.request.declineNote).toBe(note);
+        expect(noted.instruction).toContain('request.declineNote');
+        expect(noted.instruction).toContain('Stop this login attempt, then follow the note');
+        expect(noted.instruction).toContain('Never ask for credentials');
+        const plain = (await client.callTool({ name, arguments: { request_id: 'plain' } })).structuredContent as { request: { declineNote?: string }; instruction: string };
+        expect(plain.request).not.toHaveProperty('declineNote');
+        expect(plain.instruction).toBe('Access was denied or expired. Stop this login attempt. Do not retry without a new user request.');
+      }
+    } finally { await client.close(); await server.close(); }
+  });
 });

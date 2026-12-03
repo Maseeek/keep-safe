@@ -5,6 +5,8 @@ import type { CreateRequestInput, LoginRequest } from '../../shared/src/protocol
 
 export interface AgentRequest extends LoginRequest {
   browser?: { cdpUrl: string; pageUrl: string };
+  /** What the owner said to do instead, when they declined with a note. */
+  declineNote?: string;
 }
 
 export interface BridgeClientOptions { url: string; token: string; fetch?: typeof fetch }

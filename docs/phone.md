@@ -12,6 +12,12 @@ Keep Safe on the phone has five tabs: **Inbox**, **Activity**, **Connectors**, *
 
 **End session** declines the request instead. The agent is told it was denied.
 
+### Telling the agent what to do instead
+
+**Decline** and **End session** ask you to confirm, and that is all they need. To point the agent the right way, tap **Add a note for your agent** there first and write what it should do, such as which site or account to use. Up to 500 characters. **Decline and send note** sends both together.
+
+Only the agent gets the note. It is not shown in **Activity** or on your other phones. Never put a password or code in it: the agent reads it. If it could not be sent, nothing was declined and what you wrote is still there when you choose **Decline** again. Leaving the request discards it. Needs Keep Safe 0.14.0 or newer on the computer.
+
 ## The live view
 
 The top bar shows the website address, the time left, a details button and a full-screen button. Tap the address to see it in full with its scheme and port. Keep Safe warns you when the page moves to a different address, so check it before typing a password.

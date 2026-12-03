@@ -1,5 +1,15 @@
 # Change history
 
+## 3 December 2026
+
+### A note for the agent when you decline (0.14.0)
+
+- **Decline** and **End session** offer **Add a note for your agent**, such as which site or account to use instead. It is off unless you tap it: declining is the same two taps and sends no note. A decline that does not go through keeps what you wrote.
+- The agent gets the note with the `denied` result, as `declineNote`. The MCP server tells it to stop the sign-in and follow the note, and to ask again only if the note says so. Without a note it is told what it was before.
+- The note goes over the encrypted connection, never in an HTTP request, and only the agent is given it. It is not in **Activity**, in an export or on any phone, and is never written to disk.
+- The dialog closes when the request ends elsewhere while it is open. It starts on **Cancel**.
+- A bridge older than 0.14.0 cannot pass a note on, so the phone does not offer it there. Run `keep-safe up`.
+
 ## 30 November 2026
 
 ### Links, saved sessions and stopping for good (0.13.2)
