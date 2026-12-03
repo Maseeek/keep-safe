@@ -368,6 +368,121 @@ describe('live browser lifecycle', () => {
     expect(bridge.opened).toBe(1);
   });
 
+  it('declines with a note that only the agent is given', async () => {
+    const bridge = await start();
+    const item = await bridge.create();
+    const phone = await socket(bridge.url); await phone.auth();
+    const held = bridge.request(`/api/requests/${item.id}?wait=10`, agentToken);
+    const note = 'Use staging.example.com\ninstead of\u202e production';
+    phone.send({ type: 'decline', requestId: item.id, declineId: 'decline-note-000001', note });
+    expect(await phone.next('declined')).toEqual({ type: 'declined', requestId: item.id, declineId: 'decline-note-000001', ok: true });
+    // The agent that was waiting is answered at once, with nothing invisible in the text.
+    const declined = { status: 'denied', declineNote: 'Use staging.example.com\ninstead of production' };
+    expect(await (await held).json()).toMatchObject(declined);
+    expect(await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json()).toMatchObject(declined);
+    // No phone is sent it, by the live list or over HTTP.
+    const listed = await phone.next('requests');
+    expect((listed.requests as Array<{ status: string }>)[0].status).toBe('denied');
+    const owned = [listed, await (await bridge.request('/api/requests')).json(), await (await bridge.request(`/api/requests/${item.id}`)).json()];
+    expect(JSON.stringify(owned)).not.toContain('staging');
+    expect(JSON.stringify(owned)).not.toContain('declineNote');
+  });
+
+  it('leaves no note when the owner declines without one, or the agent sends one itself', async () => {
+    const bridge = await start();
+    const base = { agent: 'Codex', title: 'Sign into Example', url: 'https://example.com/login' };
+    const item = await bridge.create({ ...base, declineNote: 'From the agent', note: 'From the agent' });
+    // Notes come over the encrypted socket only, so one in an HTTP body is ignored.
+    expect((await bridge.request(`/api/requests/${item.id}/deny`, ownerToken, 'POST', { note: 'In the clear' })).status).toBe(200);
+    const detail = await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json();
+    expect(detail.status).toBe('denied');
+    expect(detail).not.toHaveProperty('declineNote');
+    const outsider = await socket(bridge.url);
+    const closed = new Promise<number>(resolve => outsider.ws.once('close', code => resolve(code)));
+    const open = await bridge.create();
+    outsider.send({ type: 'decline', requestId: open.id, declineId: 'decline-note-000002', note: 'Not signed in' });
+    expect(await closed).toBe(4001);
+    expect((await (await bridge.request(`/api/requests/${open.id}`, agentToken)).json()).status).toBe('pending');
+  });
+
+  it('refuses a note it cannot accept without declining the request', async () => {
+    const bridge = await start();
+    const item = await bridge.create();
+    const phone = await socket(bridge.url); await phone.auth();
+    const base = { type: 'decline', requestId: item.id, declineId: 'decline-note-000003' };
+    for (const note of [undefined, '', '   ', 7, 'x'.repeat(501), 'bell\u0007', '\u200b']) {
+      phone.send({ ...base, note });
+      expect(await phone.next('declined')).toMatchObject({ ok: false, message: 'The note must be 1–500 characters.' });
+    }
+    for (const bad of [{ ...base, note: 'x', extra: 1 }, { ...base, declineId: 'short', note: 'x' }, { ...base, requestId: 7, note: 'x' }]) {
+      phone.send(bad); await phone.next('error');
+    }
+    phone.send({ ...base, requestId: '00000000-0000-4000-8000-000000000000', note: 'x' });
+    expect(await phone.next('declined')).toMatchObject({ ok: false, message: 'Request not found.' });
+    expect((await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json()).status).toBe('pending');
+    // The longest note is accepted, and a request that ended takes no other.
+    phone.send({ ...base, note: 'x'.repeat(500) });
+    expect(await phone.next('declined')).toMatchObject({ ok: true });
+    phone.send({ ...base, note: 'Changed my mind' });
+    expect(await phone.next('declined')).toMatchObject({ ok: false, message: 'This request has already ended.' });
+    expect((await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json()).declineNote).toBe('x'.repeat(500));
+  });
+
+  it('takes no note for a request that expired or is being handed back', async () => {
+    let clock = Date.parse('2026-01-01T00:00:00Z');
+    let release = () => {};
+    let preparing = () => {};
+    const handback = new Promise<void>(resolve => { release = resolve; });
+    // The handback is under way, not just sent, once the browser is asked to prepare.
+    const prepared = new Promise<void>(resolve => { preparing = resolve; });
+    const bridge = await start({
+      now: () => clock, expiryIntervalMs: 60_000,
+      browserFactory: async () => ({
+        frame: async () => ({ data: 'aW1hZ2U=', width: 390, height: 720, url: 'https://example.com/login' }),
+        input: async () => {}, prepareHandoff: () => { preparing(); return handback; }, close: async () => {},
+      }),
+    });
+    const phone = await socket(bridge.url); await phone.auth();
+    const item = await bridge.create();
+    await bridge.request(`/api/requests/${item.id}/approve`, ownerToken, 'POST');
+    phone.send({ type: 'watch', requestId: item.id }); await phone.next('frame');
+    const completing = bridge.request(`/api/requests/${item.id}/complete`, ownerToken, 'POST');
+    const decline = (requestId: string) => phone.send({ type: 'decline', requestId, declineId: 'decline-note-000004', note: 'Too late' });
+    await prepared;
+    decline(item.id);
+    expect(await phone.next('declined')).toMatchObject({ ok: false, message: 'This request is already being handed back.' });
+    release();
+    expect((await completing).status).toBe(200);
+    const short = await bridge.create({ agent: 'Codex', title: 'Short', url: 'https://example.com/login', ttlSeconds: 60 });
+    clock += 60_001;
+    decline(short.id);
+    expect(await phone.next('declined')).toMatchObject({ ok: false, message: 'This request has expired.' });
+    const detail = await (await bridge.request(`/api/requests/${short.id}`, agentToken)).json();
+    expect(detail.status).toBe('expired');
+    expect(detail).not.toHaveProperty('declineNote');
+  });
+
+  it('ends a live session with a note without waiting behind a page that is stuck', async () => {
+    let closed = 0;
+    const bridge = await start({
+      browserFactory: async () => ({
+        frame: async () => ({ data: 'aW1hZ2U=', width: 390, height: 720, url: 'https://example.com/login' }),
+        input: () => new Promise(() => {}), close: async () => { closed++; },
+      }),
+    });
+    const item = await bridge.create();
+    await bridge.request(`/api/requests/${item.id}/approve`, ownerToken, 'POST');
+    const phone = await socket(bridge.url); await phone.auth();
+    phone.send({ type: 'watch', requestId: item.id }); await phone.next('frame');
+    phone.send({ type: 'key', key: 'Enter' });
+    phone.send({ type: 'decline', requestId: item.id, declineId: 'decline-note-000005', note: 'Wrong account' });
+    expect(await phone.next('declined')).toMatchObject({ ok: true });
+    expect(closed).toBe(1);
+    const detail = await (await bridge.request(`/api/requests/${item.id}`, agentToken)).json();
+    expect(detail).toMatchObject({ status: 'denied', declineNote: 'Wrong account' });
+    expect(detail).not.toHaveProperty('browser');
+  });
+
   it('requires owner authentication as the first socket message', async () => {
     const bridge = await start();
     for (const message of [{ type: 'auth', token: agentToken }, { type: 'watch', requestId: 'x' }]) {

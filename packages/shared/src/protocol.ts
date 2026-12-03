@@ -57,6 +57,8 @@ export interface BridgeInfo {
   formFillAvailable?: boolean;
   /** The bridge checks the site before it fills a saved login in the live view. */
   checkedFillAvailable?: boolean;
+  /** The owner can decline a request with a note that tells the agent what to do instead. */
+  declineNotesAvailable?: boolean;
   /** The bridge supports opt-in persistent per-site browser profiles (zero passwords stored). */
   siteProfilesAvailable?: boolean;
   /** The bridge supports WebRTC signaling/DataChannel transport with WebSocket fallback. */
@@ -239,6 +241,8 @@ export type ClientMessage =
   | { type: 'form-sso'; submitId: string; provider: SsoProvider; expectedOrigin?: string }
   /** Fills a saved login's value into the focused field, on that site only. */
   | { type: 'fill'; fillId: string; value: string; secret: boolean; expectedOrigin: string }
+  /** Declines a request and leaves its agent a note. Declining without one is the HTTP route. */
+  | { type: 'decline'; requestId: string; declineId: string; note: string }
   | { type: 'focus'; snapshotId: string; controlId: string }
   | { type: 'navigate'; direction: NavigationDirection; navigationId: string }
   | { type: 'click'; x: number; y: number }
@@ -260,6 +264,7 @@ export type ServerMessage =
   | { type: 'form-state'; requestId: string; state: FormState }
   | { type: 'form-result'; requestId: string; submitId: string; ok: boolean; message?: string; state: FormState }
   | { type: 'fill-result'; requestId: string; fillId: string; ok: boolean; message?: string }
+  | { type: 'declined'; requestId: string; declineId: string; ok: boolean; message?: string }
   | { type: 'focused'; requestId: string; snapshotId: string; controlId: string }
   | { type: 'editable'; requestId: string; editable: boolean; kind?: EditableKind }
   | { type: 'tabs'; requestId: string; tabs: BrowserTab[] }
@@ -274,6 +279,9 @@ export type ServerMessage =
  * `FrameHeader`, then the JPEG. Sent only to clients that asked with
  * `watch.stream`. */
 export const FRAME_HEADER_LIMIT = 4096;
+
+/** The longest note an owner can leave the agent when declining. */
+export const DECLINE_NOTE_LIMIT = 500;
 
 /** REST: Authorization: Bearer <ownerToken> or <agentToken>. Tokens are separate. */
 export const API = {

@@ -57,6 +57,13 @@ export interface BrowserFrame {
   /** The image shows Chrome's own address bar, the place to check the address. */
   addressInView?: boolean;
 }
+/** What the owner can add to approving, declining or handing back. */
+export interface RequestActionOptions {
+  keepSignedIn?: { ttlHours: number; autoApprove?: boolean };
+  /** With a decline only: what the agent should do instead. */
+  note?: string;
+}
+const declineUnconfirmed = "Your computer did not confirm. Check whether the request was declined before trying again.";
 type NavigationDirection = "back" | "forward" | "reload";
 interface NavigationAttempt {
   navigationId: string;
@@ -512,6 +519,15 @@ export function useWorkspace(onError: (message: string) => void) {
     clearTimeout(pending.timer);
     pending.resolve(result);
   }, []);
+  /** A decline with a note the bridge has not confirmed yet. */
+  const declineAttempt = useRef<{ id: string; resolve: (result: { ok: boolean; message?: string }) => void; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const endDecline = useCallback((result: { ok: boolean; message?: string }) => {
+    const pending = declineAttempt.current;
+    if (!pending) return;
+    declineAttempt.current = null;
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  }, []);
   const endCopy = useCallback((text: string | null) => {
     const pending = copyAttempt.current;
     if (!pending) return;
@@ -875,6 +891,9 @@ export function useWorkspace(onError: (message: string) => void) {
         else if (message.type === "fill-result" && receivingBrowser() && message.requestId === watchId.current && message.fillId === fillAttempt.current?.id) {
           endFill({ ok: message.ok === true, message: typeof message.message === "string" ? message.message : undefined });
         }
+        else if (message.type === "declined" && message.declineId === declineAttempt.current?.id) {
+          endDecline({ ok: message.ok === true, message: typeof message.message === "string" ? message.message : undefined });
+        }
         else if (message.type === "editable" && receivingBrowser() && message.requestId === watchId.current) {
           setTypingTarget({ requestId: message.requestId, editable: message.editable === true, kind: message.kind, at: Date.now() });
         }
@@ -1007,6 +1026,7 @@ export function useWorkspace(onError: (message: string) => void) {
       };
       ws.onclose = (event) => {
         if (!currentSocket()) return;
+        endDecline({ ok: false, message: declineUnconfirmed });
         transportWatchId.current = null;
         freshFrame.current = null;
         setTypingTarget(null);
@@ -1078,9 +1098,10 @@ export function useWorkspace(onError: (message: string) => void) {
       stopped = true;
       clearTimeout(retry);
       current?.close();
+      endDecline({ ok: false, message: declineUnconfirmed });
       if (socket.current === current) socket.current = null;
     };
-  }, [connection, api, invalidatePairing, clearControls, setFocusBlocked, transportEpoch, visible, activeRequest, pauseBrowser, abandonNavigation]);
+  }, [connection, api, invalidatePairing, clearControls, setFocusBlocked, transportEpoch, visible, activeRequest, pauseBrowser, abandonNavigation, endDecline]);
 
   const connect = async (
     value: Connection,
@@ -1497,10 +1518,22 @@ export function useWorkspace(onError: (message: string) => void) {
     }, 8000);
     return () => clearTimeout(timer);
   }, [controlsBusy, focusBusy]);
+  /** Declines a request and leaves its agent a note. It goes over the socket,
+   * which is encrypted to the computer, and never in an HTTP body. */
+  const declineWithNote = (requestId: string, note: string) => new Promise<{ ok: boolean; message?: string }>(resolve => {
+    endDecline({ ok: false, message: "Replaced by a newer decline." });
+    if (!currentInfo.current?.declineNotesAvailable) { resolve({ ok: false, message: "Update Keep Safe on your computer to send a note. You can decline without one." }); return; }
+    // Not randomUUID: a page on plain HTTP over Tailscale does not have it.
+    const id = randomNonce();
+    const ws = socket.current;
+    declineAttempt.current = { id, resolve, timer: setTimeout(() => { if (declineAttempt.current?.id === id) endDecline({ ok: false, message: declineUnconfirmed }); }, 15000) };
+    if (status !== "connected" || !ws || socketSource.current !== currentConnection.current || !sendWire(ws, { type: "decline", requestId, declineId: id, note }))
+      endDecline({ ok: false, message: "Your computer is disconnected. The request was not declined and your note was not sent." });
+  });
   const action = async (
     requestId: string,
     actionName: "approve" | "deny" | "complete",
-    options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } },
+    options?: RequestActionOptions,
   ) => {
     if (actionName === "complete") {
       if (navigationAttempt.current?.requestId === requestId)
@@ -1525,6 +1558,12 @@ export function useWorkspace(onError: (message: string) => void) {
             : request,
         ),
       );
+      return;
+    }
+    if (actionName === "deny" && options?.note) {
+      // The updated list follows the answer over the same socket.
+      const result = await declineWithNote(requestId, options.note);
+      if (!result.ok) throw new Error(result.message || declineUnconfirmed);
       return;
     }
     await api(`/api/requests/${encodeURIComponent(requestId)}/${actionName}`, {

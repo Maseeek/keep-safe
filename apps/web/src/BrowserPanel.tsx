@@ -24,6 +24,7 @@ import {
   Minimize2,
   AppWindow,
   LockKeyhole,
+  MessageSquarePlus,
   MousePointer2,
   Pause,
   RotateCw,
@@ -31,8 +32,8 @@ import {
   TriangleAlert,
   X,
 } from "lucide-react";
-import type { LoginRequest } from "../../../packages/shared/src/protocol";
-import type { Workspace } from "./workspace";
+import { DECLINE_NOTE_LIMIT, type LoginRequest } from "../../../packages/shared/src/protocol";
+import type { RequestActionOptions, Workspace } from "./workspace";
 import { browserAddress } from "./browser-address";
 import { ControlNavigator } from "./ControlNavigator";
 import { RemoteSurface } from "./RemoteSurface";
@@ -83,7 +84,7 @@ interface Props {
   workspace: Workspace;
   now: number;
   busy: boolean;
-  onAction: (id: string, action: "approve" | "deny" | "complete", options?: { keepSignedIn?: { ttlHours: number; autoApprove?: boolean } }) => void;
+  onAction: (id: string, action: "approve" | "deny" | "complete", options?: RequestActionOptions) => void;
   onBack: () => void;
 }
 
@@ -117,6 +118,12 @@ export function BrowserPanel({
   const [showMoreTools, setShowMoreTools] = useState(false);
   const [demoStep, setDemoStep] = useState(0);
   const [denyOpen, setDenyOpen] = useState(false);
+  /** The optional note to the agent. Every request starts without one, and a
+   * decline that fails keeps what was written for another try. */
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [note, setNote] = useState("");
+  /** How much of the screen the phone keyboard covers while the note is open. */
+  const [noteKeyboard, setNoteKeyboard] = useState<{ covered: number; room: number } | null>(null);
   const [showText, setShowText] = useState(false);
   const [showOrigin, setShowOrigin] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
@@ -152,6 +159,9 @@ export function BrowserPanel({
   const lastTapY = useRef<number | null>(null);
   const denyTrigger = useRef<HTMLButtonElement>(null);
   const denyDialog = useRef<HTMLDialogElement>(null);
+  const denyCancel = useRef<HTMLButtonElement>(null);
+  const noteInput = useRef<HTMLTextAreaElement>(null);
+  const noteTrigger = useRef<HTMLButtonElement>(null);
   const resumeTrigger = useRef<HTMLButtonElement>(null);
   const draftInput = useRef<HTMLInputElement>(null);
   const isDemo = !workspace.connection;
@@ -281,6 +291,8 @@ export function BrowserPanel({
     setShowMoreKeys(false);
     setShowMoreTools(false);
     setDenyOpen(false);
+    setNoteOpen(false);
+    setNote("");
     setShowOrigin(false);
     setShowText(false);
     setShowDetails(false);
@@ -352,11 +364,35 @@ export function BrowserPanel({
     const dialog = denyDialog.current;
     const trigger = denyTrigger.current;
     dialog?.showModal();
+    // Otherwise the first control has the focus, which is the note.
+    denyCancel.current?.focus();
     return () => {
       dialog?.close();
       if (trigger?.isConnected) trigger.focus({ preventScroll: true });
     };
   }, [denyOpen]);
+  useEffect(() => {
+    if (!finished && !expired) return;
+    setDenyOpen(false);
+    setNoteOpen(false);
+    setNote("");
+  }, [finished, expired]);
+  // The dialog sits at the bottom of the screen, where a phone keyboard would
+  // cover it and its buttons.
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport || !denyOpen || !noteOpen) { setNoteKeyboard(null); return; }
+    const update = () => {
+      const covered = Math.round(window.innerHeight - viewport.height - viewport.offsetTop);
+      setNoteKeyboard(covered > 120 ? { covered, room: Math.round(viewport.height) } : null);
+    };
+    update();
+    viewport.addEventListener("resize", update);
+    viewport.addEventListener("scroll", update);
+    return () => { viewport.removeEventListener("resize", update); viewport.removeEventListener("scroll", update); };
+  }, [denyOpen, noteOpen]);
+  const canLeaveNote = isDemo || !!workspace.info?.declineNotesAvailable;
+  const noteText = canLeaveNote && noteOpen ? note.trim() : "";
 
   const tapped = useCallback((point: { clientX: number; clientY: number }) => {
     const bounds = stage.current?.getBoundingClientRect();
@@ -1137,6 +1173,7 @@ export function BrowserPanel({
           role="alertdialog"
           aria-modal="true"
           aria-label="Decline this request"
+          style={noteKeyboard ? { marginBottom: noteKeyboard.covered, maxHeight: noteKeyboard.room } : undefined}
           onCancel={(event) => {
             event.preventDefault();
             setDenyOpen(false);
@@ -1150,9 +1187,52 @@ export function BrowserPanel({
               ? "Your agent will be told the request was denied. Only hand back if you want the agent to continue."
               : "Your agent will be told you declined. You can ask it to send another request later."}
           </p>
+          {!canLeaveNote ? null : noteOpen ? (
+            <div className="decline-note">
+              <label htmlFor="decline-note">Note for your agent</label>
+              <textarea
+                id="decline-note"
+                ref={noteInput}
+                rows={3}
+                maxLength={DECLINE_NOTE_LIMIT}
+                autoComplete="off"
+                placeholder="What should it do instead?"
+                aria-describedby="decline-note-hint"
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+              />
+              <small id="decline-note-hint">
+                {isDemo ? "Demo: no agent is sent this." : "Only your agent gets this."} Never put a password or code here.
+                {note.length >= DECLINE_NOTE_LIMIT - 100 ? ` ${DECLINE_NOTE_LIMIT - note.length} characters left.` : ""}
+              </small>
+              <button
+                type="button"
+                className="text-link"
+                onClick={() => {
+                  flushSync(() => { setNote(""); setNoteOpen(false); });
+                  noteTrigger.current?.focus();
+                }}
+              >
+                Remove note
+              </button>
+            </div>
+          ) : (
+            <button
+              ref={noteTrigger}
+              type="button"
+              className="text-link decline-note-add"
+              onClick={() => {
+                // Focused inside the tap, or a phone keeps its keyboard closed.
+                flushSync(() => setNoteOpen(true));
+                noteInput.current?.focus();
+              }}
+            >
+              <MessageSquarePlus size={17} aria-hidden="true" /> Add a note for your agent
+            </button>
+          )}
           <div>
             <button
-              autoFocus
+              ref={denyCancel}
               className="button button-light"
               onClick={() => setDenyOpen(false)}
             >
@@ -1163,10 +1243,12 @@ export function BrowserPanel({
               disabled={busy}
               onClick={() => {
                 setDenyOpen(false);
-                onAction(request.id, "deny");
+                onAction(request.id, "deny", noteText ? { note: noteText } : undefined);
               }}
             >
-              Yes, {active ? "end session" : "decline"}
+              {noteText
+                ? `${active ? "End session" : "Decline"} and send note`
+                : `Yes, ${active ? "end session" : "decline"}`}
             </button>
           </div>
         </dialog>

@@ -112,7 +112,7 @@ T3's own environment MCP URL is a different service. Do not point Keep Safe at i
 - `get_login_request`: inspect status using `request_id`.
 - `wait_for_login`: wait up to 120 seconds for a terminal status; wait again if it is still pending or active. It long polls the bridge, so a completed handoff is reported as soon as it happens. Against an older bridge it falls back to checking every 1.5 seconds.
 
-After a `completed` result, resume in the same browser context. A `denied` or `expired` result means stop. Keep Safe does not prove that a third-party login succeeded merely because the owner returned control; the agent must verify the destination site's authenticated state.
+After a `completed` result, resume in the same browser context. A `denied` or `expired` result means stop. A `denied` request may carry `declineNote`, text the owner wrote to say what to do instead: stop this sign-in, follow the note, and create a new request only if it asks for one. Most declines have none. Keep Safe does not prove that a third-party login succeeded merely because the owner returned control; the agent must verify the destination site's authenticated state.
 
 ## Existing agent browser
 
@@ -133,9 +133,10 @@ All API requests except `/api/health`, `/api/pair` and `/api/pair/status` requir
 - Pairing: the owner token calls `POST /api/pairing` for `{code, expiresAt}`. A phone calls `POST /api/pair` with `{code, name}` and receives `{device, token, info}` once. `POST /api/pair/status` with `{code}` returns `{state}` as `waiting`, `claimed` or `expired`. See [architecture](architecture.md#pairing).
 - Agent or owner token: `GET /api/status` returns `{phones, notifications, browserAvailable}` counts, and `busy` while a sign-in is open or an agent still has the browser of one.
 
-- Agent token: `POST /api/requests` with JSON matching `CreateRequestInput`; `GET /api/requests/:id` to check the result.
+- Agent token: `POST /api/requests` with JSON matching `CreateRequestInput`; `GET /api/requests/:id` to check the result. With the agent token only, a denied request includes `declineNote` when the owner left one.
 - Long polling: `GET /api/requests/:id?wait=<1–30>` holds the response until the request's `updatedAt` changes, it reaches `completed`/`denied`/`expired`, or the wait ends, then returns the same body as a plain `GET`. Pass `&since=<updatedAt>` from your previous response so a change between calls returns at once. An unchanged request returns after the wait with no change in its fields. Terminal requests return immediately. Held responses are also released when the bridge stops; at most 32 are held at once and further calls answer immediately. Invalid `wait`, or `since` without `wait`, returns 400. Allow at least `wait` + 15 seconds in your HTTP client timeout. Owner tokens can use it too.
 - Owner token: `GET /api/info`, `GET /api/requests`, `POST /api/requests/:id/approve`, `/deny`, or `/complete`.
+- Declining with a note: when `BridgeInfo.declineNotesAvailable` is true, send `{"type":"decline","requestId","declineId","note"}` on the owner WebSocket. `declineId` is 16 to 64 letters, digits, `-` or `_`, chosen by the phone; `note` is 1 to 500 characters. The reply is `{"type":"declined","requestId","declineId","ok","message"}`, and `ok: false` means nothing was declined. The request need not be watched. `POST /deny` takes no note: an HTTP body can be read where a tunnel ends TLS.
 - Owner history cleanup: `POST /api/history/clear` with JSON `{"confirm":true}`. Returns `{removed, protected, requests}` and broadcasts the latest list. A paired owner key can use this route; agent keys cannot. Only terminal records past their original expiry with no pending browser work can be removed. `BridgeInfo.historyRetentionHours` advertises support (currently 24).
 - Paired phone management: `GET /api/devices`, `POST /api/devices/:id/revoke`; bootstrap owner token only: `POST /api/devices` with a device name, which returns a new device key once. Keys expire 30 days after their last use.
 - Owner push subscription: `POST /api/push/subscribe`.
