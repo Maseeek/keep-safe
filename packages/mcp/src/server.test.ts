@@ -29,6 +29,30 @@ describe('MCP wire compatibility', () => {
     } finally { await client.close(); await server.close(); }
   });
 
+  it('does not send the agent back to a browser that closed when its request expired', async () => {
+    const base = { agent: 'Any MCP client', title: 'Sign in', url: 'https://example.com/login', origin: 'https://example.com', reason: '', status: 'completed' as const, createdAt: '', updatedAt: '' };
+    const answers = {
+      live: { ...base, id: 'live', expiresAt: new Date(Date.now() + 60_000).toISOString(), browser: { cdpUrl: 'http://127.0.0.1:9333', pageUrl: 'https://example.com/' } },
+      ended: { ...base, id: 'ended', expiresAt: new Date(Date.now() - 1000).toISOString() },
+    };
+    const find = async (id: string) => answers[id as keyof typeof answers];
+    const server = createMcpServer({ create: async () => answers.live, get: find, wait: find });
+    const client = new Client({ name: 'expired-handback-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      for (const name of ['get_login_request', 'wait_for_login']) {
+        const live = (await client.callTool({ name, arguments: { request_id: 'live' } })).structuredContent as { instruction: string };
+        expect(live.instruction).toContain('Resume in the SAME authenticated browser context');
+        const ended = (await client.callTool({ name, arguments: { request_id: 'ended' } })).structuredContent as { instruction: string };
+        expect(ended.instruction).not.toContain('Resume in the SAME');
+        expect(ended.instruction).toContain('has closed');
+        expect(ended.instruction).toContain('send a new login request');
+      }
+    } finally { await client.close(); await server.close(); }
+  });
+
   it('points the agent at the owner\'s note when there is one, and only tells it to stop otherwise', async () => {
     const declined = { agent: 'Any MCP client', title: 'Sign in', url: 'https://example.com/login', origin: 'https://example.com', reason: '', status: 'denied' as const, createdAt: '', updatedAt: '', expiresAt: '' };
     const note = 'Use the staging site instead: staging.example.com';
