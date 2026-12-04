@@ -504,6 +504,55 @@ describe('live browser lifecycle', () => {
     const reconnected = await socket(bridge.url); await reconnected.auth();
     expect((await bridge.request('/api/info')).status).toBe(200);
   });
+
+  it('lets the owner connect while strangers hold sockets open without a key', async () => {
+    const bridge = await start();
+    // Anyone who has the public address can open these. Ten used to fill every place.
+    const strangers = await Promise.all(Array.from({ length: 40 }, () => socket(bridge.url)));
+    const owner = await socket(bridge.url);
+    await owner.auth();
+    // Signed-in places are still limited to ten.
+    const phones = [owner];
+    for (let index = 1; index < 10; index++) { const phone = await socket(bridge.url); await phone.auth(); phones.push(phone); }
+    const eleventh = await socket(bridge.url).catch(() => undefined);
+    if (eleventh) {
+      const closed = new Promise<number>(resolve => eleventh.ws.once('close', code => resolve(code)));
+      eleventh.send({ type: 'auth', token: ownerToken });
+      expect(await closed).not.toBe(4001);
+    }
+    for (const item of [...strangers, ...phones]) item.ws.terminate();
+  });
+
+  it('closes a socket that is slow to authenticate without saying its key was refused', async () => {
+    const bridge = await start({ authTimeoutMs: 100 });
+    const phone = await socket(bridge.url);
+    const closed = new Promise<{ code: number; reason: string }>(resolve => phone.ws.once('close', (code, reason) => resolve({ code, reason: String(reason) })));
+    // 4001 tells a phone its key is gone, and the phone forgets it.
+    expect(await closed).toEqual({ code: 4002, reason: 'Authentication timeout' });
+  });
+
+  it('tells the owner why a browser did not open when five are open already', async () => {
+    const bridge = await start();
+    const phone = await socket(bridge.url);
+    await phone.auth();
+    let watched = '';
+    for (let index = 0; index < 5; index++) {
+      const item = await bridge.create();
+      watched = item.id;
+      await bridge.request(`/api/requests/${item.id}/approve`, ownerToken, 'POST');
+      phone.send({ type: 'watch', requestId: item.id });
+      await phone.next('frame');
+    }
+    // Another phone already in control is said too.
+    const other = await socket(bridge.url);
+    await other.auth();
+    other.send({ type: 'watch', requestId: watched });
+    expect((await other.next('error')).message).toBe('This browser is being controlled on another device.');
+    const sixth = await bridge.create();
+    await bridge.request(`/api/requests/${sixth.id}/approve`, ownerToken, 'POST');
+    phone.send({ type: 'watch', requestId: sixth.id });
+    expect((await phone.next('error')).message).toBe('Five browser sessions are already open. Complete or expire an existing session first.');
+  });
 });
 
 it('serves the frontend with a CSP and refuses symlinks outside its directory', async () => {

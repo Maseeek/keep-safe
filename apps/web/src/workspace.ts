@@ -1045,7 +1045,10 @@ export function useWorkspace(onError: (message: string) => void) {
           setError("End-to-end encryption verification failed. Pair again from your computer if its keys changed.");
           return;
         }
-        if (event.code === 4001 || event.code === 4401) {
+        // Only a key the computer refused ends the pairing. A bridge before 0.14.1
+        // closed a socket that was slow to authenticate, such as on a weak
+        // signal, the same way: that phone keeps its key and tries again.
+        if ((event.code === 4001 && event.reason !== "Authentication timeout") || event.code === 4401) {
           invalidatePairing(
             connection,
             connection.device

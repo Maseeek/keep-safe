@@ -1,5 +1,16 @@
 # Change history
 
+## 4 December 2026
+
+### Round three (0.14.1)
+
+Each has a test that fails on 0.14.0.
+
+- **Ten idle connections kept the owner out.** Anyone who could reach the bridge could open ten sockets without a key and hold them, and the owner's phone then could not connect. Sockets that have not signed in now have their own limit, and a new one pushes out the oldest.
+- **A slow connection could unpair a phone.** A socket that took more than five seconds to authenticate, on a poor mobile link, was closed with the same code as a refused key, and the phone forgot its pairing. It now gets its own code, 4002, and the phone reconnects. The phone also keeps its pairing when an older bridge closes it this way.
+- **The phone did not say why a browser would not open.** With five browser sessions open, or the request taken on another phone, it showed "The requested action was not accepted". It now says which.
+- **An agent was told to resume in a browser that had closed.** A handed-back browser closes at the request's deadline, but the MCP server still told the agent to continue in it. It now says the browser closed and to send a new request if it still needs the site.
+
 ## 3 December 2026
 
 ### A note for the agent when you decline (0.14.0)

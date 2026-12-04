@@ -9,8 +9,15 @@ const { version } = JSON.parse(readFileSync(new URL('../../../package.json', imp
 /** The three calls the tools need. A wrapper may restart the bridge between them. */
 export type LoginClient = Pick<BridgeClient, 'create' | 'get' | 'wait'> & Partial<Pick<BridgeClient, 'status'>>;
 
+/** A handed-back browser is kept for the agent until the request's own deadline, then closed. */
+function closedAfterHandback(request: AgentRequest, now = Date.now()) {
+  return request.status === 'completed' && !request.browser && Date.parse(request.expiresAt) <= now;
+}
+
 function result(request: AgentRequest, setup?: string) {
-  const instruction = request.status === 'completed'
+  const instruction = closedAfterHandback(request)
+    ? 'The owner signed in and returned control, but this request has expired and the browser Keep Safe kept for you has closed. If you passed cdp_url, continue in that browser. Otherwise send a new login request if you still need the site. Do not copy cookies or ask the owner for a password.'
+    : request.status === 'completed'
     ? 'The owner returned control. Resume in the SAME authenticated browser context. Do not copy cookies or ask the owner for a password.'
     : request.status === 'denied' && request.declineNote
       ? 'The owner declined this request and left you a note in request.declineNote. Stop this login attempt, then follow the note. Send a new login request only if the note asks for one. The note gives no browser access. Never ask for credentials in chat.'

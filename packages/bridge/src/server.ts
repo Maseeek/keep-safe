@@ -45,6 +45,8 @@ export interface BridgeOptions {
   now?: () => number;
   expiryIntervalMs?: number;
   inputDrainTimeoutMs?: number;
+  /** How long a new socket has to authenticate. */
+  authTimeoutMs?: number;
   /** Extra private-network addresses to listen on, such as a Tailscale IP. Loopback is always included. */
   listenHosts?: string[];
   /** Further exact origins allowed to call the bridge, such as its own tailnet address. */
@@ -135,6 +137,14 @@ const ackWaitMs = 1000;
 const settleMs = 300;
 /** Pointer moves arrive up to sixty times a second, beside keys and taps. */
 const messagesPerSecond = 240;
+/** Phones and owner pages that have authenticated, and sockets that have not
+ * yet. Anyone who can reach the bridge can open the second kind, so they are
+ * counted apart and can never take a place the first kind needs. */
+const authenticatedSockets = 10;
+const pendingSockets = 32;
+/** A socket closed with this has not been refused: it was slow to authenticate
+ * and can try again. 4001 means the key itself was not accepted. */
+const authTimeoutCode = 4002;
 const sleep = (milliseconds: number) => new Promise<void>(resolve => { setTimeout(resolve, milliseconds); });
 const pairingCodeLifetimeMs = 10 * 60 * 1000;
 const pairingAlphabet = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
@@ -177,6 +187,9 @@ function fieldNames(value: unknown): string[] | undefined {
   return names.length ? [...new Set(names)] : undefined;
 }
 class HttpError extends Error { constructor(readonly status: number, message: string) { super(message); } }
+/** Why the owner's phone could not do something, written for the owner. Other
+ * errors are answered with a general message: they can name internals. */
+class OwnerNotice extends Error {}
 async function jsonBody(request: IncomingMessage) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw new HttpError(415, 'Use application/json.');
   let length = 0;
@@ -672,7 +685,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Opens a request's browser, with the website's saved session if there is one and nothing else has it open. */
   async function openFor(entry: Entry, viewport?: ViewportRequest) {
     if (!entry.opening) {
-      if ([...entries.values()].filter(item => item.browser || item.opening).length >= 5) throw new Error('Five browser sessions are already open. Complete or expire an existing session first.');
+      if ([...entries.values()].filter(item => item.browser || item.opening).length >= 5) throw new OwnerNotice('Five browser sessions are already open. Complete or expire an existing session first.');
       const saved = entry.cdpUrl ? undefined : profiles.getByOrigin(entry.request.origin);
       entry.profileDir = saved && !profileInUse(saved.dir, entry) ? saved.dir : undefined;
       if (saved && entry.profileDir) {
@@ -689,8 +702,8 @@ export async function createBridge(options: BridgeOptions) {
     if (typeof id !== 'string') throw new Error('Choose a valid request.');
     const viewport = viewportOf(requestedViewport);
     const entry = checkEntry(id);
-    if (entry.finalizing || entry.draining || entry.inputBarrier || !['approved', 'active'].includes(entry.request.status) || now() >= Date.parse(entry.request.expiresAt)) throw new Error('Approve an unexpired request and wait for any previous browser action to finish before opening its browser.');
-    if (entry.controller && entry.controller !== client) throw new Error('This browser is being controlled on another device.');
+    if (entry.finalizing || entry.draining || entry.inputBarrier || !['approved', 'active'].includes(entry.request.status) || now() >= Date.parse(entry.request.expiresAt)) throw new OwnerNotice('Approve an unexpired request and wait for any previous browser action to finish before opening its browser.');
+    if (entry.controller && entry.controller !== client) throw new OwnerNotice('This browser is being controlled on another device.');
     unwatch(client);
     client.watching = id;
     client.binary = stream === true;
@@ -730,7 +743,11 @@ export async function createBridge(options: BridgeOptions) {
       }
       await frame(entry, client);
       if (active(entry, client)) client.frames = startFrames(entry, client);
-    } catch { unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined; throw new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.'); }
+    } catch (error) {
+      unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined;
+      // Five open sessions is not a missing browser: the owner is told which it is.
+      throw error instanceof OwnerNotice ? error : new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.');
+    }
   }
   /** Ends a request the owner will not sign in to. The agent learns of it, and
    * gets the note, once the browser has closed. */
@@ -776,6 +793,8 @@ export async function createBridge(options: BridgeOptions) {
       const master = equalToken(message.token, options.ownerToken);
       const device = !master && !equalToken(message.token, options.agentToken) ? devices.authenticate(message.token) : undefined;
       if (!master && !device) { client.ws.close(4001, 'Authentication required'); return; }
+      // Counted when it authenticates, so sockets that waited together cannot pass the limit.
+      if ([...clients].filter(other => other.authenticated).length >= authenticatedSockets) { client.ws.close(1013, 'Too many connections'); return; }
       const pinnedKey = device?.e2eePublicKey;
       const requestedE2ee = message.e2ee;
       if (pinnedKey || requestedE2ee !== undefined) {
@@ -1551,7 +1570,11 @@ export async function createBridge(options: BridgeOptions) {
     const url = requestAddress(request);
     if (!url) { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n', () => socket.destroy()); return; }
     if (url.pathname !== '/ws' || url.search || (request.headers.origin && !allowedOrigin(request.headers.origin))) { socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); socket.destroy(); return; }
-    if (clients.size >= 10) { socket.destroy(); return; }
+    const waiting = [...clients].filter(client => !client.authenticated);
+    if (clients.size - waiting.length >= authenticatedSockets) { socket.destroy(); return; }
+    // Sockets that never authenticate must not keep the owner out. The oldest
+    // one waiting gives way: a phone authenticates as soon as it is connected.
+    if (waiting.length >= pendingSockets) { clients.delete(waiting[0]); clearTimeout(waiting[0].timer); waiting[0].ws.terminate(); }
     sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws));
   };
   server.on('upgrade', upgrade);
@@ -1559,7 +1582,7 @@ export async function createBridge(options: BridgeOptions) {
   sockets.on('connection', ws => {
     const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0 };
     clients.add(client);
-    client.timer = setTimeout(() => ws.close(4001, 'Authentication timeout'), 5000);
+    client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });
     const dispatch = (message: Record<string, unknown> | undefined) => {
       // Taken at once, never queued behind a slow browser action: the stream
@@ -1577,7 +1600,7 @@ export async function createBridge(options: BridgeOptions) {
       if (!moving && client.lastWasMove) client.keptMoves.add(client.moves);
       client.lastWasMove = moving;
       const move = moving ? ++client.moves : undefined;
-      client.operations = client.operations.then(() => handleMessage(client, message, move)).catch(() => send(client, { type: 'error', message: 'The requested action was not accepted. Check that the session is still active.' }));
+      client.operations = client.operations.then(() => handleMessage(client, message, move)).catch(error => send(client, { type: 'error', message: error instanceof OwnerNotice ? error.message : 'The requested action was not accepted. Check that the session is still active.' }));
     };
     ws.on('message', raw => {
       // Limit at receipt, before queuing slow browser operations, to bound queued input memory.
