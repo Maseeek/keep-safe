@@ -30,6 +30,7 @@ import {
 import type { LoginRequest } from "../../../packages/shared/src/protocol";
 import { AgentMark, BrowserPanel, domain, timeLeft } from "./BrowserPanel";
 import { useWorkspace, validateConnection, type Connection, type RequestActionOptions, type Workspace } from "./workspace";
+import { onPhoneClock } from "./clock";
 import { notificationMessage, readNotificationEntry, verifyNotificationIntent, withoutNotificationEntry, type NotificationIntent } from "./notification-intent";
 import { DeviceManager } from "./DeviceManager";
 import { Connectors } from "./Connectors";
@@ -464,9 +465,9 @@ export function App() {
     void verifyNotificationIntent(pending.intent, pending.source, async () => {
       const [info, result] = await Promise.all([
         workspace.api<NonNullable<Workspace["info"]>>("/api/info"),
-        workspace.api<LoginRequest[] | { requests: LoginRequest[] }>("/api/requests"),
+        workspace.api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>("/api/requests"),
       ]);
-      return { info, requests: Array.isArray(result) ? result : result.requests };
+      return { info, requests: Array.isArray(result) ? result : onPhoneClock(result.requests, result.now) };
     }, source => !cancelled && notificationRoute.current.connection === source && pendingNotificationRef.current === pending)
       .then(result => {
         if (cancelled || pendingNotificationRef.current !== pending) return;

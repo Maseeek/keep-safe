@@ -147,6 +147,8 @@ Each touch message carries `t`, the event's time on the phone. The bridge maps i
 
 The phone sends at most one move per screen refresh. The bridge numbers moves as they arrive and drops one that waited behind a slow page once a newer position exists, except the last move before a press or release, because a release happens where the finger was. The socket limit is 240 messages a second.
 
+Each request list the bridge sends, over the socket or from `GET /api/requests`, carries the computer's time as `now`. The phone moves each deadline onto its own clock when the two differ by two seconds or more, so a computer whose clock is off still gets the deadline it set. A bridge before 0.14.2 sends no time, and the phone keeps its deadlines as they are.
+
 Ten authenticated sockets can be open at once. Sockets that have not authenticated yet are counted apart, up to 32; a new one replaces the oldest, so idle connections from strangers never keep the owner out. A socket has five seconds to authenticate and is then closed with code 4002. Code 4001 means only that the key was refused, and only that makes a phone forget its pairing.
 
 A release the phone saw as a tap (little movement, under 600 ms) carries `tap: true`. Only then does the bridge read the focused element's type for the keyboard, and only a tap confirms a field after a failed focus. Scrolling and dragging never do.
