@@ -1,5 +1,14 @@
 # Change history
 
+## 5 December 2026
+
+### Native-density live view with WebP stills and adaptive streaming (0.15.0)
+
+- **Native phone resolution up to 3×:** The live view now renders and streams up to 3× pixel density (`devicePixelRatio` in 1/8 steps, preserving 2.625×/2.75×/3× phones) instead of capping at 2× and downscaling tall screens above 2400 px. Opening in **Sign-in form** first also reports the phone's real density immediately so switching to **Live browser** starts crisp from the first frame.
+- **Sharp WebP stills on settle:** Once a page loads, navigates, takes input, or stops scrolling (180 ms stillness), the bridge replaces the moving frame with a full-resolution WebP still (`q=86`, falling back to `q=88` JPEG for older clients or `ffmpeg` builds without `libwebp`). Initial loads and taps now sharpen instead of staying on the moving-frame JPEG.
+- **Faster, link-adaptive streaming:** Ack-paced streams now pipeline frames up to 60 fps (`16 ms` interval, elapsed-compensated) with zero-copy E2EE/binary framing. On slower mobile links, moving frames automatically step down to a compact JPEG tier during active scrolling and restore full native WebP resolution as soon as motion stops.
+- **Sharper desktop sign-in:** Hidden `Xvfb` sign-in sessions support up to 3× density (visible `Xephyr` stays capped at 2×), stream moving frames up to 1200 px wide at `-q:v 6` without base64 round-trips, and capture full-resolution WebP stills once settled.
+
 ## 4 December 2026
 
 ### Round four (0.14.2)

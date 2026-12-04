@@ -87,7 +87,7 @@ export function GestureSurface({ frame, screen, enabled, controlIdentity, alt, s
     const width = element.offsetWidth; const height = element.offsetHeight;
     view.current = { zoom: next, x: Math.min(0, Math.max(width - width * next, x)), y: Math.min(0, Math.max(height - height * next, y)) };
     const { zoom: scale, x: left, y: top } = view.current;
-    element.style.transform = scale === 1 ? "" : `translate(${left}px, ${top}px) scale(${scale})`;
+    element.style.transform = scale === 1 ? "" : `translate3d(${left}px, ${top}px, 0) scale(${scale})`;
     setZoomed(scale > 1.01);
   }, []);
 

@@ -144,6 +144,7 @@ export function BrowserPanel({
   const passwordsTrigger = useRef<HTMLButtonElement>(null);
   const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
   const measuredPanel = useRef<{ width: number; height: number } | null>(null);
+  const measuredRequest = useRef<string | null>(null);
   const [typing, setTyping] = useState(false);
   const [toolTyping, setToolTyping] = useState(false);
   const toolBlurTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -211,8 +212,26 @@ export function BrowserPanel({
   // Measure the space the website gets, before the browser is opened, so it
   // is laid out for this screen rather than letterboxed into it.
   useLayoutEffect(() => {
+    if (measuredRequest.current !== request.id) {
+      measuredRequest.current = request.id;
+      measuredPanel.current = null;
+    }
     const element = stage.current;
-    if (!live || !element) { if (!live) { setStageSize(null); measuredPanel.current = null; } setStageBox(null); return; }
+    const density = Math.min(3, Math.max(1, window.devicePixelRatio || 1));
+    const touch = window.matchMedia("(pointer: coarse)").matches;
+    if (!live || !element) {
+      if (!live) { setStageSize(null); measuredPanel.current = null; }
+      else if (!measuredPanel.current && !liveFrame) {
+        // Even while the guided form or pause screen hides the stage, report the
+        // phone's real density so the browser opens at native 2x/3x from frame one.
+        const host = panel.current;
+        const estWidth = Math.max(320, Math.floor(host?.clientWidth || window.innerWidth || 390));
+        const estHeight = Math.max(320, Math.floor((host?.clientHeight || window.innerHeight || 720) - 170));
+        workspace.setViewport({ width: estWidth, height: estHeight, scale: density, touch });
+      }
+      setStageBox(null);
+      return;
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const measure = (immediate: boolean) => {
       const width = Math.floor(element.clientWidth); const height = Math.floor(element.clientHeight);
@@ -227,7 +246,7 @@ export function BrowserPanel({
         if (measuredPanel.current && measuredPanel.current.width === outer.width && measuredPanel.current.height === outer.height) return;
         measuredPanel.current = outer;
         setStageSize(previous => previous && previous.width === width && previous.height === height ? previous : { width, height });
-        workspace.setViewport({ width, height, scale: Math.min(2, Math.max(1, window.devicePixelRatio || 1)), touch: window.matchMedia("(pointer: coarse)").matches });
+        workspace.setViewport({ width, height, scale: Math.min(3, Math.max(1, window.devicePixelRatio || 1)), touch });
       };
       clearTimeout(timer);
       if (immediate) apply();
@@ -240,7 +259,7 @@ export function BrowserPanel({
     const observer = new ResizeObserver(() => measure(false));
     observer.observe(element);
     return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [live, workspace.setViewport, workspace.browserPaused, workspace.navigationBusy, fullScreen, showingForm]);
+  }, [live, request.id, workspace.setViewport, workspace.browserPaused, workspace.navigationBusy, fullScreen, showingForm]);
   useEffect(() => {
     workspace.watch(active && !isDemo && !expired ? request.id : null);
     return () => workspace.watch(null);
@@ -299,7 +318,6 @@ export function BrowserPanel({
     setShowCredentials(false);
     setLiveSites([]);
     setKeepSignedInHours(0);
-    measuredPanel.current = null;
     setToolTyping(false);
     clearTimeout(toolBlurTimer.current);
     setSelecting(false);

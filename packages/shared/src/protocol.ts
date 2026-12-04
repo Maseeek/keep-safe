@@ -49,6 +49,8 @@ export interface BridgeInfo {
   /** The bridge paces a stream by the phone's `frame-ack` messages, so a slow
    * link or a busy phone holds frames back instead of queuing them in a tunnel. */
   frameAcks?: boolean;
+  /** Settled still frames can be sent as WebP when the phone asks with `watch.webp`. */
+  webpAvailable?: boolean;
   /** The owner can see and switch between the windows a sign-in opened. */
   tabsAvailable?: boolean;
   /** The owner can copy text they selected on the page to their own device. */
@@ -220,12 +222,14 @@ export interface FrameHeader {
   addressInView?: boolean;
   /** Present when the phone asked for acknowledgements. Count up per stream. */
   seq?: number;
+  /** Image format when not JPEG. Omitted for JPEG so older phones and frames stay minimal. */
+  mime?: 'image/jpeg' | 'image/webp';
 }
 
 export type ClientMessage =
   | { type: 'auth'; token: string; e2ee?: { version: 1; publicKey: string; ephemeralPublicKey: string; nonce: string } }
   | { type: 'enc'; v: 1; seq: number; ct: string }
-  | { type: 'watch'; requestId: string; viewport?: ViewportRequest; stream?: boolean; acks?: boolean }
+  | { type: 'watch'; requestId: string; viewport?: ViewportRequest; stream?: boolean; acks?: boolean; webp?: boolean }
   /** Every frame up to and including `seq` is on screen or was skipped for a newer one. */
   | { type: 'frame-ack'; seq: number }
   | TouchMessage
@@ -233,7 +237,7 @@ export type ClientMessage =
   | { type: 'tab'; tabId: string }
   | { type: 'close-tab'; tabId: string }
   | { type: 'copy-selection'; copyId: string }
-  | { type: 'resize'; width: number; height: number }
+  | { type: 'resize'; width: number; height: number; scale?: number }
   | { type: 'unwatch' }
   | { type: 'inspect-controls'; inspectionId: string; includeFrames?: boolean }
   | { type: 'inspect-form' }

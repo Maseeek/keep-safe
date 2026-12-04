@@ -32,7 +32,7 @@ As in a phone browser, a tap while the page is still coasting from a flick only 
 
 On a computer, the mouse hovers, clicks, drags and selects text, and the wheel or trackpad scrolls. A double click selects a word.
 
-A bridge older than 0.4.0 takes taps and swipe scrolling only, without momentum or dragging. Update it with `keep-safe up`.
+A bridge older than 0.4.0 takes taps and swipe scrolling only, without momentum or dragging. Native 3× resolution and WebP still sharpening need Keep Safe 0.15.0 or newer on the computer. Update it with `keep-safe up`.
 
 Managed browsers also have **Back**, **Forward** and **Reload** above the page. Reload never resends a form. Navigation clears unsent text and waits for a fresh image.
 

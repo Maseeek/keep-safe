@@ -127,9 +127,10 @@ export interface DesktopHandoff {
 export async function openDesktopSession(input: {
   url: string; viewport?: ViewportRequest; executable: string; proxyUrl: string; tools: DesktopTools; handoff: DesktopHandoff; profileDir?: string; unattended?: boolean;
 }): Promise<BrowserSession> {
-  // The phone's density, at most 2: the image stays sharp and a visible
-  // Xephyr window stays a reasonable size.
-  const scale = Math.min(2, Math.max(1, input.viewport?.scale ?? 1));
+  // Hidden Xvfb supports native phone density up to 3x; a visible Xephyr
+  // window stays capped at 2x so it fits on a standard desktop display.
+  const maxScale = input.tools.server.kind === 'xvfb' ? 3 : 2;
+  const scale = Math.min(maxScale, Math.max(1, input.viewport?.scale ?? 1));
   const width = Math.max(minimumWidth, input.viewport?.width ?? 390);
   const height = input.viewport?.height ?? 720;
   const pixels = { width: Math.round(width * scale), height: Math.round(height * scale) };
@@ -147,6 +148,7 @@ export async function openDesktopSession(input: {
   let closing: Promise<void> | undefined;
   let latest: Buffer | undefined;
   let latestAt = 0;
+  let webpStillOk = true;
   const watchers = new Set<(image: Buffer) => void>();
   const stopSignIn = async () => {
     capture?.kill('SIGKILL'); capture = undefined;
@@ -179,12 +181,12 @@ export async function openDesktopSession(input: {
     chrome = await launchSignInChrome({ executable: input.executable, proxyUrl: input.proxyUrl, scale, width, height, profile, env: screen.env, url: input.url, restore, accessibilityBus: focus?.address });
     x11 = await connectX11(screen.number, screen.cookie);
     capture = spawn(input.tools.ffmpeg, [
-      // Adaptive moving-frame stream (~750px max width, q=8 -> ~40-65 KB/frame)
-      // keeps 30 fps bursts well within mobile/tunnel bandwidth; `still()` sends
-      // a full-resolution sharp image once motion settles.
+      // Native phone-width resolution up to 1200px wide (q=6) keeps moving frames
+      // crisp without wasting bandwidth past 3x phone width; `still()` delivers a
+      // full-resolution WebP (or q=3 JPEG) once motion settles.
       '-loglevel', 'error', '-nostdin', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30', '-video_size', `${pixels.width}x${pixels.height}`, '-i', screen.env.DISPLAY!,
-      '-vf', "scale='min(750,iw)':-2",
-      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '8', '-',
+      '-vf', "scale='min(1200,iw)':-2",
+      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '6', '-',
     ], { stdio: ['ignore', 'pipe', 'ignore'], env: screen.env });
     jpegFrames(capture.stdout!, image => {
       // The screen did not change: nothing new to send.
@@ -202,7 +204,15 @@ export async function openDesktopSession(input: {
     else { await watchFocus(); await startSignIn(false); }
   } catch (error) { await close(); throw error; }
 
-  const frameOf = (image: Buffer): BrowserFrame => ({ data: image.toString('base64'), width, height, url: input.url, addressInView: true, navigationAvailable: true });
+  const frameOf = (image: Buffer, mime?: 'image/jpeg' | 'image/webp'): BrowserFrame => {
+    let encoded: string | undefined;
+    return {
+      get data() { return encoded ??= image.toString('base64'); },
+      bytes: image,
+      ...(mime && mime !== 'image/jpeg' ? { mime } : {}),
+      width, height, url: input.url, addressInView: true, navigationAvailable: true,
+    };
+  };
   const nextImage = (timeoutMs: number) => new Promise<Buffer>((resolve, reject) => {
     const timer = setTimeout(() => { watchers.delete(take); if (latest) resolve(latest); else reject(new Error('The browser did not produce an image.')); }, timeoutMs);
     const take = (image: Buffer) => { clearTimeout(timer); watchers.delete(take); resolve(image); };
@@ -343,28 +353,42 @@ export async function openDesktopSession(input: {
       const image = latest && Date.now() - latestAt < 5000 ? latest : await nextImage(5000);
       return frameOf(image);
     },
-    async still() {
-      if (managed?.still) return managed.still();
+    async still(options) {
+      if (managed) return managed.still?.(options);
       if (closing || !display) return undefined;
-      // Single crisp full-resolution capture after motion settles.
-      const image = await new Promise<Buffer | undefined>(resolve => {
+      const captureStill = (webp: boolean) => new Promise<Buffer | undefined>(resolve => {
         const chunks: Buffer[] = [];
+        const encodeArgs = webp
+          ? ['-c:v', 'libwebp', '-quality', '86', '-compression_level', '1']
+          : ['-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '3'];
         const shot = spawn(input.tools.ffmpeg, [
           '-loglevel', 'error', '-nostdin', '-f', 'x11grab', '-draw_mouse', '0',
           '-video_size', `${pixels.width}x${pixels.height}`, '-i', display!.env.DISPLAY!,
-          '-frames:v', '1', '-f', 'image2pipe', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '3', '-',
+          '-frames:v', '1', '-f', 'image2pipe', ...encodeArgs, '-',
         ], { stdio: ['ignore', 'pipe', 'ignore'], env: display!.env });
-        const timer = setTimeout(() => { shot.kill('SIGKILL'); resolve(undefined); }, 1500);
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; shot.kill('SIGKILL'); resolve(undefined); }, 1500);
         timer.unref();
         shot.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
         shot.once('error', () => { clearTimeout(timer); resolve(undefined); });
         shot.once('close', code => {
           clearTimeout(timer);
+          if (webp && !timedOut && code !== null && code !== 0 && !closing && !managed) webpStillOk = false;
           const buf = code === 0 ? Buffer.concat(chunks) : undefined;
-          resolve(buf && buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8 ? buf : undefined);
+          const valid = !!buf && (webp
+            ? buf.length > 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+            : buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8);
+          resolve(valid ? buf : undefined);
         });
       });
-      return image ? frameOf(image) : undefined;
+      // Single crisp full-resolution WebP (falling back to q=3 JPEG if ffmpeg lacks libwebp).
+      if (options?.webp && webpStillOk) {
+        const webp = await captureStill(true);
+        if (webp) return frameOf(webp, 'image/webp');
+        if (closing || managed || !display) return undefined;
+      }
+      const jpeg = await captureStill(false);
+      return jpeg ? frameOf(jpeg, 'image/jpeg') : undefined;
     },
     async stream(listener) {
       if (managed?.stream) return managed.stream(listener);
