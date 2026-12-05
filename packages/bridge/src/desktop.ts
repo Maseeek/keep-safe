@@ -539,6 +539,8 @@ export async function openDesktopSession(input: {
       if (!watch) return () => {};
       let stopped = false; let checking = false; let again = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      /** A page that moved on by itself is read again for a while, as one just opened is. */
+      let settleUntil = 0;
       const check = async () => {
         if (checking) { again = true; return; }
         checking = true;
@@ -554,8 +556,10 @@ export async function openDesktopSession(input: {
             listener(state);
             // A field that took focus before Chrome's accessibility was ready
             // sends no event, so a page still loading is asked again.
-            // Its buttons and boxes can appear later than its address.
-            if (!formSubmitted && Date.now() < loadingUntil + 1000 && (!target?.origin || !state.providers)) { timer = setTimeout(() => { void check(); }, target?.origin ? 1000 : 400); timer.unref(); }
+            // Its buttons and boxes can appear later than its address, and
+            // one sign-in button later than another: X draws Apple's itself
+            // but Google's in a frame that loads seconds after.
+            if (!formSubmitted && Date.now() < Math.max(loadingUntil + 1000, settleUntil)) { timer = setTimeout(() => { void check(); }, target?.origin ? 1000 : 400); timer.unref(); }
           } while (again);
         } catch { /* The browser closed. */ } finally { checking = false; }
       };
@@ -577,7 +581,7 @@ export async function openDesktopSession(input: {
         looking = true;
         void watch.target().then(target => {
           const now = target?.url ?? '';
-          if (seen !== undefined && now !== seen) void check();
+          if (seen !== undefined && now !== seen) { settleUntil = Date.now() + 8000; void check(); }
           seen = now;
         }, () => {}).finally(() => { looking = false; });
       }, 1200);
