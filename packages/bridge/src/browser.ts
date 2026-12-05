@@ -5,6 +5,7 @@ import { chromium, type Browser, type BrowserContext, type CDPSession, type Page
 import { createOutboundProxy, validateTargetUrl, resolveDestination } from './network';
 import { createPageControls } from './page-controls';
 import { createLoginFormController } from './login-form';
+import { connectDirectCdp } from './cdp';
 import { visibleText } from '../../shared/src/sign-in-pages';
 import { chooseBrowser, launchChrome, type ChromeProcess } from './chrome';
 import { findDesktopTools, openDesktopSession } from './desktop';
@@ -79,7 +80,161 @@ export interface BrowserSession {
   close(): Promise<void>;
 }
 export interface FocusState { editable: boolean; kind?: EditableKind }
-export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest; profileDir?: string; /** Nobody signs in: a saved session is checked and goes straight to the agent. */ unattended?: boolean }) => Promise<BrowserSession>;
+export interface WarmStandbyBrowser {
+  proxy: Awaited<ReturnType<typeof createOutboundProxy>>;
+  started: Browser;
+  opened: BrowserContext;
+  first: Page;
+  session: CDPSession;
+  fastSession?: CDPSession;
+  port: number;
+  scale: number;
+  touch: boolean;
+  width: number;
+  height: number;
+}
+
+export interface WarmBrowserPool {
+  prime(viewport?: ViewportRequest): void;
+  claim(viewport?: ViewportRequest): Promise<WarmStandbyBrowser | undefined>;
+  close(): Promise<void>;
+}
+
+/** Maintains at most one pre-launched, strictly blank (`about:blank`) isolated
+ * Chromium process with its own private outbound proxy and verified loopback
+ * debugging port. Never navigates before explicit owner approval and never
+ * reuses a browser across requests. */
+export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool {
+  let closed = false;
+  let standby: { scale: number; touch: boolean; ready: Promise<WarmStandbyBrowser | undefined> } | undefined;
+
+  const dispose = async (item: WarmStandbyBrowser | undefined) => {
+    if (!item) return;
+    await item.fastSession?.detach().catch(() => {});
+    await item.session.detach().catch(() => {});
+    await item.opened.close().catch(() => {});
+    await item.started.close().catch(() => {});
+    await item.proxy.close().catch(() => {});
+  };
+
+  const launchBlank = async (width: number, height: number, scale: number, touch: boolean): Promise<WarmStandbyBrowser | undefined> => {
+    if (closed) return undefined;
+    const choice = await chooseBrowser().catch(() => ({ kind: 'bundled' as const }));
+    if (closed || choice.kind === 'chrome') return undefined;
+    const proxy = await createOutboundProxy(allowLocalUrls);
+    if (closed) { await proxy.close().catch(() => {}); return undefined; }
+    const guard = async (route: Route) => {
+      try { const target = new URL(validateTargetUrl(route.request().url(), allowLocalUrls)); await resolveDestination(target.hostname, allowLocalUrls); await route.continue(); } catch { await route.abort('blockedbyclient'); }
+    };
+    try {
+      for (let attempt = 0; attempt < 2 && !closed; attempt++) {
+        const port = await freePort();
+        const args = [`--force-device-scale-factor=${scale}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+        const started = await chromium.launch({
+          headless: true,
+          proxy: { server: proxy.url },
+          handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+          ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
+          args,
+        });
+        if (closed) { await started.close().catch(() => {}); await proxy.close().catch(() => {}); return undefined; }
+        try {
+          const opened = await started.newContext({
+            viewport: { width, height },
+            deviceScaleFactor: scale,
+            hasTouch: touch,
+            acceptDownloads: false,
+            serviceWorkers: 'block',
+          });
+          await opened.route('**/*', guard);
+          const first = await opened.newPage();
+          const probe = await opened.newCDPSession(first);
+          const { targetInfo } = await probe.send('Target.getTargetInfo');
+          let listed: unknown;
+          for (let tries = 0; tries < 50 && listed === undefined && !closed; tries++) {
+            try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
+            catch { await new Promise<void>(resolve => { setTimeout(resolve, 10); }); }
+          }
+          const matched = Array.isArray(listed) ? listed.find(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId) as { id?: string; webSocketDebuggerUrl?: string } | undefined : undefined;
+          if (closed || !matched) {
+            await probe.detach().catch(() => {});
+            await opened.close().catch(() => {});
+            await started.close().catch(() => {});
+            continue;
+          }
+          let fastSession: CDPSession | undefined;
+          const enableWork: Promise<unknown>[] = [probe.send('Page.enable')];
+          if (typeof matched.webSocketDebuggerUrl === 'string') {
+            enableWork.push(
+              connectDirectCdp(matched.webSocketDebuggerUrl)
+                .then(async direct => { await direct.send('Page.enable'); fastSession = direct; })
+                .catch(() => {}),
+            );
+          }
+          await Promise.all(enableWork);
+          return { proxy, started, opened, first, session: probe, fastSession, port, scale, touch, width, height };
+        } catch {
+          await started.close().catch(() => {});
+        }
+      }
+      await proxy.close().catch(() => {});
+      return undefined;
+    } catch {
+      await proxy.close().catch(() => {});
+      return undefined;
+    }
+  };
+
+  const prime = (viewport?: ViewportRequest) => {
+    if (closed || standby) return;
+    const width = viewport?.width ?? 390;
+    const height = viewport?.height ?? 720;
+    const scale = viewport?.scale ?? 2;
+    const touch = viewport?.touch ?? true;
+    const entry = {
+      scale,
+      touch,
+      ready: launchBlank(width, height, scale, touch).then(item => {
+        if (closed) { void dispose(item); return undefined; }
+        if (!item && standby === entry) standby = undefined;
+        return item;
+      }),
+    };
+    standby = entry;
+  };
+
+  const claim = async (viewport?: ViewportRequest): Promise<WarmStandbyBrowser | undefined> => {
+    if (closed || !standby) return undefined;
+    const wantScale = viewport?.scale ?? 1;
+    const wantTouch = viewport?.touch === true;
+    // Match deviceScaleFactor and touch capability so layout and screenshots stay exact.
+    if (viewport && (standby.scale !== wantScale || standby.touch !== wantTouch)) return undefined;
+    const current = standby;
+    standby = undefined;
+    const item = await current.ready;
+    if (!item || closed || item.first.isClosed()) {
+      void dispose(item);
+      return undefined;
+    }
+    if (viewport && (item.width !== viewport.width || item.height !== viewport.height)) {
+      await item.first.setViewportSize({ width: viewport.width, height: viewport.height }).catch(() => {});
+      item.width = viewport.width;
+      item.height = viewport.height;
+    }
+    return item;
+  };
+
+  const close = async () => {
+    closed = true;
+    const current = standby;
+    standby = undefined;
+    if (current) await dispose(await current.ready);
+  };
+
+  return { prime, claim, close };
+}
+
+export type BrowserFactory = (input: { url: string; cdpUrl?: string; allowLocalUrls: boolean; viewport?: ViewportRequest; profileDir?: string; /** Nobody signs in: a saved session is checked and goes straight to the agent. */ unattended?: boolean; warmPool?: WarmBrowserPool }) => Promise<BrowserSession>;
 
 /** Reads only the focused element's type. No value, label or address leaves the page. */
 const focusStateSource = String.raw`() => {
@@ -116,11 +271,19 @@ const selectionSource = String.raw`() => {
     return text.slice(0, 4096);
   } catch { return ''; }
 }`;
-async function focusState(page: Page): Promise<FocusState | undefined> {
+const focusStateEvalExpr = `(${focusStateSource})()`;
+async function focusState(page: Page, mainSession?: CDPSession): Promise<FocusState | undefined> {
   try {
+    if (mainSession) {
+      const evaluated = await mainSession.send('Runtime.evaluate', { expression: focusStateEvalExpr, returnByValue: true }).catch(() => undefined);
+      const state = evaluated?.result?.value as { editable?: boolean; kind?: EditableKind; frame?: boolean } | undefined;
+      if (state && typeof state === 'object' && !state.frame) {
+        return { editable: state.editable === true, ...(state.editable && state.kind ? { kind: state.kind } : {}) };
+      }
+    }
     let frame = page.mainFrame();
     for (let depth = 0; depth < 5; depth++) {
-      const state = await frame.evaluate(`(${focusStateSource})()`) as { editable?: boolean; kind?: EditableKind; frame?: boolean };
+      const state = await frame.evaluate(focusStateEvalExpr) as { editable?: boolean; kind?: EditableKind; frame?: boolean };
       if (!state.frame) return { editable: state.editable === true, ...(state.editable && state.kind ? { kind: state.kind } : {}) };
       const handle = await frame.evaluateHandle(`(${focusedFrameSource})()`);
       const element = handle.asElement() as import('playwright').ElementHandle<Element> | null;
@@ -198,6 +361,7 @@ const passwordHandoffSource = String.raw`async (deadline, clear) => {
     if (!clear) return scan(input => nativeValue.get.call(input) === '');
     const targets = [];
     if (!scan(input => { targets.push(input); return true; })) return false;
+    if (targets.length === 0) return 'clean';
     for (const input of targets) {
       if (expired()) return false;
       nativeValue.set.call(input, '');
@@ -211,19 +375,39 @@ const passwordHandoffSource = String.raw`async (deadline, clear) => {
   } catch { return false; }
 }`;
 
-async function clearPagePasswords(current: Page, deadline: number, clear = true): Promise<void> {
+async function evalPasswordHandoff(frame: import('playwright').Frame, deadline: number, clear: boolean, mainSession?: CDPSession): Promise<unknown> {
+  const expr = `(${passwordHandoffSource})(${deadline}, ${clear})`;
+  if (mainSession) {
+    const res = await mainSession.send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true });
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Password clearing evaluation failed.');
+    }
+    return res.result?.value;
+  }
+  return frame.evaluate(expr);
+}
+
+async function clearPagePasswords(current: Page, deadline: number, clear = true, mainSession?: CDPSession): Promise<'clean' | 'cleared'> {
   while (!current.isClosed()) {
     const frames = current.frames();
+    const useFastMain = frames.length === 1 && !!mainSession;
     let retry = false;
+    let hadPasswords = false;
     for (const frame of frames) {
       try {
-        if (Date.now() >= deadline || await frame.evaluate(`(${passwordHandoffSource})(${deadline}, ${clear})`) !== true) throw new Error('Password clearing was not verified.');
-        // A separate renderer round trip observes event-handler microtasks and
-        // newly inserted fields/roots before handback. Future site tasks can
-        // still modify their own page; this is not cancellation of website JS.
-        if (clear && (Date.now() >= deadline || await frame.evaluate(`(${passwordHandoffSource})(${deadline}, false)`) !== true || Date.now() >= deadline)) throw new Error('Password clearing was not verified.');
+        if (Date.now() >= deadline) throw new Error('Password clearing was not verified.');
+        const sessionForFrame = useFastMain && frame === current.mainFrame() ? mainSession : undefined;
+        const outcome = await evalPasswordHandoff(frame, deadline, clear, sessionForFrame);
+        if (outcome !== true && outcome !== 'clean') throw new Error('Password clearing was not verified.');
+        if (clear && outcome !== 'clean') {
+          hadPasswords = true;
+          // A separate renderer round trip observes event-handler microtasks and
+          // newly inserted fields/roots before handback. Future site tasks can
+          // still modify their own page; this is not cancellation of website JS.
+          if (Date.now() >= deadline || await evalPasswordHandoff(frame, deadline, false, sessionForFrame) !== true || Date.now() >= deadline) throw new Error('Password clearing was not verified.');
+        }
       } catch (error) {
-        if (current.isClosed()) return;
+        if (current.isClosed()) return hadPasswords ? 'cleared' : 'clean';
         // A successful sign-in can replace this execution context between the
         // owner's last keystroke and handback. Retry the new document, never an
         // arbitrary page-script error, before exposing the browser to the agent.
@@ -234,12 +418,13 @@ async function clearPagePasswords(current: Page, deadline: number, clear = true)
       }
     }
     const latest = current.frames();
-    if (!retry && frames.length === latest.length && frames.every(frame => latest.includes(frame))) return;
+    if (!retry && frames.length === latest.length && frames.every(frame => latest.includes(frame))) return hadPasswords ? 'cleared' : 'clean';
     if (Date.now() >= deadline) throw new Error('Password fields could not be cleared before handoff.');
     // Do not race/abandon an evaluation: the server's input barrier must remain
     // held until Chromium actually settles it, even when a navigation is slow.
     await new Promise<void>(resolve => setTimeout(resolve, 25));
   }
+  return 'clean';
 }
 
 /** Chrome's own interface, such as the address bar's suggestion popup, which
@@ -280,10 +465,12 @@ export const openBrowser: BrowserFactory = async request => {
 /** A browser this bridge controls through Chromium's debugging protocol. With
  * `handed`, it takes over a Chrome the owner signed in with and the pages that
  * Chrome reopened, instead of starting one. */
-async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess; /** It was started for this, and holds no page of the owner's. */ fresh?: boolean }): Promise<BrowserSession> {
+async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, warmPool }: Parameters<BrowserFactory>[0], handed?: { proxy: Awaited<ReturnType<typeof createOutboundProxy>>; chrome: ChromeProcess; /** It was started for this, and holds no page of the owner's. */ fresh?: boolean }): Promise<BrowserSession> {
   let browser: Browser | undefined;
   let context!: BrowserContext;
   let page!: Page;
+  let warmSession: CDPSession | undefined;
+  let warmFastSession: CDPSession | undefined;
   let owned = false;
   let persistentContext = false;
   let proxy: Awaited<ReturnType<typeof createOutboundProxy>> | undefined;
@@ -317,110 +504,136 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
     context = page.context();
   } else {
     if (!handed) await resolveDestination(new URL(url).hostname, allowLocalUrls);
-    proxy = handed?.proxy ?? await createOutboundProxy(allowLocalUrls);
-    const outbound = proxy;
-    const guard = async (route: Route) => {
-      try { const target = new URL(validateTargetUrl(route.request().url(), allowLocalUrls)); await resolveDestination(target.hostname, allowLocalUrls); await route.continue(); } catch { await route.abort('blockedbyclient'); }
-    };
-    const choice = handed ? undefined : await chooseBrowser();
-    if (handed || choice?.kind === 'chrome') {
-      // Any failure here falls back to the bundled browser below, except for a
-      // handed-over Chrome: its cookies are the owner's sign-in.
-      try {
-        const started = handed?.chrome ?? await launchChrome({ executable: (choice as { executable: string }).executable, proxyUrl: outbound.url, scale: viewport?.scale ?? 1, ...size, ...(profileDir ? { profile: profileDir } : {}) });
-        try {
-          const connected = await chromium.connectOverCDP(started.endpoint, { timeout: 10_000 });
-          const opened = connected.contexts()[0];
-          if (!opened) throw new Error('Google Chrome has no window.');
-          await opened.route('**/*', guard);
-          const control = await connected.newBrowserCDPSession();
-          await control.send('Browser.setDownloadBehavior', { behavior: 'deny' });
-          await control.detach();
-          // The page the owner was last on is the newest one Chrome reopened.
-          browser = connected; context = opened; page = (handed && !handed.fresh ? opened.pages().filter(item => item.url() !== 'about:blank' && !browserInterface(item.url())).at(-1) : undefined) ?? opened.pages().find(item => !browserInterface(item.url())) ?? await opened.newPage();
-          cdpUrl = `http://127.0.0.1:${started.port}`;
-          chrome = started; owned = true; restored = !!handed && !handed.fresh && page.url() !== 'about:blank';
-          // Closed while it was still loading, the page comes back as Chrome's own error page.
-          if (restored && !/^https?:/.test(page.url())) restored = false;
-        } catch (error) { await started.close(); throw error; }
-      } catch (error) { if (handed) throw error; /* Chrome is missing a display or did not start. */ }
+    const warm = !handed && !profileDir && warmPool ? await warmPool.claim(viewport) : undefined;
+    if (warm) {
+      proxy = warm.proxy;
+      browser = warm.started;
+      context = warm.opened;
+      page = warm.first;
+      warmSession = warm.session;
+      warmFastSession = warm.fastSession;
+      cdpUrl = `http://127.0.0.1:${warm.port}`;
+      owned = true;
+      persistentContext = false;
     }
-    // A free port can be taken by another program between choosing it and
-    // Chromium binding it. The agent must never be handed an address that
-    // belongs to something else, so each launch proves the port is its own.
-    const launch = async () => {
-      const port = await freePort();
-      const args = [`--force-device-scale-factor=${viewport?.scale ?? 1}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
-      if (profileDir) {
-        const opened = await chromium.launchPersistentContext(profileDir, {
+    if (!owned) {
+      proxy = handed?.proxy ?? await createOutboundProxy(allowLocalUrls);
+      const outbound = proxy;
+      const guard = async (route: Route) => {
+        try { const target = new URL(validateTargetUrl(route.request().url(), allowLocalUrls)); await resolveDestination(target.hostname, allowLocalUrls); await route.continue(); } catch { await route.abort('blockedbyclient'); }
+      };
+      const choice = handed ? undefined : await chooseBrowser();
+      if (handed || choice?.kind === 'chrome') {
+        // Any failure here falls back to the bundled browser below, except for a
+        // handed-over Chrome: its cookies are the owner's sign-in.
+        try {
+          const started = handed?.chrome ?? await launchChrome({ executable: (choice as { executable: string }).executable, proxyUrl: outbound.url, scale: viewport?.scale ?? 1, ...size, ...(profileDir ? { profile: profileDir } : {}) });
+          try {
+            const connected = await chromium.connectOverCDP(started.endpoint, { timeout: 10_000 });
+            const opened = connected.contexts()[0];
+            if (!opened) throw new Error('Google Chrome has no window.');
+            await opened.route('**/*', guard);
+            const control = await connected.newBrowserCDPSession();
+            await control.send('Browser.setDownloadBehavior', { behavior: 'deny' });
+            await control.detach();
+            // The page the owner was last on is the newest one Chrome reopened.
+            browser = connected; context = opened; page = (handed && !handed.fresh ? opened.pages().filter(item => item.url() !== 'about:blank' && !browserInterface(item.url())).at(-1) : undefined) ?? opened.pages().find(item => !browserInterface(item.url())) ?? await opened.newPage();
+            cdpUrl = `http://127.0.0.1:${started.port}`;
+            chrome = started; owned = true; restored = !!handed && !handed.fresh && page.url() !== 'about:blank';
+            // Closed while it was still loading, the page comes back as Chrome's own error page.
+            if (restored && !/^https?:/.test(page.url())) restored = false;
+          } catch (error) { await started.close(); throw error; }
+        } catch (error) { if (handed) throw error; /* Chrome is missing a display or did not start. */ }
+      }
+      // A free port can be taken by another program between choosing it and
+      // Chromium binding it. The agent must never be handed an address that
+      // belongs to something else, so each launch proves the port is its own.
+      const launch = async () => {
+        const port = await freePort();
+        const args = [`--force-device-scale-factor=${viewport?.scale ?? 1}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1', '--proxy-bypass-list=<-loopback>', '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'];
+        if (profileDir) {
+          const opened = await chromium.launchPersistentContext(profileDir, {
+            headless: true, proxy: { server: outbound.url },
+            handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
+            ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
+            viewport: viewport ? { width: viewport.width, height: viewport.height } : { width: 390, height: 720 },
+            deviceScaleFactor: viewport?.scale ?? 1, hasTouch: viewport?.touch === true,
+            acceptDownloads: false, serviceWorkers: 'block',
+            args,
+          });
+          try {
+            await opened.route('**/*', guard);
+            const first = opened.pages()[0] ?? await opened.newPage();
+            const probe = await opened.newCDPSession(first);
+            const { targetInfo } = await probe.send('Target.getTargetInfo');
+            await probe.detach();
+            let listed: unknown;
+            for (let attempt = 0; attempt < 50 && listed === undefined; attempt++) {
+              try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
+              catch { await new Promise<void>(resolve => { setTimeout(resolve, 10); }); }
+            }
+            if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await opened.close(); return undefined; }
+            return { started: undefined as Browser | undefined, opened, first, port, persistent: true };
+          } catch (error) { await opened.close().catch(() => {}); throw error; }
+        }
+        const started = await chromium.launch({
           headless: true, proxy: { server: outbound.url },
+          // The bridge closes its own browsers on shutdown. Playwright's signal
+          // handlers would close Chromium underneath that cleanup and leave it
+          // waiting on a browser that is already gone.
           handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
           ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
-          viewport: viewport ? { width: viewport.width, height: viewport.height } : { width: 390, height: 720 },
-          deviceScaleFactor: viewport?.scale ?? 1, hasTouch: viewport?.touch === true,
-          acceptDownloads: false, serviceWorkers: 'block',
+          // The live stream is captured at the window's real pixel density, so
+          // the browser starts at the phone's density rather than emulating it.
           args,
         });
         try {
+          // Sized to the phone that will approve the request, so the website lays
+          // out for that screen. The browser keeps its desktop identity: websites
+          // still see ordinary Chromium, and the agent gets the same browser back.
+          const opened = await started.newContext({
+            viewport: viewport ? { width: viewport.width, height: viewport.height } : { width: 390, height: 720 },
+            deviceScaleFactor: viewport?.scale ?? 1, hasTouch: viewport?.touch === true,
+            acceptDownloads: false, serviceWorkers: 'block',
+          });
+          // Incognito contexts keep website cookies in memory. No tracing/video/storage-state files.
           await opened.route('**/*', guard);
-          const first = opened.pages()[0] ?? await opened.newPage();
+          const first = await opened.newPage();
           const probe = await opened.newCDPSession(first);
           const { targetInfo } = await probe.send('Target.getTargetInfo');
-          await probe.detach();
           let listed: unknown;
-          for (let attempt = 0; attempt < 20 && listed === undefined; attempt++) {
+          // A refused connection only means Chromium is still starting its listener.
+          for (let attempt = 0; attempt < 50 && listed === undefined; attempt++) {
             try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
-            catch { await new Promise<void>(resolve => { setTimeout(resolve, 100); }); }
+            catch { await new Promise<void>(resolve => { setTimeout(resolve, 10); }); }
           }
-          if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await opened.close(); return undefined; }
-          return { started: undefined as Browser | undefined, opened, first, port, persistent: true };
-        } catch (error) { await opened.close().catch(() => {}); throw error; }
-      }
-      const started = await chromium.launch({
-        headless: true, proxy: { server: outbound.url },
-        // The bridge closes its own browsers on shutdown. Playwright's signal
-        // handlers would close Chromium underneath that cleanup and leave it
-        // waiting on a browser that is already gone.
-        handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,
-        ...(process.env.KEEP_SAFE_CHROMIUM_PATH ? { executablePath: process.env.KEEP_SAFE_CHROMIUM_PATH } : {}),
-        // The live stream is captured at the window's real pixel density, so
-        // the browser starts at the phone's density rather than emulating it.
-        args,
-      });
-      try {
-        // Sized to the phone that will approve the request, so the website lays
-        // out for that screen. The browser keeps its desktop identity: websites
-        // still see ordinary Chromium, and the agent gets the same browser back.
-        const opened = await started.newContext({
-          viewport: viewport ? { width: viewport.width, height: viewport.height } : { width: 390, height: 720 },
-          deviceScaleFactor: viewport?.scale ?? 1, hasTouch: viewport?.touch === true,
-          acceptDownloads: false, serviceWorkers: 'block',
-        });
-        // Incognito contexts keep website cookies in memory. No tracing/video/storage-state files.
-        await opened.route('**/*', guard);
-        const first = await opened.newPage();
-        const probe = await opened.newCDPSession(first);
-        const { targetInfo } = await probe.send('Target.getTargetInfo');
-        await probe.detach();
-        let listed: unknown;
-        // A refused connection only means Chromium is still starting its listener.
-        for (let attempt = 0; attempt < 20 && listed === undefined; attempt++) {
-          try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
-          catch { await new Promise<void>(resolve => { setTimeout(resolve, 100); }); }
-        }
-        if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await started.close(); return undefined; }
-        return { started, opened, first, port, persistent: false };
-      } catch (error) { await started.close().catch(() => {}); throw error; }
-    };
-    if (!owned) try {
-      let launched: Awaited<ReturnType<typeof launch>>;
-      for (let attempt = 0; attempt < 4 && !launched; attempt++) launched = await launch();
-      if (!launched) throw new Error('The browser could not open its private debugging port.');
-      browser = launched.started; context = launched.opened; page = launched.first;
-      cdpUrl = `http://127.0.0.1:${launched.port}`;
-      owned = true;
-      persistentContext = launched.persistent;
-    } catch (error) { await proxy.close(); throw error; }
+          const matched = Array.isArray(listed) ? listed.find(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId) as { id?: string; webSocketDebuggerUrl?: string } | undefined : undefined;
+          if (!matched) { await probe.detach().catch(() => {}); await started.close(); return undefined; }
+          let direct: CDPSession | undefined;
+          const enableWork: Promise<unknown>[] = [probe.send('Page.enable')];
+          if (typeof matched.webSocketDebuggerUrl === 'string') {
+            enableWork.push(
+              connectDirectCdp(matched.webSocketDebuggerUrl)
+                .then(async d => { await d.send('Page.enable'); direct = d; })
+                .catch(() => {}),
+            );
+          }
+          await Promise.all(enableWork);
+          return { started, opened, first, port, persistent: false, session: probe, fastSession: direct };
+        } catch (error) { await started.close().catch(() => {}); throw error; }
+      };
+      if (!owned) try {
+        let launched: Awaited<ReturnType<typeof launch>>;
+        for (let attempt = 0; attempt < 4 && !launched; attempt++) launched = await launch();
+        if (!launched) throw new Error('The browser could not open its private debugging port.');
+        browser = launched.started; context = launched.opened; page = launched.first;
+        if ('session' in launched && launched.session) warmSession = launched.session;
+        if ('fastSession' in launched && launched.fastSession) warmFastSession = launched.fastSession;
+        cdpUrl = `http://127.0.0.1:${launched.port}`;
+        owned = true;
+        persistentContext = launched.persistent;
+      } catch (error) { await proxy.close(); throw error; }
+    }
   }
   const listeners: Array<() => void> = [];
   const pageStack: Page[] = [page];
@@ -432,11 +645,11 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
   // Playwright reports a new page only after its first non-initial navigation.
   // Keep the earlier Chromium intent for the lifetime of each tracked page so
   // an initial about:blank document cannot disappear from the handback boundary.
-  const popupMonitors = new Map<Page, { ready: Promise<void>; session?: CDPSession; pending: number; failed: boolean; opened: () => void }>();
+  const popupMonitors = new Map<Page, { ready: Promise<void>; session?: CDPSession; fastSession?: CDPSession; pending: number; failed: boolean; opened: () => void }>();
   let pageControls: ReturnType<typeof createPageControls> | undefined;
   const invalidateControls = () => { void pageControls?.clear(); };
   /** The live stream follows whichever page the owner is looking at. */
-  let streaming: { retarget(dropInitial?: boolean): void } | undefined;
+  let streaming: { retarget(dropInitial?: boolean): void; setSuspended(value: boolean): void } | undefined;
   let streamQuality: 'high' | 'compact' = 'high';
   const tabIds = new Map<Page, string>([[page, randomUUID()]]);
   const tabListeners = new Set<() => void>();
@@ -475,26 +688,32 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
     // Website service workers stay out of page loads, so the Reload guard sees every document request.
     await session.send('Network.setBypassServiceWorker', { bypass: true });
   };
-  const instrument = (current: Page) => {
+  const instrument = (current: Page, existingSession?: CDPSession, existingFastSession?: CDPSession) => {
     if (popupMonitors.has(current)) return;
     sessionPages.add(current);
     if (!tabIds.has(current)) tabIds.set(current, randomUUID());
     const monitor = {
-      ready: Promise.resolve(), session: undefined as CDPSession | undefined, pending: 0, failed: false,
+      ready: Promise.resolve(), session: existingSession as CDPSession | undefined, fastSession: existingFastSession as CDPSession | undefined, pending: 0, failed: false,
       opened: () => { monitor.pending++; popupGeneration++; },
     };
     popupMonitors.set(current, monitor);
-    monitor.ready = (async () => {
-      try {
-        const session = await context.newCDPSession(current);
-        monitor.session = session;
-        if (closed) { await session.detach().catch(() => {}); return; }
-        // No event parameters (including URLs) are collected.
-        session.on('Page.windowOpen', monitor.opened);
-        await session.send('Page.enable');
-        await fit(session);
-      } catch { monitor.failed = true; }
-    })();
+    if (existingSession) {
+      // Pre-armed standby session already has Page.enable completed.
+      existingSession.on('Page.windowOpen', monitor.opened);
+      monitor.ready = fit(existingSession).catch(() => { monitor.failed = true; });
+    } else {
+      monitor.ready = (async () => {
+        try {
+          const session = await context.newCDPSession(current);
+          monitor.session = session;
+          if (closed) { await session.detach().catch(() => {}); return; }
+          // No event parameters (including URLs) are collected.
+          session.on('Page.windowOpen', monitor.opened);
+          await session.send('Page.enable');
+          await fit(session);
+        } catch { monitor.failed = true; }
+      })();
+    }
     const dismiss = (dialog: import('playwright').Dialog) => { void dialog.dismiss().catch(() => {}); };
     const popupOpened = (popup: Page) => {
       if (monitor.pending > 0) monitor.pending--;
@@ -526,6 +745,9 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
     return monitor;
   };
   const ensureActivePageMonitor = async () => {
+    selectActivePage();
+    const fast = popupMonitors.get(page);
+    if (fast && fast.session && !fast.failed && !closed && !page.isClosed()) return;
     for (;;) {
       selectActivePage();
       const current = page;
@@ -574,6 +796,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       // forever while cleanup is waiting for that same renderer to respond.
       for (const monitor of popupMonitors.values()) {
         await monitor.ready;
+        await monitor.fastSession?.detach().catch(() => {});
         await monitor.session?.detach().catch(() => {});
       }
       popupMonitors.clear();
@@ -582,9 +805,17 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
     })();
     return closingSession;
   };
-  instrument(page);
-  pageControls = createPageControls(() => { selectActivePage(); return page; });
-  const loginForm = createLoginFormController(() => { selectActivePage(); return page; }, url);
+  instrument(page, warmSession, warmFastSession);
+  const getPageSession = (target: Page) => {
+    const monitor = popupMonitors.get(target);
+    return monitor && !monitor.failed ? monitor.session : undefined;
+  };
+  const getFastSession = (target: Page) => {
+    const monitor = popupMonitors.get(target);
+    return monitor && !monitor.failed ? (monitor.fastSession ?? monitor.session) : undefined;
+  };
+  pageControls = createPageControls(() => { selectActivePage(); return page; }, getPageSession);
+  const loginForm = createLoginFormController(() => { selectActivePage(); return page; }, url, getFastSession);
   if (owned) {
     const initialPage = page;
     try {
@@ -632,25 +863,23 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       return { current: result.entries[result.currentIndex]?.id, target: result.entries[result.currentIndex + offset]?.id, length: result.entries.length };
     };
     try {
-      await context.route('**/*', guard);
-      await pageControls!.clear();
+      await Promise.all([context.route('**/*', guard), pageControls!.clear(), session.send('Page.stopLoading')]);
       // Stop any old loading request before arming completion for this action.
-      await session.send('Page.stopLoading');
       await session.send('Runtime.evaluate', { expression: 'void 0', returnByValue: true });
-      const tree = await session.send('Page.getFrameTree');
+      const [tree, before] = await Promise.all([session.send('Page.getFrameTree'), history()]);
       mainFrameId = tree.frameTree.frame.id;
       const loader = tree.frameTree.frame.loaderId;
       session.on('Page.frameRequestedNavigation', requested);
       session.on('Page.frameStartedLoading', began);
       session.on('Page.frameStoppedLoading', ended);
       session.on('Page.navigatedWithinDocument', within);
-      const before = await history();
       if (before.target === undefined) throw new BrowserNavigationError('history');
       const generation = documentGeneration;
-      await clearPagePasswords(target, Date.now() + 3000);
-      await session.send('Runtime.evaluate', { expression: 'void 0', returnByValue: true });
-      const after = await history();
-      const latest = await session.send('Page.getFrameTree');
+      const clearOutcome = await clearPagePasswords(target, Date.now() + 3000, true, session);
+      if (clearOutcome !== 'clean' || target.frames().length > 1) {
+        await session.send('Runtime.evaluate', { expression: 'void 0', returnByValue: true });
+      }
+      const [after, latest] = await Promise.all([history(), session.send('Page.getFrameTree')]);
       selectActivePage();
       if (timedOut) throw new BrowserNavigationError('timeout');
       if (posted) throw new BrowserNavigationError('form');
@@ -690,8 +919,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       session.off('Page.frameStartedLoading', began);
       session.off('Page.frameStoppedLoading', ended);
       session.off('Page.navigatedWithinDocument', within);
-      await pageControls!.clear();
-      await context.unroute('**/*', guard).catch(() => {});
+      await Promise.all([pageControls!.clear(), context.unroute('**/*', guard).catch(() => {})]);
     }
   };
   const capture = async (quality: number, optimizeForSpeed: boolean, format: 'jpeg' | 'webp' = 'jpeg'): Promise<BrowserFrame> => {
@@ -764,6 +992,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
         previous.session.off('Page.screencastFrame', previous.received);
         if (!previous.page.isClosed() && !closed) await previous.session.send('Page.stopScreencast').catch(() => {});
       };
+      let suspended = false;
       const attach = async (dropInitial = false) => {
         await detach();
         if (stopped || closed) return;
@@ -777,6 +1006,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
             if (stopped || closed || current?.session !== session || target !== page || target.isClosed()) return;
             pageScale.set(target, event.metadata.pageScaleFactor > 0 ? event.metadata.pageScaleFactor : 1);
             if (skipFirst) { skipFirst = false; return; }
+            if (suspended) return;
             await listener({ data: event.data, width: Math.round(event.metadata.deviceWidth), height: Math.round(event.metadata.deviceHeight), url: target.url(), navigationAvailable: owned, gestures: true });
           } catch { /* A frame the phone could not take is simply skipped. */ }
           // Chromium holds the next frame until this one is acknowledged.
@@ -794,7 +1024,14 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       };
       // Registered first: a window that opens while the stream starts is followed too.
       let work: Promise<void> = Promise.resolve();
-      streaming = { retarget(dropInitial = false) { work = work.then(() => attach(dropInitial)).catch(() => {}); } };
+      streaming = {
+        retarget(dropInitial = false) {
+          work = work.then(() => attach(dropInitial)).catch(() => {});
+        },
+        setSuspended(value: boolean) {
+          suspended = value;
+        },
+      };
       const first = attach();
       work = first.catch(() => {});
       try { await first; } catch (error) { stopped = true; streaming = undefined; await detach().catch(() => {}); throw error; }
@@ -809,7 +1046,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       selectActivePage();
       if (closed || page.isClosed()) throw new Error('This browser page is closed.');
       await ensureActivePageMonitor();
-      if (input.type === 'click') { await page.mouse.click(input.x as number, input.y as number); selectActivePage(); return focusState(page); }
+      if (input.type === 'click') { await page.mouse.click(input.x as number, input.y as number); selectActivePage(); return focusState(page, popupMonitors.get(page)?.session); }
       else if (input.type === 'scroll') {
         // Position wheel input without activating the target. Both operations
         // remain inside the owner's input/handback barrier. Older clients omit it.
@@ -825,7 +1062,24 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       }
       // One typed character goes through real key events, which single-digit
       // code boxes and similar widgets listen for. Longer text is inserted whole.
-      else if (input.type === 'text') { if ([...(input.text as string)].length === 1 && input.text !== '\n' && input.text !== '\r') await page.keyboard.type(input.text as string); else await page.keyboard.insertText(input.text as string); }
+      else if (input.type === 'text') {
+        const text = input.text as string;
+        const session = getFastSession(page);
+        if ([...text].length === 1 && text !== '\n' && text !== '\r') {
+          const code = text.codePointAt(0)!;
+          if (session && code >= 0x20 && code <= 0x7e) {
+            await Promise.all([
+              session.send('Input.dispatchKeyEvent', { type: 'keyDown', text, unmodifiedText: text, key: text }),
+              session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: text }),
+            ]);
+          } else {
+            await page.keyboard.type(text);
+          }
+        } else {
+          if (session) await session.send('Input.insertText', { text });
+          else await page.keyboard.insertText(text);
+        }
+      }
       else if (input.type === 'key') {
         const target = page;
         try { await target.keyboard.press(input.key as string); }
@@ -834,10 +1088,10 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
           const popupClosed = !closed && (target.isClosed() || (error instanceof Error && /Target closed|Session closed|has been closed/i.test(error.message))) && pageStack.some(item => item !== target && !item.isClosed());
           if (!popupClosed) throw error;
         }
-        if (['Tab', 'Shift+Tab', 'Enter'].includes(input.key as string)) { selectActivePage(); return focusState(page); }
+        if (['Tab', 'Shift+Tab', 'Enter'].includes(input.key as string)) { selectActivePage(); return focusState(page, popupMonitors.get(page)?.session); }
       }
       else if (input.type === 'touch') {
-        const target = page; const session = popupMonitors.get(target)!.session!;
+        const target = page; const session = getFastSession(target)!;
         const scale = pageScale.get(target) ?? 1;
         const touchPoints = [{ x: (input.x as number) / scale, y: (input.y as number) / scale, id: 0, radiusX: 8, radiusY: 8, force: 1 }];
         // The phone's timing, moved onto this computer's clock from the start of
@@ -859,7 +1113,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
           const clock = held.touch.clock;
           held.touch = undefined;
           await session.send('Input.dispatchTouchEvent', { type: input.phase === 'end' ? 'touchEnd' : 'touchCancel', touchPoints: [], ...when(clock) });
-          if (input.phase === 'end' && input.tap === true) { selectActivePage(); return focusState(page); }
+          if (input.phase === 'end' && input.tap === true) { selectActivePage(); return focusState(page, popupMonitors.get(page)?.session); }
         }
       }
       else if (input.type === 'mouse') {
@@ -882,13 +1136,13 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
           // stretch a selection or drag to wherever the cancel pointed.
           if (input.phase === 'up') await target.mouse.move(x, y);
           await target.mouse.up({ clickCount: clicks });
-          if (input.phase === 'up' && input.tap === true) { selectActivePage(); return focusState(page); }
+          if (input.phase === 'up' && input.tap === true) { selectActivePage(); return focusState(page, popupMonitors.get(page)?.session); }
         }
       }
       else if (input.type === 'focus') {
         if (typeof input.snapshotId !== 'string' || typeof input.controlId !== 'string') throw new Error('Choose a control from the current inspection.');
         await pageControls!.focus(input.snapshotId, input.controlId);
-        return focusState(page);
+        return focusState(page, popupMonitors.get(page)?.session);
       }
     },
     ...(owned ? {
@@ -930,7 +1184,15 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
       if (closed || page.isClosed()) throw new Error('This browser page is closed.');
       await ensureActivePageMonitor();
       await releasePointers();
-      return loginForm.submit(values, expectedOrigin);
+      // Drop intermediate keystroke frames while automated form typing runs
+      // without paying Chromium's stopScreencast compositor-flush penalty.
+      const streamHandle = streaming;
+      streamHandle?.setSuspended(true);
+      try {
+        return await loginForm.submit(values, expectedOrigin);
+      } finally {
+        streamHandle?.setSuspended(false);
+      }
     },
     async clickSso(provider, expectedOrigin) {
       selectActivePage();
@@ -1012,16 +1274,22 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir }
             return latest.includes(current) && before.length === after.length && before.every(frame => after.includes(frame));
           });
         };
-        for (const current of pages) await clearPagePasswords(current, deadline);
+        let clearedAny = false;
+        for (const current of pages) {
+          if (await clearPagePasswords(current, deadline, true, owned ? getPageSession(current) : undefined) === 'cleared') clearedAny = true;
+        }
         await popupBarrier(livePages(), deadline);
         // Even if Playwright has already surfaced the window, an input handler
         // opening it during this clearing attempt requires an explicit retry.
         if (popupGeneration !== initialPopupGeneration) throw new Error('Password fields could not be cleared before handoff.');
         if (!stable()) continue;
+        // When zero password inputs existed on any page/frame, zero clearing
+        // events were dispatched so the verified stable state is already final.
+        if (!clearedAny) break;
         // A later frame/page's input handler can restore an earlier field.
         // Verify the complete stable set only after every clearing event has
         // settled; this pass dispatches no events and returns only booleans.
-        for (const current of pages) await clearPagePasswords(current, deadline, false);
+        for (const current of pages) await clearPagePasswords(current, deadline, false, owned ? getPageSession(current) : undefined);
         await popupBarrier(livePages(), deadline);
         if (popupGeneration !== initialPopupGeneration) throw new Error('Password fields could not be cleared before handoff.');
         if (stable()) break;

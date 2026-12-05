@@ -30,8 +30,9 @@ interface Snapshot {
 interface NavigationGuard { session: CDPSession; frame: Frame; release(): Promise<void> }
 interface SecurityFrameTree { frame: { id: string; url: string; securityOrigin: string }; childFrames?: SecurityFrameTree[] }
 
-async function watchNavigation(target: Page | Frame, page: Page, invalidate: () => void): Promise<NavigationGuard> {
-  const session = await page.context().newCDPSession(target);
+async function watchNavigation(target: Page | Frame, page: Page, invalidate: () => void, sharedSession?: CDPSession): Promise<NavigationGuard> {
+  const ownedSession = !sharedSession;
+  const session = sharedSession ?? await page.context().newCDPSession(target);
   // A page session also carries navigation intents for its in-process children.
   // Separate out-of-process frames receive their own guard below.
   const navigation = () => invalidate();
@@ -51,10 +52,10 @@ async function watchNavigation(target: Page | Frame, page: Page, invalidate: () 
       page.off('framenavigated', navigation); page.off('framedetached', navigation);
       page.off('frameattached', navigation); page.off('popup', popup); page.off('close', popup);
     }
-    await session.detach().catch(() => {});
+    if (ownedSession) await session.detach().catch(() => {});
   };
   try {
-    await session.send('Page.enable');
+    if (ownedSession) await session.send('Page.enable');
     return { session, frame: target === page ? page.mainFrame() : target as Frame, release };
   } catch (error) { await release(); throw error; }
 }
@@ -296,7 +297,7 @@ async function bounded<T>(operation: Promise<T>, onTimeout: () => void): Promise
   finally { clearTimeout(timer); }
 }
 
-export function createPageControls(activePage: () => Page) {
+export function createPageControls(activePage: () => Page, getPageSession?: (page: Page) => CDPSession | undefined) {
   let current: Snapshot | undefined;
   let generation = 0;
   function dispose(snapshot: Snapshot): Promise<void> {
@@ -398,7 +399,7 @@ export function createPageControls(activePage: () => Page) {
           const controls: PageControl[] = [];
           let truncated = false;
           const invalidate = () => { if (generation === version) void clear(); };
-          const navigation = await watchNavigation(page, page, invalidate); guards.push(navigation);
+          const navigation = await watchNavigation(page, page, invalidate, getPageSession?.(page)); guards.push(navigation);
           const pending: Array<{ frame: Frame; parent?: InspectedFrame; depth: number }> = [{ frame: page.mainFrame(), depth: 0 }];
           let examined = 0;
           while (pending.length) {
@@ -420,21 +421,32 @@ export function createPageControls(activePage: () => Page) {
                 if (!(error instanceof Error) || !error.message.includes("This frame does not have a separate CDP session, it is a part of the parent frame's session")) { truncated = true; continue; }
               }
             }
-            const runner = await frame.evaluateHandle(inspectDOMSource) as JSHandle<DomRunner>; temporary.push(runner);
-            const owner: InspectedFrame = { frame, url: frameUrl, origin: frameOrigin, runner, navigation: guard, parent: item.parent, element: frameElement };
-            if (!await frameChain(owner, page, url, deadline)) { truncated = true; continue; }
-            frames.push(owner);
             const remaining = 50 - controls.length;
-            const result = await runner.evaluateHandle((run, args) => run(args), { operation: 'inspect' as const, deadline, limit: remaining }); temporary.push(result);
-            const metadataHandle = await result.getProperty('metadata'); temporary.push(metadataHandle);
-            const descriptors = await metadataHandle.jsonValue() as Descriptor[];
-            const truncatedHandle = await result.getProperty('truncated'); temporary.push(truncatedHandle);
-            truncated ||= await truncatedHandle.jsonValue() as boolean;
-            const elements = await result.getProperty('elements'); temporary.push(elements);
-            const properties = await elements.getProperties(); temporary.push(...properties.values());
-            if (!await frameChain(owner, page, url, deadline)) throw new Error('The embedded page changed.');
+            const owner: InspectedFrame = { frame, url: frameUrl, origin: frameOrigin, runner: undefined as unknown as JSHandle<DomRunner>, navigation: guard, parent: item.parent, element: frameElement };
+            // Create the runner and execute the initial DOM inspect in a single renderer round trip,
+            // returning flat properties so runner + elements + meta + post-chain check finish in one next RTT.
+            const [chainOk, combined] = await Promise.all([
+              frameChain(owner, page, url, deadline),
+              frame.evaluateHandle(
+                `((args) => { const runner = ${inspectDOMSource}; const r = runner(args); const out = { runner, meta: { metadata: r.metadata, truncated: r.truncated } }; for (let i = 0; i < r.elements.length; i++) out['e' + i] = r.elements[i]; return out; })(${JSON.stringify({ operation: 'inspect', deadline, limit: remaining })})`,
+              ),
+            ]);
+            temporary.push(combined);
+            if (!chainOk) { truncated = true; continue; }
+            const [meta, properties, postChainOk] = await Promise.all([
+              combined.evaluate((c: { meta: { metadata: Descriptor[]; truncated: boolean } }) => c.meta),
+              combined.getProperties(),
+              frameChain(owner, page, url, deadline),
+            ]);
+            temporary.push(...properties.values());
+            const runnerHandle = properties.get('runner') as JSHandle<DomRunner> | undefined;
+            if (!runnerHandle || !postChainOk) throw new Error('The embedded page changed.');
+            owner.runner = runnerHandle;
+            frames.push(owner);
+            const descriptors = meta.metadata;
+            truncated ||= meta.truncated;
             for (let index = 0; index < Math.min(descriptors.length, remaining); index++) {
-              const element = properties.get(String(index))?.asElement() as ElementHandle<Element> | null | undefined;
+              const element = properties.get(`e${index}`)?.asElement() as ElementHandle<Element> | null | undefined;
               if (!element) continue;
               const id = randomUUID(); retained.set(id, { element, descriptor: descriptors[index], owner });
               controls.push({ id, ...descriptors[index], ...(item.parent ? { frameOrigin, embedded: true } : {}) });
@@ -447,7 +459,7 @@ export function createPageControls(activePage: () => Page) {
               pending.push({ frame: child, parent: owner, depth: item.depth + 1 });
             }
           }
-          if (!(await Promise.all(frames.map(owner => frameChain(owner, page, url, deadline)))).every(Boolean)) throw new Error('The embedded page changed.');
+          if (frames.length > 1 && !(await Promise.all(frames.map(owner => frameChain(owner, page, url, deadline)))).every(Boolean)) throw new Error('The embedded page changed.');
           await barrier(guards);
           if (!valid() || Date.now() > deadline) throw new Error('The page changed. Refresh the controls.');
           const snapshot: Snapshot = { id: randomUUID(), page, url, origin, frames, guards, targets: retained, inFlight: 0, retired: false };
@@ -459,10 +471,11 @@ export function createPageControls(activePage: () => Page) {
             for (const target of retained.values()) kept.add(target.element);
             for (const frame of frames) { kept.add(frame.runner); if (frame.element) kept.add(frame.element); }
           }
-          await Promise.allSettled([
+          const cleanupPromise = Promise.allSettled([
             ...temporary.filter(handle => !kept.has(handle)).map(handle => handle.dispose()),
             ...(!installed ? guards.map(guard => guard.release()) : []),
           ]);
+          if (!installed) await cleanupPromise;
         }
       })();
       try { return await bounded(work, () => { if (generation === version) void clear(); }); }
