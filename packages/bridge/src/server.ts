@@ -1,16 +1,17 @@
-import { timingSafeEqual, randomUUID, randomInt } from 'node:crypto';
+import { createCipheriv, createDecipheriv, timingSafeEqual, randomUUID, randomInt } from 'node:crypto';
 import { createServer, type ClientRequest, type IncomingMessage, type RequestOptions, type ServerResponse } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { readFile, stat, realpath } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { WebSocketServer, WebSocket } from 'ws';
 import webpush, { type PushSubscription } from 'web-push';
 import { visibleText } from '../../shared/src/sign-in-pages';
 import { DECLINE_NOTE_LIMIT } from '../../shared/src/protocol';
 import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 import { findDesktopTools } from './desktop';
-import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
+import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, createWarmBrowserPool, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
 import { chooseBrowser } from './chrome';
 import { atomicJsonWriter, createDeviceStore, DEVICE_LIFETIME_DAYS } from './devices';
 import { createSiteProfileStore } from './site-profiles';
@@ -24,9 +25,67 @@ import {
   isValidE2eeNonce,
   isValidE2eePublicKey,
   randomNonce,
+  registerNativeAesGcm,
   type E2eeKeyPairData,
   type E2eeSession,
 } from '../../shared/src/e2ee';
+
+// Register native synchronous OpenSSL AES-256-GCM on Node.js so every E2EE
+// WebSocket message and 60fps binary frame avoids libuv threadpool hops while
+// producing bit-for-bit identical ciphertext and 16-byte GCM auth tags.
+registerNativeAesGcm({
+  encrypt(key, iv, aad, plaintext) {
+    const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    cipher.setAAD(aad);
+    const enc = cipher.update(plaintext);
+    const fin = cipher.final();
+    const tag = cipher.getAuthTag();
+    const out = Buffer.allocUnsafe(enc.length + fin.length + tag.length);
+    enc.copy(out, 0);
+    fin.copy(out, enc.length);
+    tag.copy(out, enc.length + fin.length);
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  },
+  decrypt(key, iv, aad, ciphertextWithTag) {
+    if (ciphertextWithTag.length < 16) throw new Error('Encrypted payload too short.');
+    const split = ciphertextWithTag.length - 16;
+    const ct = ciphertextWithTag.subarray(0, split);
+    const tag = ciphertextWithTag.subarray(split);
+    const decipher = createDecipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    decipher.setAuthTag(tag);
+    decipher.setAAD(aad);
+    const dec = decipher.update(ct);
+    const fin = decipher.final();
+    if (fin.length === 0) return new Uint8Array(dec.buffer, dec.byteOffset, dec.byteLength);
+    const out = Buffer.allocUnsafe(dec.length + fin.length);
+    dec.copy(out, 0);
+    fin.copy(out, dec.length);
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  },
+});
+
+// Pre-generated pool of strictly single-use P-256 ephemeral keypairs so E2EE
+// WebSocket handshakes skip keygen latency without ever reusing an ephemeral key.
+const ephemeralPool: Array<{ publicKey: string; privateKey: CryptoKey }> = [];
+let ephemeralFilling = false;
+function refillEphemeralPool() {
+  if (ephemeralFilling || ephemeralPool.length >= 2) return;
+  ephemeralFilling = true;
+  void (async () => {
+    try {
+      while (ephemeralPool.length < 2) {
+        ephemeralPool.push(await generateEphemeralKeyPair());
+      }
+    } catch { /* Fallback generates on demand. */ }
+    finally { ephemeralFilling = false; }
+  })();
+}
+function takeEphemeralKeyPair(): Promise<{ publicKey: string; privateKey: CryptoKey }> {
+  const ready = ephemeralPool.pop();
+  refillEphemeralPool();
+  return ready ? Promise.resolve(ready) : generateEphemeralKeyPair();
+}
+refillEphemeralPool();
 
 export interface BridgeOptions {
   ownerToken: string;
@@ -107,6 +166,7 @@ interface Client {
   /** Serializes encrypted sends and receives so monotonic sequence numbers never race. */
   sendQueue: Promise<void>;
   recvQueue: Promise<void>;
+  recvPending: number;
   /** When the last live frame left, to pace the stream. */
   streamedAt: number;
   /** When the owner last sent interactive input, so post-input frames sharpen promptly. */
@@ -140,7 +200,7 @@ const framesInFlight = 2;
 /** A phone that stops acknowledging still gets about a frame a second. */
 const ackWaitMs = 1000;
 /** How long a stream must be still before the sharp image replaces the last moving one. */
-const settleMs = 180;
+const settleMs = 340;
 /** Pointer moves arrive up to sixty times a second, beside keys and taps. */
 const messagesPerSecond = 240;
 /** Phones and owner pages that have authenticated, and sockets that have not
@@ -278,6 +338,8 @@ export async function createBridge(options: BridgeOptions) {
   const available = !!options.browserFactory || await browserAvailable();
   /** Which browser a managed sign-in opens here: the owner's Chrome as a window, or the hidden bundled one. */
   const managedBrowser = options.browserFactory ? undefined : (await chooseBrowser()).kind;
+  const warmPool = !options.browserFactory && managedBrowser === 'bundled' ? createWarmBrowserPool(!!options.allowLocalUrls) : undefined;
+  let lastPhoneViewport: ViewportRequest | undefined;
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
@@ -348,6 +410,14 @@ export async function createBridge(options: BridgeOptions) {
     if ((!client.authenticated || validClient(client)) && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount < 2_000_000) {
       if (client.e2ee) {
         const channel = client.e2ee;
+        if (channel.encryptJsonSync) {
+          try {
+            client.ws.send(channel.encryptJsonSync(message));
+          } catch {
+            if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
+          }
+          return;
+        }
         client.sendQueue = client.sendQueue.then(async () => {
           if (client.ws.readyState !== WebSocket.OPEN || client.ws.bufferedAmount >= 2_000_000) return;
           const wire = await channel.encryptJson(message);
@@ -434,6 +504,17 @@ export async function createBridge(options: BridgeOptions) {
     body.copy(packet, 4 + meta.length);
     if (client.e2ee) {
       const channel = client.e2ee;
+      if (channel.encryptBinarySync) {
+        try {
+          const encrypted = channel.encryptBinarySync(packet);
+          const wire = Buffer.from(encrypted.buffer, encrypted.byteOffset, encrypted.byteLength);
+          if (client.rtc?.ready && client.rtc.sendBinary(wire)) return;
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.send(wire, { binary: true });
+        } catch {
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
+        }
+        return;
+      }
       client.sendQueue = client.sendQueue.then(async () => {
         if (client.ws.readyState !== WebSocket.OPEN) return;
         const encrypted = await channel.encryptBinary(packet);
@@ -535,6 +616,7 @@ export async function createBridge(options: BridgeOptions) {
     }
     return { removed, protected: protectedCount, requests: list() };
   }
+  let lastProfilePruneAt = -Infinity;
   async function expire() {
     const expiredDevices = devices.prune();
     if (expiredDevices.length) {
@@ -542,11 +624,15 @@ export async function createBridge(options: BridgeOptions) {
       await devices.persist();
       await persistSubscriptions();
     }
-    await profiles.prune().catch(() => {});
+    const currentNow = now();
+    if (profiles.enabled && (options.now !== undefined || currentNow - lastProfilePruneAt >= 1000)) {
+      lastProfilePruneAt = currentNow;
+      await profiles.prune().catch(() => {});
+    }
     let changed = false;
     for (const entry of entries.values()) {
-      if (now() < Date.parse(entry.request.expiresAt)) continue;
-      if (!terminal.has(entry.request.status)) { entry.request.status = 'expired'; entry.request.updatedAt = new Date(now()).toISOString(); changed = true; }
+      if (currentNow < Date.parse(entry.request.expiresAt)) continue;
+      if (!terminal.has(entry.request.status)) { entry.request.status = 'expired'; entry.request.updatedAt = new Date(currentNow).toISOString(); changed = true; }
       // Metadata APIs stay responsive during slow closes. The tracked promise
       // and retained browser reference protect the outcome until cleanup finishes.
       void closeEntry(entry);
@@ -670,9 +756,17 @@ export async function createBridge(options: BridgeOptions) {
     const sharpen = async () => {
       const seen = moving;
       const due = needsStill;
+      if (!due) { run = 0; return; }
+      // Defer heavy still capture while the user is actively interacting so
+      // tap/type responsiveness is never stalled by a slow full-frame encode.
+      const sinceInput = Date.now() - client.lastInputAt;
+      if (sinceInput < 280) {
+        clearTimeout(settle);
+        settle = setTimeout(() => { void sharpen(); }, 280 - sinceInput + 20);
+        return;
+      }
       needsStill = false;
       run = 0;
-      if (!due) return;
       try {
         await waitForRoom(client, isStopped);
         if (!current() || seen !== moving) return;
@@ -703,8 +797,9 @@ export async function createBridge(options: BridgeOptions) {
       // blindly after sending, so browser capture overlaps network transfer and phone decode.
       // When acks are on, `framesInFlight` + link-adaptive quality pace slow links natively.
       const payloadBytes = image.bytes ? image.bytes.length : Math.floor(image.data.length * 0.75);
+      const interactive = Date.now() - client.lastInputAt < 250 && client.ackRttMs <= 30;
       const pace = client.acks
-        ? ackedIntervalMs
+        ? (interactive ? 0 : ackedIntervalMs)
         : Math.max(streamIntervalMs, Math.min(250, payloadBytes / streamBytesPerMs));
       const remaining = pace - (Date.now() - client.streamedAt);
       if (remaining > 0) await sleep(remaining);
@@ -765,7 +860,8 @@ export async function createBridge(options: BridgeOptions) {
         entry.profileId = saved.profile.id;
         void profiles.touch(saved.profile.id).catch(() => {});
       }
-      entry.opening = (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}), ...(entry.profileDir ? { profileDir: entry.profileDir } : {}) });
+      if (viewport) lastPhoneViewport = viewport;
+      entry.opening = (options.browserFactory ?? openBrowser)({ url: entry.request.url, cdpUrl: entry.cdpUrl, allowLocalUrls: !!options.allowLocalUrls, ...(viewport ? { viewport } : {}), ...(entry.profileDir ? { profileDir: entry.profileDir } : {}), ...(!options.browserFactory && !entry.cdpUrl && !entry.profileDir && warmPool ? { warmPool } : {}) });
     }
     const opened = await entry.opening;
     entry.opening = undefined;
@@ -811,11 +907,12 @@ export async function createBridge(options: BridgeOptions) {
       entry.request.status = 'active';
       entry.request.updatedAt = new Date(now()).toISOString();
       broadcast();
+      const tasks: Promise<void>[] = [frame(entry, client)];
       if (entry.browser.inspectForm) {
         client.lastFormUrl = entry.browser.pageUrl;
-        await reportFormState(entry, client, true);
+        tasks.unshift(reportFormState(entry, client, true));
       }
-      await frame(entry, client);
+      await Promise.all(tasks);
       if (active(entry, client)) client.frames = startFrames(entry, client);
     } catch (error) {
       unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined;
@@ -888,7 +985,7 @@ export async function createBridge(options: BridgeOptions) {
           client.ws.close(4003, 'Device encryption key mismatch'); return;
         }
         try {
-          const ephem = await generateEphemeralKeyPair();
+          const ephem = await takeEphemeralKeyPair();
           const serverNonce = randomNonce();
           const session = await deriveE2eeSession({
             role: 'server',
@@ -911,6 +1008,7 @@ export async function createBridge(options: BridgeOptions) {
           // Handshake confirmation goes out first, then `ready` and every subsequent message are encrypted.
           client.ws.send(JSON.stringify({ type: 'e2ee-ready', version: E2EE_VERSION, ephemeralPublicKey: ephem.publicKey, nonce: serverNonce }));
           send(client, { type: 'ready', info, requests: list(), now: new Date(now()).toISOString() });
+          if (!stopping && warmPool) setImmediate(() => { if (!stopping) warmPool.prime(lastPhoneViewport); });
           return;
         } catch {
           client.ws.close(4003, 'Encrypted channel setup failed'); return;
@@ -921,6 +1019,7 @@ export async function createBridge(options: BridgeOptions) {
       client.deviceId = device?.id;
       clearTimeout(client.timer);
       send(client, { type: 'ready', info, requests: list(), now: new Date(now()).toISOString() });
+      if (!stopping && warmPool) setImmediate(() => { if (!stopping) warmPool.prime(lastPhoneViewport); });
       return;
     }
     if (!validClient(client)) return;
@@ -998,12 +1097,10 @@ export async function createBridge(options: BridgeOptions) {
       entry.navigating = true;
       operation = Promise.resolve().then(async () => {
         let ok = false; let notice = 'The website could not be navigated. Check the new image before trying again.';
-        let nextForm: FormState | undefined;
         try {
           if (!supported) throw new Error('Navigation is unavailable.');
           await browser.navigate!(message.direction as 'back' | 'forward' | 'reload');
           ok = true;
-          if (browser.inspectForm) nextForm = await browser.inspectForm().catch(() => undefined);
         } catch (error) {
           if (!supported) notice = 'Navigation is available only in a managed Keep Safe browser.';
           else if (error instanceof BrowserNavigationError) notice = error.reason === 'form'
@@ -1014,11 +1111,12 @@ export async function createBridge(options: BridgeOptions) {
         } finally { entry.navigating = false; }
         if (active(entry, client) && entry.frameEpoch === epoch) {
           send(client, { type: 'navigated', requestId: entry.request.id, navigationId: message.navigationId as string, frameEpoch: epoch, ok, ...(!ok ? { message: notice } : {}) });
-          if (nextForm) {
+          const tasks: Promise<void>[] = [frame(entry, client)];
+          if (ok && browser.inspectForm) {
             client.lastFormUrl = browser.pageUrl;
-            pushFormState(entry, client, nextForm, true);
+            tasks.unshift(reportFormState(entry, client, true));
           }
-          await frame(entry, client);
+          await Promise.all(tasks);
         }
       });
     } else if (message.type === 'inspect-form') {
@@ -1044,6 +1142,9 @@ export async function createBridge(options: BridgeOptions) {
         values.push({ kind: record.kind as FormFieldKind, value: record.value });
       }
       if (!entry.browser.submitForm) throw new Error('This browser does not support guided form sign-in.');
+      clearTimeout(client.formTimer);
+      client.formTimer = undefined;
+      client.lastInputAt = Date.now();
       const submitId = message.submitId;
       const expectedOrigin = message.expectedOrigin;
       const browser = entry.browser;
@@ -1200,6 +1301,10 @@ export async function createBridge(options: BridgeOptions) {
     for (const client of clients) if (client.deviceId === id) { unwatch(client); client.ws.close(4001, 'Phone pairing expired or revoked'); }
     for (const [endpoint, subscription] of subscriptions) if (subscription.deviceId === id) subscriptions.delete(endpoint);
   }
+  const staticTypes: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon' };
+  const compressibleExts = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest']);
+  let cachedStaticRoot: string | undefined;
+  const staticCache = new Map<string, { content: Buffer; gzip?: Buffer; contentType: string; mtimeMs: number; immutable: boolean }>();
   let stopping = false;
   const handler = (request: IncomingMessage, response: ServerResponse) => { void (async () => {
     response.setHeader('Cache-Control', 'no-store');
@@ -1221,22 +1326,51 @@ export async function createBridge(options: BridgeOptions) {
       try { pathname = decodeURIComponent(url.pathname); } catch { throw new HttpError(400, 'Malformed URL path.'); }
       const candidate = resolve(root, `.${pathname}`);
       if (candidate !== root && !candidate.startsWith(`${root}${sep}`)) throw new HttpError(404, 'Not found.');
-      let file = candidate;
-      try { if (!(await stat(file)).isFile()) file = resolve(root, 'index.html'); } catch { file = resolve(root, 'index.html'); }
-      let content: Buffer;
-      try {
-        const canonicalRoot = await realpath(root); const canonicalFile = await realpath(file);
-        if (!canonicalFile.startsWith(`${canonicalRoot}${sep}`)) throw new Error('File outside frontend directory.');
-        content = await readFile(canonicalFile);
-      } catch { throw new HttpError(404, 'Build the web app with npm run build:web first.'); }
-      const types: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon' };
-      response.setHeader('Content-Type', types[extname(file)] ?? 'application/octet-stream');
+      let cached = staticCache.get(candidate);
+      if (cached && !cached.immutable) {
+        try {
+          const infoStat = await stat(candidate);
+          if (!infoStat.isFile() || infoStat.mtimeMs !== cached.mtimeMs) cached = undefined;
+        } catch { cached = undefined; }
+      }
+      if (!cached) {
+        let file = candidate;
+        let fileStat: Awaited<ReturnType<typeof stat>> | undefined;
+        try {
+          const s = await stat(file);
+          if (s.isFile()) fileStat = s;
+          else file = resolve(root, 'index.html');
+        } catch { file = resolve(root, 'index.html'); }
+        let content: Buffer;
+        try {
+          const canonicalRoot = cachedStaticRoot ??= await realpath(root);
+          const canonicalFile = await realpath(file);
+          if (!canonicalFile.startsWith(`${canonicalRoot}${sep}`)) throw new Error('File outside frontend directory.');
+          if (!fileStat) fileStat = await stat(canonicalFile);
+          content = await readFile(canonicalFile);
+        } catch { throw new HttpError(404, 'Build the web app with npm run build:web first.'); }
+        const ext = extname(file);
+        const contentType = staticTypes[ext] ?? 'application/octet-stream';
+        const gzip = compressibleExts.has(ext) && content.length >= 512 ? gzipSync(content, { level: 6 }) : undefined;
+        const immutable = file === candidate && /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.(js|css)$/.test(pathname);
+        const built = { content, gzip, contentType, mtimeMs: Number(fileStat.mtimeMs), immutable };
+        if (staticCache.size < 64) staticCache.set(candidate, built);
+        cached = built;
+      }
+      if (cached.immutable) response.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      response.setHeader('Content-Type', cached.contentType);
       // Older WebKit does not treat 'self' as covering ws:, so a tailnet-hosted
       // page names its own socket origin when the Host header is a plain host.
       const host = request.headers.host;
       const ownSocket = host && /^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$/.test(host) ? ` ws://${host}` : '';
       response.setHeader('Content-Security-Policy', `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*${ownSocket}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`);
-      response.end(content); return;
+      const acceptEncoding = request.headers['accept-encoding'];
+      if (cached.gzip && typeof acceptEncoding === 'string' && acceptEncoding.includes('gzip')) {
+        response.setHeader('Content-Encoding', 'gzip');
+        response.setHeader('Vary', origin ? 'Origin, Accept-Encoding' : 'Accept-Encoding');
+        response.end(cached.gzip); return;
+      }
+      response.end(cached.content); return;
     }
     // Pairing by one-time code. The code is the only credential here, so both
     // routes share the unauthenticated rate bucket and count wrong guesses.
@@ -1444,6 +1578,9 @@ export async function createBridge(options: BridgeOptions) {
       const createdEntry: Entry = { request: item, cdpUrl };
       entries.set(item.id, createdEntry);
       broadcast();
+      if (!stopping && !cdpUrl && !savedProfile && warmPool && [...clients].some(c => c.authenticated)) {
+        warmPool.prime(lastPhoneViewport);
+      }
       const sendNotification = () => {
         const notification = notify(item).catch(() => {});
         notifications.add(notification);
@@ -1617,7 +1754,12 @@ export async function createBridge(options: BridgeOptions) {
         if (entry.controller && action === 'complete') unwatch(entry.controller);
         broadcast();
       }
-      json(response, 200, entry.request); return;
+      json(response, 200, entry.request);
+      if (action === 'complete' && !stopping && warmPool && [...clients].some(c => c.authenticated)) {
+        const replenish = setTimeout(() => { if (!stopping) warmPool.prime(lastPhoneViewport); }, 40);
+        replenish.unref();
+      }
+      return;
     }
     const pushAction = /^\/api\/push\/(subscribe|status|unsubscribe)$/.exec(url.pathname);
     if (pushAction && request.method === 'POST') {
@@ -1663,7 +1805,7 @@ export async function createBridge(options: BridgeOptions) {
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
   sockets.on('connection', ws => {
-    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
+    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), recvPending: 0, count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });
@@ -1691,11 +1833,31 @@ export async function createBridge(options: BridgeOptions) {
       if (++client.count > messagesPerSecond) { ws.close(4029, 'Input rate exceeded'); return; }
       let message: Record<string, unknown> | undefined;
       try { const parsed: unknown = JSON.parse(Buffer.from(raw as Buffer).toString()); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) message = parsed as Record<string, unknown>; } catch { /* Reported in order, below. */ }
-      if (client.authenticated && !client.e2ee) {
+      if (client.authenticated && !client.e2ee && client.recvPending === 0) {
         dispatch(message);
         return;
       }
+      if (client.authenticated && client.e2ee?.decryptJsonSync && client.recvPending === 0) {
+        if (!message || message.type !== 'enc') {
+          client.ws.close(4003, 'Encrypted channel required');
+          return;
+        }
+        let decrypted: unknown;
+        try {
+          decrypted = client.e2ee.decryptJsonSync(message);
+        } catch {
+          client.ws.close(4003, 'Encrypted channel verification failed');
+          return;
+        }
+        if (!decrypted || typeof decrypted !== 'object' || Array.isArray(decrypted)) {
+          client.ws.close(4003, 'Encrypted channel verification failed');
+          return;
+        }
+        dispatch(decrypted as Record<string, unknown>);
+        return;
+      }
       // Serialize auth/handshake and E2EE decryption so monotonic sequence numbers never race.
+      client.recvPending++;
       client.recvQueue = client.recvQueue.then(async () => {
         if (stopping || client.ws.readyState !== WebSocket.OPEN) return;
         if (!client.authenticated) {
@@ -1709,7 +1871,7 @@ export async function createBridge(options: BridgeOptions) {
           }
           let decrypted: unknown;
           try {
-            decrypted = await client.e2ee.decryptJson(message);
+            decrypted = client.e2ee.decryptJsonSync ? client.e2ee.decryptJsonSync(message) : await client.e2ee.decryptJson(message);
           } catch {
             client.ws.close(4003, 'Encrypted channel verification failed');
             return;
@@ -1724,6 +1886,8 @@ export async function createBridge(options: BridgeOptions) {
         dispatch(message);
       }).catch(() => {
         if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel verification failed');
+      }).finally(() => {
+        client.recvPending--;
       });
     });
     ws.on('close', () => { clearTimeout(client.timer); unwatch(client); clients.delete(client); for (const waiter of [...client.ackWaiters]) waiter(); });
@@ -1756,7 +1920,10 @@ export async function createBridge(options: BridgeOptions) {
       clearInterval(expiryTimer);
       clearInterval(heartbeat);
       for (const client of clients) { clearTimeout(client.timer); unwatch(client); client.ws.terminate(); }
-      await Promise.all([...entries.values()].map(async entry => { if (entry.opening) { try { entry.browser = await entry.opening; } catch { /* Failed startup. */ } } await closeEntry(entry); }));
+      await Promise.all([
+        warmPool?.close(),
+        ...[...entries.values()].map(async entry => { if (entry.opening) { try { entry.browser = await entry.opening; } catch { /* Failed startup. */ } } await closeEntry(entry); }),
+      ]);
       await new Promise<void>(resolve => sockets.close(() => resolve()));
       await Promise.all([server, ...extraServers.filter(extra => listening.includes(extra.host)).map(extra => extra.server)].map(item => new Promise<void>(resolve => { item.close(() => resolve()); item.closeAllConnections(); })));
       await devices.close();

@@ -132,10 +132,11 @@ export function probeWebpSupport(): void {
 }
 
 export function supportsWebp(): boolean {
+  if (!webpProbed && (typeof Image === "function" || typeof document !== "undefined")) {
+    probeWebpSupport();
+  }
   return webpSupported;
 }
-
-if (typeof Image === "function" || typeof document !== "undefined") probeWebpSupport();
 
 /** Splits a binary frame into what it says about itself and its encoded image. */
 export function readBinaryFrame(data: unknown): { header: FrameHeader; image: Blob } | null {

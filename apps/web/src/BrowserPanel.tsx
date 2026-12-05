@@ -43,41 +43,8 @@ import { doubtText, siteDoubt } from "./lookalike";
 import { SavedLogins } from "./SavedLogins";
 import { isProviderOrigin, loginOrigin, savedOrigins } from "./vault";
 
-export function AgentMark({
-  name,
-  small = false,
-}: {
-  name: string;
-  small?: boolean;
-}) {
-  const claude = /claude/i.test(name);
-  const codex = /codex/i.test(name);
-  return (
-    <span
-      className={`agent-mark ${claude ? "claude" : codex ? "codex" : "gravity"} ${small ? "small" : ""}`}
-      aria-hidden="true"
-    >
-      {claude ? "\u2733" : codex ? "\u2318" : "A"}
-    </span>
-  );
-}
-
-export function domain(url: string) {
-  try {
-    const parsed = new URL(url);
-    return parsed.hostname || parsed.protocol.replace(/:$/, "") || url;
-  } catch {
-    return url;
-  }
-}
-
-export function timeLeft(expiresAt: string, now: number) {
-  const seconds = Math.max(
-    0,
-    Math.ceil((new Date(expiresAt).getTime() - now) / 1000),
-  );
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
+import { AgentMark, domain, timeLeft } from "./request-helpers";
+export { AgentMark, domain, timeLeft };
 
 interface Props {
   request: LoginRequest;
@@ -260,7 +227,7 @@ export function BrowserPanel({
     observer.observe(element);
     return () => { clearTimeout(timer); observer.disconnect(); };
   }, [live, request.id, workspace.setViewport, workspace.browserPaused, workspace.navigationBusy, fullScreen, showingForm]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     workspace.watch(active && !isDemo && !expired ? request.id : null);
     return () => workspace.watch(null);
   }, [active, isDemo, request.id, workspace.watch, expired]);
@@ -809,63 +776,66 @@ export function BrowserPanel({
             <h3>Loading website…</h3>
             <p>Waiting for the browser to confirm navigation and show a fresh image. Then choose a field again before typing.</p>
           </div>
-        ) : showingForm && activeForm ? (
-          <LoginFormCard
-            formState={activeForm}
-            requestUrl={request.url}
-            busy={workspace.formBusy}
-            disabled={!canInput || busy}
-            onSubmit={async (values, expectedOrigin) => {
-              const result = await workspace.submitForm(values, expectedOrigin);
-              if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
-              return result;
-            }}
-            onSso={async (provider, expectedOrigin) => {
-              const result = await workspace.startSso(provider, expectedOrigin);
-              if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
-              return result;
-            }}
-            onOpenBrowser={() => setManualBrowser(true)}
-            canKeepSignedIn={workspace.info?.siteProfilesAvailable === true}
-            onHandBack={(keepSignedIn) => onAction(request.id, "complete", keepSignedIn ? { keepSignedIn } : undefined)}
-            onFocusForm={onToolFocus}
-            onBlurForm={onToolBlur}
-          />
         ) : (
-          <div className="remote-screen" ref={stage}>
-            {liveFrame ? <div className="remote-page" style={lift ? { transform: `translateY(${-lift}px)` } : undefined}>
-              <RemoteSurface frame={liveFrame} screen={workspace.screen} enabled={canInput} controlIdentity={workspace.connection} display={displaySize} onTap={tapped} selecting={selecting}
-                alt={liveFrame.addressInView
-                  ? "Live Chrome window, with its address bar at the top. Tap to click, or swipe inside the image to scroll the website."
-                  : liveFrame.gestures
-                  ? `Live browser on ${domain(liveFrame.url)}. Touch it as you would the website itself. Pinch with two fingers to zoom.`
-                  : `Live browser on ${domain(liveFrame.url)}. Tap to click, or swipe inside the image to scroll the website.`}
-                send={workspace.send} />
-            </div> : (
-              <div className="browser-state">
-                <LoaderCircle className="spin" size={30} />
-                <h3>
-                  {workspace.info?.browserAvailable === false
-                    ? "Browser needs a moment."
-                    : "Opening your browser\u2026"}
-                </h3>
-                <p>
-                  {workspace.info?.browserAvailable === false
-                    ? "Check that Chromium is installed and the bridge can reach your agent\u2019s browser."
-                    : "Connecting securely to your computer. Your live session will appear here."}
-                </p>
-              </div>
-            )}
-            {taps.map(tap => <span key={tap.id} className="tap-ripple" style={{ left: tap.x, top: tap.y }} aria-hidden="true" />)}
-            {/* Floats over the page: a notice must never resize the website. */}
-            <p className="tool-notice" role="status" aria-live="polite">{toolNotice}</p>
-            {liveFrame && workspace.status !== "connected" ? (
-              <div className="reconnect-cover">
-                <LoaderCircle className="spin" size={24} />
-                <span>Reconnecting to your browser…</span>
-              </div>
+          <>
+            {showingForm && activeForm ? (
+              <LoginFormCard
+                formState={activeForm}
+                requestUrl={request.url}
+                busy={workspace.formBusy}
+                disabled={!canInput || busy}
+                onSubmit={async (values, expectedOrigin) => {
+                  const result = await workspace.submitForm(values, expectedOrigin);
+                  if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
+                  return result;
+                }}
+                onSso={async (provider, expectedOrigin) => {
+                  const result = await workspace.startSso(provider, expectedOrigin);
+                  if (result.state && ["otp", "signed-in"].includes(result.state.stage)) setManualBrowser(false);
+                  return result;
+                }}
+                onOpenBrowser={() => setManualBrowser(true)}
+                canKeepSignedIn={workspace.info?.siteProfilesAvailable === true}
+                onHandBack={(keepSignedIn) => onAction(request.id, "complete", keepSignedIn ? { keepSignedIn } : undefined)}
+                onFocusForm={onToolFocus}
+                onBlurForm={onToolBlur}
+              />
             ) : null}
-          </div>
+            <div className="remote-screen" ref={stage} hidden={showingForm && !!activeForm}>
+              {liveFrame ? <div className="remote-page" style={lift ? { transform: `translateY(${-lift}px)` } : undefined}>
+                <RemoteSurface frame={liveFrame} screen={workspace.screen} enabled={!showingForm && canInput} controlIdentity={workspace.connection} display={displaySize} onTap={tapped} selecting={selecting}
+                  alt={liveFrame.addressInView
+                    ? "Live Chrome window, with its address bar at the top. Tap to click, or swipe inside the image to scroll the website."
+                    : liveFrame.gestures
+                    ? `Live browser on ${domain(liveFrame.url)}. Touch it as you would the website itself. Pinch with two fingers to zoom.`
+                    : `Live browser on ${domain(liveFrame.url)}. Tap to click, or swipe inside the image to scroll the website.`}
+                  send={workspace.send} />
+              </div> : (
+                <div className="browser-state">
+                  <LoaderCircle className="spin" size={30} />
+                  <h3>
+                    {workspace.info?.browserAvailable === false
+                      ? "Browser needs a moment."
+                      : "Opening your browser\u2026"}
+                  </h3>
+                  <p>
+                    {workspace.info?.browserAvailable === false
+                      ? "Check that Chromium is installed and the bridge can reach your agent\u2019s browser."
+                      : "Connecting securely to your computer. Your live session will appear here."}
+                  </p>
+                </div>
+              )}
+              {taps.map(tap => <span key={tap.id} className="tap-ripple" style={{ left: tap.x, top: tap.y }} aria-hidden="true" />)}
+              {/* Floats over the page: a notice must never resize the website. */}
+              <p className="tool-notice" role="status" aria-live="polite">{toolNotice}</p>
+              {liveFrame && workspace.status !== "connected" ? (
+                <div className="reconnect-cover">
+                  <LoaderCircle className="spin" size={24} />
+                  <span>Reconnecting to your browser…</span>
+                </div>
+              ) : null}
+            </div>
+          </>
         )}
         {active &&
         liveFrame &&
