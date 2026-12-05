@@ -6,6 +6,11 @@
 
 ## 5 December 2026
 
+### Security hardening (0.15.2)
+
+- **The pairing QR code now names the computer's encryption key.** Until now the phone learned the computer's key from the pairing answer, which crosses the tunnel. A tunnel that rewrote that answer could give the phone its own key and read the live view, typing and saved-login fills the phone encrypted afterwards. The link and QR code now carry a fingerprint of the key, read off your screen, and the phone keeps no other key.
+- **A new phone's key is encrypted to that phone.** The pairing answer used to carry the phone's device key in the clear inside the tunnel. A phone that pairs now gets it encrypted to its own key, so whoever carries the answer cannot read or use it.
+
 ### Sign-in on DNS64 networks (0.15.1)
 
 - **Websites without IPv6 would not open on a DNS64 network.** Such a network answers a website that has only IPv4 addresses, such as x.com, with a NAT64 address as well (`64:ff9b::ac42:e3` for `172.66.0.227`). The bridge treated the whole NAT64 prefix as reserved and refused the website, and the phone showed only "The requested action was not accepted". A well-known-prefix NAT64 address is now as public as the IPv4 address it carries, so one carrying a private address is still refused.

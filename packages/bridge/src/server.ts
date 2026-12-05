@@ -19,11 +19,13 @@ import { validRtcCandidate, validRtcSdp, type RtcPeer, type RtcPeerFactory } fro
 import {
   deriveE2eeSession,
   E2EE_VERSION,
+  e2eeKeyFingerprint,
   generateE2eeKeyPair,
   generateEphemeralKeyPair,
   isValidE2eeNonce,
   isValidE2eePublicKey,
   randomNonce,
+  sealPairingSecret,
   type E2eeKeyPairData,
   type E2eeSession,
 } from '../../shared/src/e2ee';
@@ -273,6 +275,9 @@ export async function createBridge(options: BridgeOptions) {
   const profiles = await createSiteProfileStore(options.profilesDir, now);
   await profiles.prune();
   const e2eeKeys = options.e2ee ?? await generateE2eeKeyPair();
+  /** Carried in every pairing link and QR code, so a phone checks the key the
+   * network hands it against the one on this computer's screen. */
+  const e2eeFingerprint = await e2eeKeyFingerprint(e2eeKeys.publicKey);
   const subscriptionsWriter = atomicJsonWriter(options.subscriptionsFile);
   const persistSubscriptions = () => subscriptionsWriter.write([...subscriptions.values()]);
   const available = !!options.browserFactory || await browserAvailable();
@@ -293,7 +298,7 @@ export async function createBridge(options: BridgeOptions) {
     const address = options.link ? options.link.url() : options.publicUrl ?? localUrl;
     if (!address) return undefined;
     const link = new URL(options.appUrl ?? address);
-    link.hash = new URLSearchParams({ pair: code, ...(link.origin === new URL(address).origin ? {} : { bridge: address }) }).toString();
+    link.hash = new URLSearchParams({ pair: code, ...(link.origin === new URL(address).origin ? {} : { bridge: address }), key: e2eeFingerprint }).toString();
     return link.href;
   };
   const pairingCodes = new Map<string, { expiresAt: number; claimed?: { name: string; at: number } }>();
@@ -1252,6 +1257,9 @@ export async function createBridge(options: BridgeOptions) {
       const found = pairingFrom(request, body.code);
       const name = safeText(body.name, 'Device name', 80, 'Phone');
       const e2eePublicKey = body.e2eePublicKey === undefined ? undefined : (isValidE2eePublicKey(body.e2eePublicKey) ? body.e2eePublicKey : (() => { throw new HttpError(400, 'Invalid device encryption key.'); })());
+      // A phone that can open it gets its new key encrypted to its own public
+      // key, so the tunnel that carries this answer never sees the key itself.
+      const sealed = body.sealed === true && !!e2eePublicKey;
       if (!found || found.item.claimed || now() >= found.item.expiresAt) throw new HttpError(401, 'This pairing code is not valid any more. Create a fresh one on your computer.');
       // Single use: mark before the first await so a second claim cannot race it.
       const claim = { name, at: now() };
@@ -1280,11 +1288,18 @@ export async function createBridge(options: BridgeOptions) {
       }
       const pairing = devicePairing.then(() => devices.pair(name, e2eePublicKey));
       devicePairing = pairing.then(() => {}, () => {});
+      let pairedId: string | undefined;
       try {
         const paired = await pairing;
+        pairedId = paired.device.id;
+        const answer = sealed && e2eePublicKey
+          ? { device: paired.device, sealedToken: await sealPairingSecret({ localStaticPrivate: e2eeKeys.privateKey, remoteStaticPublic: e2eePublicKey, bridgePublicKey: e2eeKeys.publicKey, devicePublicKey: e2eePublicKey, deviceId: paired.device.id, code: found.code }, paired.token) }
+          : paired;
         pairingFailures = 0;
-        json(response, 201, { ...paired, info });
+        json(response, 201, { ...answer, info });
       } catch (error) {
+        // A phone that never received its key must not stay paired.
+        if (pairedId && devices.remove(pairedId)) await devices.persist().catch(() => {});
         if (found.item.claimed === claim) found.item.claimed = undefined;
         throw new HttpError(/already paired/.test((error as Error).message) ? 429 : 500, /already paired/.test((error as Error).message) ? (error as Error).message : 'The phone could not be paired. Try again.');
       }

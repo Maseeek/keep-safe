@@ -3,12 +3,15 @@ import { createScreen, readBinaryFrame, supportsWebp, type Screen } from "./scre
 import { onPhoneClock } from "./clock";
 import {
   deriveE2eeSession,
+  e2eeKeyFingerprint,
   E2EE_VERSION,
   generateE2eeKeyPair,
   generateEphemeralKeyPair,
+  isValidE2eeFingerprint,
   isValidE2eeNonce,
   isValidE2eePrivateJwk,
   isValidE2eePublicKey,
+  openPairingSecret,
   randomNonce,
   type E2eeSession,
 } from "../../../packages/shared/src/e2ee";
@@ -95,8 +98,10 @@ export class BridgeError extends Error {
   }
 }
 
-/** What a pairing link or scanned QR code carries. Never the owner token. */
-export interface PairingInvite { url: string; code: string }
+/** What a pairing link or scanned QR code carries. Never the owner token.
+ * `key` names the computer's encryption key, so the phone can check the key
+ * the network hands it against the one on the computer's screen. */
+export interface PairingInvite { url: string; code: string; key?: string }
 
 /** Accepts a pairing link, or a bare code when the page itself came from the bridge. */
 export function parseInvite(text: string, fallbackUrl?: string): PairingInvite | null {
@@ -109,7 +114,10 @@ export function parseInvite(text: string, fallbackUrl?: string): PairingInvite |
     const link = new URL(value);
     const params = new URLSearchParams(link.hash.slice(1));
     const code = clean(params.get("pair"));
-    if (code) return { url: validateBridgeUrl(params.get("bridge") || link.origin), code };
+    const key = params.get("key");
+    // A key that is there but malformed is a damaged link, not an older one.
+    if (code && key !== null && !isValidE2eeFingerprint(key)) return null;
+    if (code) return { url: validateBridgeUrl(params.get("bridge") || link.origin), code, ...(key !== null ? { key } : {}) };
   } catch { /* Not a link: try it as a code. */ }
   const code = clean(value);
   if (!code || !fallbackUrl) return null;
@@ -1248,6 +1256,8 @@ export function useWorkspace(onError: (message: string) => void) {
       const existing = currentConnection.current ?? previousPairing.current;
       const again = await relinkProof(existing, invite.code, url);
       const localE2ee = existing?.e2ee ?? (globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined);
+      // A link that names the computer's key can only be checked with keys of the phone's own.
+      if (invite.key && !localE2ee) throw new Error("This browser cannot check which computer it is pairing with. Open the link in an up-to-date browser.");
       let response: Response;
       try {
         response = await fetch(`${url}/api/pair`, {
@@ -1256,20 +1266,35 @@ export function useWorkspace(onError: (message: string) => void) {
             code: invite.code,
             name: name.trim().slice(0, 60) || defaultDeviceName(),
             ...(again ? { device: again } : {}),
-            ...(localE2ee ? { e2eePublicKey: localE2ee.publicKey } : {}),
+            ...(localE2ee ? { e2eePublicKey: localE2ee.publicKey, sealed: true } : {}),
           }),
           credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(15000),
         });
       } catch {
         throw new Error("Could not reach your computer. Check that it is awake and online, then run keep-safe pair there for a fresh code.");
       }
-      const body = (await response.json().catch(() => ({}))) as Partial<DevicePairResult> & { error?: string; relinked?: boolean; info?: BridgeInfo };
+      const body = (await response.json().catch(() => ({}))) as Partial<DevicePairResult> & { error?: string; relinked?: boolean; info?: BridgeInfo; sealedToken?: unknown };
       if (response.status === 404) throw new Error("Keep Safe on your computer is out of date. Update it, then pair again.");
       if (!response.ok) throw new Error(body.error || "That code did not work. Create a fresh one on your computer.");
+      // The network says which key the computer has; the link, read off the
+      // computer's own screen, says which key it must be. Only that one is kept.
+      const bridgeKey = body.info?.e2eePublicKey;
+      if (invite.key && !(isValidE2eePublicKey(bridgeKey) && await e2eeKeyFingerprint(bridgeKey).catch(() => "") === invite.key))
+        throw new Error("That computer could not prove it is the one showing this code, so nothing was saved. Run keep-safe pair there for a fresh code.");
       // Nothing of this phone's has been sent so far, and nothing is unless this holds.
       if (body.relinked && !(existing && again && await relinkConfirmed(existing, invite.code, url, body)))
         throw new Error("That link is not from the computer this phone is paired with, so it was not used.");
-      const token = body.relinked ? existing?.token : body.token;
+      let token = body.relinked ? existing?.token : body.token;
+      if (!body.relinked && (body.sealedToken !== undefined || invite.key)) {
+        // A computer that names its key in the link also encrypts the phone's
+        // new key to this phone. A plain key in that answer was readable on the
+        // way here, so it is not taken.
+        token = localE2ee && body.device && typeof body.device.id === "string" && isValidE2eePublicKey(bridgeKey) && body.token === undefined
+          ? await openPairingSecret({ localStaticPrivate: localE2ee.privateKey, remoteStaticPublic: bridgeKey, bridgePublicKey: bridgeKey, devicePublicKey: localE2ee.publicKey, deviceId: body.device.id, code: invite.code }, body.sealedToken).catch(() => undefined)
+          : undefined;
+        if (!token || !/^[a-f0-9]{64}$/.test(token))
+          throw new Error("Your computer\u2019s answer could not be opened by this phone, so nothing was saved. Run keep-safe pair there for a fresh code.");
+      }
       if (!body.device || !token || !Number.isFinite(Date.parse(body.device.expiresAt)))
         throw new Error("Your computer sent an unexpected answer. Update Keep Safe there and try again.");
       if (attempt !== connectionAttempt.current) throw new Error("Pairing was replaced by a newer attempt.");

@@ -137,9 +137,85 @@ async function importPublicKey(encoded: string): Promise<CryptoKey> {
   return subtle().importKey('raw', asBufferSource(raw), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
 }
 
-async function importPrivateKey(jwk: JsonWebKey): Promise<CryptoKey> {
-  if (!isValidE2eePrivateJwk(jwk)) throw new Error('Invalid E2EE private key.');
-  return subtle().importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+/** A private key is either stored as a JWK (the bridge's config) or held as a
+ * non-extractable key the phone cannot hand out even to its own scripts. */
+export type E2eePrivateKey = JsonWebKey | CryptoKey;
+
+function isCryptoKey(value: unknown): value is CryptoKey {
+  return typeof CryptoKey !== 'undefined' && value instanceof CryptoKey;
+}
+
+async function importPrivateKey(key: E2eePrivateKey): Promise<CryptoKey> {
+  if (isCryptoKey(key)) {
+    const algorithm = key.algorithm as EcKeyAlgorithm;
+    if (key.type !== 'private' || algorithm.name !== 'ECDH' || algorithm.namedCurve !== 'P-256' || !key.usages.includes('deriveBits')) throw new Error('Invalid E2EE private key.');
+    return key;
+  }
+  if (!isValidE2eePrivateJwk(key)) throw new Error('Invalid E2EE private key.');
+  return subtle().importKey('jwk', key, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+}
+
+/** The first 128 bits of SHA-256 over a bridge's raw public key. Pairing links
+ * and QR codes carry it, so a phone can tell whether the key it is handed over
+ * the network is the one shown on the computer's screen. */
+export async function e2eeKeyFingerprint(publicKey: string): Promise<string> {
+  if (!isValidE2eePublicKey(publicKey)) throw new Error('Invalid E2EE public key.');
+  const digest = new Uint8Array(await subtle().digest('SHA-256', asBufferSource(fromBase64Url(publicKey))));
+  return toBase64Url(digest.subarray(0, 16));
+}
+
+export function isValidE2eeFingerprint(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{22}$/.test(value);
+}
+
+/** What both ends of a pairing know: their static keys, the phone's new ID and
+ * the one-time code. */
+export interface PairingSealInput {
+  localStaticPrivate: E2eePrivateKey;
+  remoteStaticPublic: string;
+  bridgePublicKey: string;
+  devicePublicKey: string;
+  deviceId: string;
+  code: string;
+}
+
+export interface SealedSecret { iv: string; ct: string }
+
+async function pairingKey(input: PairingSealInput): Promise<{ key: CryptoKey; aad: Uint8Array }> {
+  const api = subtle();
+  const [localPrivate, remotePublic] = await Promise.all([importPrivateKey(input.localStaticPrivate), importPublicKey(input.remoteStaticPublic)]);
+  const bits = await api.deriveBits({ name: 'ECDH', public: remotePublic }, localPrivate, 256);
+  const aad = encoder.encode(`keep-safe-pair-v1|${input.deviceId}|${input.bridgePublicKey}|${input.devicePublicKey}|${input.code}`);
+  const salt = await api.digest('SHA-256', asBufferSource(aad));
+  const base = await api.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  const key = await api.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt, info: asBufferSource(encoder.encode('keep-safe-pair-token-v1')) },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  return { key, aad };
+}
+
+/** Encrypts a new phone's key to that phone, so a tunnel that carries the
+ * pairing answer never sees it. Only the holder of the phone's private key and
+ * the bridge's private key can derive the AES key. */
+export async function sealPairingSecret(input: PairingSealInput, secret: string): Promise<SealedSecret> {
+  const { key, aad } = await pairingKey(input);
+  const iv = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(iv);
+  const ct = new Uint8Array(await subtle().encrypt({ name: 'AES-GCM', iv: asBufferSource(iv), additionalData: asBufferSource(aad) }, key, asBufferSource(encoder.encode(secret))));
+  return { iv: toBase64Url(iv), ct: toBase64Url(ct) };
+}
+
+export async function openPairingSecret(input: PairingSealInput, sealed: unknown): Promise<string> {
+  if (!sealed || typeof sealed !== 'object' || Array.isArray(sealed)) throw new Error('Invalid sealed secret.');
+  const { iv, ct } = sealed as Record<string, unknown>;
+  if (typeof iv !== 'string' || !/^[A-Za-z0-9_-]{16}$/.test(iv) || typeof ct !== 'string' || !/^[A-Za-z0-9_-]{22,400}$/.test(ct)) throw new Error('Invalid sealed secret.');
+  const { key, aad } = await pairingKey(input);
+  const plain = await subtle().decrypt({ name: 'AES-GCM', iv: asBufferSource(fromBase64Url(iv)), additionalData: asBufferSource(aad) }, key, asBufferSource(fromBase64Url(ct)));
+  return decoder.decode(plain);
 }
 
 function buildIv(direction: 'c2s' | 's2c', seq: number): Uint8Array {
@@ -170,7 +246,7 @@ export interface E2eeSession {
 export interface DeriveSessionInput {
   role: 'client' | 'server';
   deviceId: string;
-  localStaticPrivate: JsonWebKey;
+  localStaticPrivate: E2eePrivateKey;
   remoteStaticPublic: string;
   localEphemeralPrivate: CryptoKey;
   remoteEphemeralPublic: string;

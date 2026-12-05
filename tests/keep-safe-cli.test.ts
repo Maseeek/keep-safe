@@ -12,6 +12,7 @@ import { WebSocket } from 'ws';
 import { startLoginFixture } from './fixtures/login-site';
 import { waitForPhone } from '../packages/cli/src/pairing';
 import { qrHtml, svgQr, terminalQr } from '../packages/cli/src/qr';
+import { e2eeKeyFingerprint } from '../packages/shared/src/e2ee';
 
 const bin = resolve('bin/keep-safe.mjs');
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -70,7 +71,8 @@ describe('keep-safe command', () => {
     const { invitation } = JSON.parse(invited.stdout) as { invitation: { code: string; display: string; link: string; desktopUrl: string } };
     expect(invitation.code).toMatch(/^[A-Z2-9]{8}$/);
     expect(invitation.display).toBe(`${invitation.code.slice(0, 4)}-${invitation.code.slice(4)}`);
-    expect(invitation.link).toBe(`http://127.0.0.1:${port}/#pair=${invitation.code}`);
+    const fingerprint = async () => e2eeKeyFingerprint((JSON.parse(await readFile(join(directory, 'config.json'), 'utf8')) as { e2ee: { publicKey: string } }).e2ee.publicKey);
+    expect(invitation.link).toBe(`http://127.0.0.1:${port}/#pair=${invitation.code}&key=${await fingerprint()}`);
     expect(invitation.desktopUrl).toBe(`http://127.0.0.1:${port}/#qr=${invitation.code}`);
 
     const config = JSON.parse(await readFile(join(directory, 'config.json'), 'utf8')) as { ownerToken: string; agentToken: string };
@@ -95,7 +97,7 @@ describe('keep-safe command', () => {
     const withHtml = JSON.parse((await run(['pair', '--json', '--no-open', '--html', htmlFile, ...common])).stdout) as { html: string; invitation: { link: string } };
     expect(withHtml.html).toBe(htmlFile);
     const page = await readFile(htmlFile, 'utf8');
-    expect(page).toContain(withHtml.invitation.link);
+    expect(page).toContain(withHtml.invitation.link.replaceAll('&', '&#38;'));
     expect(page).not.toContain(config.ownerToken);
     expect(page).not.toContain(config.agentToken);
     expect((await stat(htmlFile)).mode & 0o077).toBe(0);
@@ -123,7 +125,8 @@ setInterval(() => {}, 1000);
     expect(JSON.parse(started.stdout)).toMatchObject({ started: true, route: { kind: 'cloudflare', publicUrl: 'https://fake-link-1.trycloudflare.com', appUrl: 'https://keep-safe-eight.vercel.app' } });
 
     const { invitation } = JSON.parse((await run(['pair', '--json', '--no-open', ...common], env)).stdout) as { invitation: { code: string; link: string; desktopUrl: string } };
-    expect(invitation.link).toBe(`https://keep-safe-eight.vercel.app/#pair=${invitation.code}&bridge=${encodeURIComponent('https://fake-link-1.trycloudflare.com')}`);
+    const { e2ee } = JSON.parse(await readFile(join(directory, 'config.json'), 'utf8')) as { e2ee: { publicKey: string } };
+    expect(invitation.link).toBe(`https://keep-safe-eight.vercel.app/#pair=${invitation.code}&bridge=${encodeURIComponent('https://fake-link-1.trycloudflare.com')}&key=${await e2eeKeyFingerprint(e2ee.publicKey)}`);
     expect(invitation.desktopUrl).toBe(`http://127.0.0.1:${port}/#qr=${invitation.code}`);
     // The hosted app may call this bridge; the code alone pairs the phone.
     const claimed = await fetch(`http://127.0.0.1:${port}/api/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'https://keep-safe-eight.vercel.app' }, body: JSON.stringify({ code: invitation.code }) });
