@@ -36,7 +36,7 @@ A bridge older than 0.4.0 takes taps and swipe scrolling only, without momentum 
 
 Managed browsers also have **Back**, **Forward** and **Reload** above the page. Reload never resends a form. Navigation clears unsent text and waits for a fresh image.
 
-If the app goes to the background, viewing and input pause and unsent text is cleared. The website keeps running on your computer and the request keeps its deadline. When you return, choose **Resume browser**.
+If the app goes to the background, viewing and input pause and unsent text is cleared. The website keeps running on your computer and the request keeps its deadline. When you return, choose **Resume browser**. If you came back to approve a request, **Approve & open** opens the browser straight away, with no separate resume.
 
 ## Form and live browser
 

@@ -1,5 +1,9 @@
 # Change history
 
+## Unreleased
+
+- **Approve & open asked for a second tap.** If the phone app had been in the background, for example while you opened the notification, approving a request showed "Browser paused" and you had to tap **Resume browser** too. Tapping Approve on the phone now opens the browser directly. Coming back to the app on its own still does not resume, and neither does an approval from another device.
+
 ## 5 December 2026
 
 ### Native-density live view with WebP stills and adaptive streaming (0.15.0)
