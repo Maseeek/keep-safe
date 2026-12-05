@@ -160,6 +160,9 @@ export function BrowserPanel({
   const doubtNotice = doubt && !isDemo ? doubtText(doubt) : null;
 
   const live = active && !isDemo;
+  /** The phone has lost its computer, so the main action is off. Said beside it,
+   * since the banner may be scrolled away. Not while a first socket is opening. */
+  const offline = !isDemo && workspace.status !== "connected" && (workspace.status !== "connecting" || !!workspace.error);
   const activeForm = live && workspace.formState?.requestId === request.id ? workspace.formState.state : null;
   const offersProvider = !!activeForm?.origin && !!activeForm?.providers?.some(option => !isProviderOrigin(option.provider, activeForm.origin));
   // A form names its site, or says it is still loading. An older bridge that
@@ -1119,6 +1122,7 @@ export function BrowserPanel({
         </div>
       ) : null}
       {!finished && !expired ? (
+        <>
         <div className="session-actions">
           <button
             ref={denyTrigger}
@@ -1157,6 +1161,17 @@ export function BrowserPanel({
             {!busy ? <ArrowRight size={16} /> : null}
           </button>
         </div>
+        {offline ? (
+          <p className="session-offline" role="status">
+            <span>
+              {workspace.error || (workspace.status === "error"
+                ? "This phone is not connected to your computer."
+                : `Waiting for your computer to connect. ${active ? "Done" : "Approve"} works once it does.`)}
+            </span>
+            <button type="button" className="text-link" onClick={workspace.reconnect}>Try again</button>
+          </p>
+        ) : null}
+        </>
       ) : (
         <button className="button button-light closed-back" onClick={onBack}>
           Back to inbox <ArrowRight size={15} />
