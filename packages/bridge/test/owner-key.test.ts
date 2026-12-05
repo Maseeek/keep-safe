@@ -52,7 +52,24 @@ describe('the owner key', () => {
       expect(await socketAuth(bridge.url, ownerToken, headers)).toEqual({ code: 4001 });
     }
     expect(await socketAuth(bridge.url, ownerToken, {})).toEqual({ ready: true });
-    // The agent key still reaches a bridge through a tunnel, for an agent that runs elsewhere.
-    expect(await call(bridge.url, '/api/status', { Authorization: `Bearer ${agentToken}`, Host: 'some-words.trycloudflare.com', 'Cf-Connecting-Ip': '203.0.113.9' })).toBe(200);
+  });
+});
+
+describe('the agent key', () => {
+  it('works only on this computer, where the browser it is handed back is', async () => {
+    const bridge = await start();
+    const agent = { Authorization: `Bearer ${agentToken}` };
+    const request = JSON.stringify({ agent: 'Leaked key', title: 'Sign in', url: 'https://example.com/login' });
+    expect(await call(bridge.url, '/api/status', agent)).toBe(200);
+    expect(await call(bridge.url, '/api/status', { ...agent, Host: `localhost:${bridge.port}` })).toBe(200);
+    for (const headers of <Array<Record<string, string>>>[
+      { Host: 'some-words.trycloudflare.com', 'Cf-Connecting-Ip': '203.0.113.9' },
+      { 'X-Forwarded-For': '203.0.113.9' },
+      { Host: 'desk.tail1234.ts.net', 'Tailscale-User-Login': 'someone@example.com' },
+    ]) {
+      expect(await call(bridge.url, '/api/status', { ...agent, ...headers })).toBe(403);
+      // A copy of the key cannot put a sign-in request on the owner's phone.
+      expect(await call(bridge.url, '/api/requests', { ...agent, ...headers }, request)).toBe(403);
+    }
   });
 });

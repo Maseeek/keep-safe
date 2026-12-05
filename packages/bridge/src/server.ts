@@ -191,6 +191,7 @@ function onThisComputer(request: IncomingMessage) {
 function throughProxy(request: IncomingMessage) { return forwardedHeaders.some(name => request.headers[name] !== undefined); }
 const pairAgainEncrypted = 'Pair this phone again from your computer. A phone that reaches it through a tunnel must use an encrypted connection.';
 const ownerKeyHere = 'The owner key works only on the computer running Keep Safe. Pair this phone with a code from keep-safe pair.';
+const agentKeyHere = 'The agent key works only on the computer running Keep Safe, where the browser it is handed back is.';
 function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
   return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
@@ -1396,6 +1397,10 @@ export async function createBridge(options: BridgeOptions) {
     // The owner key can pair phones. It is used on this computer and never
     // needs to cross a tunnel or a tailnet, so a copy that does is refused.
     if (master && !onThisComputer(request)) { rate(request); throw new HttpError(403, ownerKeyHere); }
+    // The agent key is handed a loopback debugging address, of no use to anyone
+    // elsewhere. A copy that arrives through a tunnel was leaked: it could only
+    // put sign-in requests on the owner's phone and read where they ended.
+    if (agent && !onThisComputer(request)) { rate(request); throw new HttpError(403, agentKeyHere); }
     const bearer = !proven && !master && !agent ? devices.authenticate(token) : undefined;
     // A phone that signs its requests never sends its key. One that arrives
     // anyway was copied from somewhere. 426, not 401: an older page of the app

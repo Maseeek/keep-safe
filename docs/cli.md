@@ -171,7 +171,7 @@ The display's cookie and Chrome's profile are in the same temporary folder, dele
 | --- | --- |
 | `KEEP_SAFE_CONFIG_DIR` | Configuration directory |
 | `KEEP_SAFE_PORT` | Local port, default 4318 |
-| `KEEP_SAFE_BRIDGE_URL`, `KEEP_SAFE_AGENT_TOKEN` | Point an MCP client at a specific bridge |
+| `KEEP_SAFE_BRIDGE_URL`, `KEEP_SAFE_AGENT_TOKEN` | Point an MCP client at a specific bridge on this computer (the bridge refuses the agent key from anywhere else) |
 | `KEEP_SAFE_BROWSER` | `auto`, `chrome` or `bundled`. See [the browser](#the-browser) |
 | `KEEP_SAFE_ATSPI_REGISTRY` | Path to `at-spi2-registryd`, when it is not in a usual place |
 | `KEEP_SAFE_SIGN_IN` | `debugging` signs in to Chrome with remote debugging on. See [signing in without remote debugging](#signing-in-without-remote-debugging) |

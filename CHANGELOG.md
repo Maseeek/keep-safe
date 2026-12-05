@@ -14,6 +14,8 @@
 - **The owner key works only on your computer.** It can pair phones, so the bridge now refuses it through a tunnel, Tailscale Serve or a tailnet address, and a copied owner link is useless elsewhere. Phones pair with one-time codes as before. The foreground bridge prints `keep-safe pair` and an owner link for this computer.
 - **No unencrypted phone connections through a tunnel.** A phone paired before end-to-end encryption still connected through the tunnel in the clear, typing included. It is now asked to pair again. Such a phone still works on a plain tailnet address, which Tailscale encrypts.
 - **Script injection is blocked at the browser.** The app's pages now require Trusted Types: anything that would turn text into HTML or load a script throws, and the only script URL allowed is the app's own service worker. The pages also isolate their window from other sites (`Cross-Origin-Opener-Policy`), cannot be embedded elsewhere, and turn off browser features the app does not use. The hosted app and the bridge's copy send the same headers from one definition.
+- **The agent key works only on your computer, too.** The browser address it is handed back is a loopback one, so an agent elsewhere could not use it. A leaked copy of the key used to reach the bridge through the tunnel, where it could put sign-in requests on your phone; it is now refused there.
+- **Injected styles are ignored.** The app's pages no longer allow inline styles. The app never used them, and a `<style>` element or `style` attribute put into the page could otherwise read it through CSS selectors.
 
 ### Sign-in on DNS64 networks (0.15.1)
 
