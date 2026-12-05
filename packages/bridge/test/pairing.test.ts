@@ -89,7 +89,8 @@ describe('one-time pairing codes', () => {
     const input = { localStaticPrivate: phoneKeys.privateKey, remoteStaticPublic: bridge.info.e2eePublicKey!, bridgePublicKey: bridge.info.e2eePublicKey!, devicePublicKey: phoneKeys.publicKey, deviceId: paired.data.device.id, code: created.data.code };
     const token = await openPairingSecret(input, paired.data.sealedToken);
     expect(token).toMatch(/^[a-f0-9]{64}$/);
-    expect((await bridge.call('/api/requests', undefined, token)).status).toBe(200);
+    // It signs its requests from now on, so its key on its own is refused.
+    expect((await bridge.call('/api/requests', undefined, token)).status).toBe(426);
     // Only for this phone, this code and this computer.
     await expect(openPairingSecret({ ...input, code: 'AAAAAAAA' }, paired.data.sealedToken)).rejects.toThrow();
     await expect(openPairingSecret({ ...input, deviceId: crypto.randomUUID() }, paired.data.sealedToken)).rejects.toThrow();

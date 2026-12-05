@@ -4,7 +4,7 @@
 
 The Vercel deployment serves the mobile web application. It contains no browser cookies, passwords, or agent API credentials. The same frontend can be served by the local bridge.
 
-The bridge runs on the developer's computer, listens on loopback, manages login request state, and connects to Chromium. The owner pairs using a private link with the owner token in the URL fragment. The app removes the fragment immediately. HTTP requests use bearer authentication; WebSocket authentication is the first message, not a URL query.
+The bridge runs on the developer's computer, listens on loopback, manages login request state, and connects to Chromium. The owner pairs using a private link with the owner token in the URL fragment. The app removes the fragment immediately. HTTP requests from the CLI and agents use bearer authentication, and paired phones sign each request instead (see [Signed requests](#signed-requests)); WebSocket authentication is the first message, not a URL query.
 
 MCP and HTTP clients use a different agent token. An agent can create a login request and poll its status, but cannot approve the request, control the owner's interface, or subscribe for owner notifications.
 
@@ -21,6 +21,14 @@ A phone that is already paired can claim a new code without getting a new key. I
 When a link opened on a paired phone leads to a computer that has not proven this, the phone names both computers and asks before it leaves its own. A key the other computer made is given back if the owner stays. The same question comes before an owner link with another address. A link that does not work changes nothing.
 
 Device keys are stored as digests. A key expires 30 days after its last use and is renewed at most once a day while in use. Revocation is immediate. A device key cannot create pairing codes, and the agent key cannot either, so neither can add a phone.
+
+### Signed requests
+
+Since 0.15.1 a paired phone never sends its device key after pairing. Each HTTP request carries `Authorization: KeepSafe-Proof <device id>:<time>:<nonce>:<signature>`, where the signature is HMAC-SHA-256 keyed by SHA-256 of the device key (the digest the bridge already stores) over `keep-safe-request-v1`, the method, the path with its query, the time in milliseconds, a 128-bit nonce and SHA-256 of the body. The bridge reads the body before the route does, so the proof covers it. It accepts a time within five minutes of its own clock and each nonce once; a used nonce is answered 409. A phone whose signature holds but whose time does not is answered 401 with `proof: "clock"` and the bridge's time, and signs again once on that clock. The phone also learns the bridge's clock from every request list. Nobody without a valid signature learns the time.
+
+The socket opens the same way: `{"type":"auth","device":"<id>","proof":"<hmac>","e2ee":{...}}`, where the HMAC covers `keep-safe-socket-v1`, the device ID, the phone's static key, its ephemeral key and its nonce. It is accepted only for a phone whose encryption key is pinned, because the handshake that follows is what shows it is that phone, and each handshake nonce is accepted once, so a copy of an earlier auth message cannot hold one of the ten places.
+
+A phone paired with a sealed key signs from the start. An older pairing moves over when the bridge says `requestProofsAvailable` in `ready`, over the encrypted socket, so nobody in between can turn it on or off. From a phone's first signed request, the bridge refuses that phone's key as a bearer token: over HTTP with 426, and on a socket without a pinned encryption key with 4026. Neither is 401 or 4001, so an older page of the app still open on that phone does not take it as the pairing ending. The point is a key that crossed the network before 0.15.1: a tunnel that read one can no longer use it. The owner key and the agent key are still bearer tokens; the owner key is used on the computer, and the agent key on loopback or by the agent's own MCP client.
 
 The owner key remains bootstrap authority. The foreground bridge still prints an owner link for development. The background bridge started by `keep-safe up` prints none, so no key reaches its log.
 

@@ -13,8 +13,10 @@ import {
   isValidE2eePublicKey,
   openPairingSecret,
   randomNonce,
+  toBase64Url,
   type E2eeSession,
 } from "../../../packages/shared/src/e2ee";
+import { formatRequestProof, requestProofMessage, socketProofMessage } from "../../../packages/shared/src/request-proof";
 import type {
   BrowserTab,
   BridgeInfo,
@@ -47,6 +49,9 @@ export interface Connection {
   source?: string;
   /** Pinned P-256 ECDH keypair + bridge public key for WebSocket E2EE (#18). */
   e2ee?: ConnectionE2ee;
+  /** The computer takes signed requests from this phone and no longer takes
+   * its key as a bearer token, so the key is never sent again. */
+  proofs?: true;
 }
 /** What the live view is showing. The image itself is in `Workspace.screen`. */
 export interface BrowserFrame {
@@ -345,6 +350,7 @@ function storedState(): { connection: Connection | null; notice: string } {
             ...(device ? { device } : {}),
             ...(validSource(value.source) ? { source: value.source } : {}),
             ...(e2ee ? { e2ee } : {}),
+            ...(device && value.proofs === true ? { proofs: true as const } : {}),
           },
           notice: readStoredNotice(),
         };
@@ -362,6 +368,7 @@ function storedState(): { connection: Connection | null; notice: string } {
         token?: string;
         device?: unknown;
         source?: unknown;
+        proofs?: unknown;
       };
       const device = parseDevice(value.device);
       if (!device) {
@@ -381,6 +388,7 @@ function storedState(): { connection: Connection | null; notice: string } {
         device,
         ...(validSource(value.source) ? { source: value.source } : {}),
         ...(e2ee ? { e2ee } : {}),
+        ...(value.proofs === true ? { proofs: true as const } : {}),
       };
       try {
         sessionStorage.setItem(storageKey, JSON.stringify(connection));
@@ -452,16 +460,43 @@ export function demoRequests(): LoginRequest[] {
   ];
 }
 
+/** How far the computer's clock is from this phone's, per pairing. Signed
+ * requests carry the computer's time, so a phone whose clock is off still
+ * signs within the computer's window. */
+const bridgeClocks = new Map<string, number>();
+const clockOf = (connection: Connection) => `${connection.url} ${connection.device?.id ?? ""}`;
+/** Records the computer's time, as each request list and a refused proof give it. */
+export function noteBridgeTime(connection: Connection, computerNow: unknown) {
+  const reported = typeof computerNow === "string" ? Date.parse(computerNow) : NaN;
+  if (Number.isFinite(reported)) bridgeClocks.set(clockOf(connection), reported - Date.now());
+}
+const signsRequests = (connection: Connection) => Boolean(connection.device && connection.proofs && globalThis.crypto?.subtle);
+/** A proof that this phone holds its key, good for this one request. */
+async function requestProof(connection: Connection, method: string, path: string, body: string): Promise<string> {
+  const target = new URL(connection.url + path);
+  const time = Math.round(Date.now() + (bridgeClocks.get(clockOf(connection)) ?? 0));
+  const nonce = toBase64Url(crypto.getRandomValues(new Uint8Array(16)));
+  const bodyHash = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)));
+  const signature = await keyed(connection, requestProofMessage(method, target.pathname + target.search, time, nonce, bodyHash));
+  return formatRequestProof({ deviceId: connection.device!.id, time, nonce, signature });
+}
+
 export async function callBridge<T>(
   connection: Connection,
   path: string,
   options?: RequestInit,
+  retried = false,
 ): Promise<T> {
+  const signed = signsRequests(connection);
+  const method = (options?.method ?? "GET").toUpperCase();
+  const authorization = signed
+    ? await requestProof(connection, method, path, typeof options?.body === "string" ? options.body : "")
+    : `Bearer ${connection.token}`;
   const response = await fetch(connection.url + path, {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${connection.token}`,
+      Authorization: authorization,
       ...options?.headers,
     },
     credentials: "omit",
@@ -472,7 +507,14 @@ export async function callBridge<T>(
   if (!response.ok) {
     const body = (await response.json().catch(() => ({}))) as {
       error?: string;
+      proof?: unknown;
+      now?: unknown;
     };
+    // The computer accepted the proof but not its time: sign again on its clock.
+    if (signed && !retried && response.status === 401 && body.proof === "clock") {
+      noteBridgeTime(connection, body.now);
+      return callBridge<T>(connection, path, options, true);
+    }
     const fallback =
       response.status === 401 || response.status === 403
         ? "The owner token was not accepted. Check your pairing details and reconnect."
@@ -828,17 +870,17 @@ export function useWorkspace(onError: (message: string) => void) {
           void generateEphemeralKeyPair().then(ephem => {
             if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
             const clientNonce = randomNonce();
-            pendingHandshake = { ephemPrivate: ephem.privateKey, clientNonce };
-            ws.send(JSON.stringify({
-              type: "auth",
-              token: connection.token,
-              e2ee: {
-                version: E2EE_VERSION,
-                publicKey: connection.e2ee!.publicKey,
-                ephemeralPublicKey: ephem.publicKey,
-                nonce: clientNonce,
-              },
-            }));
+            const hello = { version: E2EE_VERSION, publicKey: connection.e2ee!.publicKey, ephemeralPublicKey: ephem.publicKey, nonce: clientNonce };
+            // A phone that signs its requests proves its key bound to this
+            // handshake, and never sends the key itself.
+            const credential = signsRequests(connection) && connection.device
+              ? keyed(connection, socketProofMessage(connection.device.id, hello.publicKey, hello.ephemeralPublicKey, hello.nonce)).then(proof => ({ device: connection.device!.id, proof }))
+              : Promise.resolve({ token: connection.token });
+            return credential.then(proven => {
+              if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
+              pendingHandshake = { ephemPrivate: ephem.privateKey, clientNonce };
+              ws.send(JSON.stringify({ type: "auth", ...proven, e2ee: hello }));
+            });
           }).catch(() => {
             if (currentSocket()) ws.close(4003, "Encrypted channel setup failed");
           });
@@ -854,6 +896,16 @@ export function useWorkspace(onError: (message: string) => void) {
           setE2eeActive(Boolean(channelState.session));
           setError("");
           setInfo(message.info);
+          noteBridgeTime(connection, message.now);
+          if (connection.device && !connection.proofs && message.info.requestProofsAvailable === true && channelState.session) {
+            // Learnt over the encrypted channel, so nobody in between can turn
+            // it on or off. From now on this phone's key stays on this phone.
+            connection.proofs = true;
+            try {
+              if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...connection }));
+              sessionStorage.setItem(storageKey, JSON.stringify(connection));
+            } catch { /* Kept in memory for this tab. */ }
+          }
           if (connection.device && !connection.source && validSource(message.info.vapidPublicKey)) {
             // Phones paired before address updates existed learn the key here.
             connection.source = message.info.vapidPublicKey;
@@ -870,6 +922,7 @@ export function useWorkspace(onError: (message: string) => void) {
             sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}), ...(message.info.streamAvailable && message.info.webpAvailable && supportsWebp() ? { webp: true } : {}) });
           }
         } else if (message.type === "requests") {
+          noteBridgeTime(connection, message.now);
           const requests = onPhoneClock(message.requests, message.now);
           currentRequests.current = requests;
           setRequests(requests);
@@ -1306,6 +1359,8 @@ export function useWorkspace(onError: (message: string) => void) {
         device: { ...body.device, current: true },
         ...(validSource(body.info?.vapidPublicKey) ? { source: body.info.vapidPublicKey } : {}),
         ...(pinnedE2ee ? { e2ee: pinnedE2ee } : {}),
+        // A computer that sealed this phone's key takes only signed requests from it.
+        ...((!body.relinked && body.sealedToken !== undefined) || (body.relinked && existing?.proofs) ? { proofs: true as const } : {}),
       };
       setPendingInvite(null);
       // Another computer, from a link. Whoever runs it chooses what this phone is asked to sign in to.
