@@ -119,6 +119,9 @@ describe('form-first mobile sign-in with Pixel 7 autofill semantics and 2FA esca
       expect(await passBox.isVisible()).toBe(true);
       expect(await page.getByRole('button', { name: /Copy site/ }).isVisible()).toBe(true);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      // The live picture stays mounted behind the form for an instant switch, but never shows under it.
+      expect(await page.locator('.remote-screen').count()).toBe(1);
+      expect(await page.locator('.remote-screen').isVisible()).toBe(false);
 
       // Fill both at once (as a phone password manager does) and tap Sign in.
       await userBox.fill(email);

@@ -399,6 +399,8 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .demo-surface-label { font-size: 0.6875rem; font-weight: 700; letter-spacing: 0.06em; color: var(--warn); background: var(--warn-soft); padding: 4px 8px; border-radius: 6px; }
 .demo-success { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--accent-strong); }
 .remote-screen { position: relative; display: flex; overflow: hidden; background: #0b0c0d; min-height: 280px; height: min(68dvh, 720px); }
+/* Kept mounted behind the sign-in form so switching back is instant; its display must not beat [hidden]. */
+.remote-screen[hidden] { display: none; }
 .remote-screen > .browser-state { color: #f2f3f1; }
 .remote-screen > .browser-state p { color: #a3a8ad; }
 .remote-page { margin: auto; flex: none; transition: transform 200ms var(--ease); line-height: 0; }

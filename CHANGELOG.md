@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The live browser showed under the sign-in form (0.15.4).** Since 0.15.2 the live picture stays loaded behind the form so switching to it is instant, but a style rule overrode `hidden`, so the website's picture was drawn below the form as well. It is hidden again until you tap **Live browser**.
+- **The sign-in form missed Google on X.** In the real-Chrome sign-in, the form stopped reading the page once it found any sign-in button. X draws its Apple button first and Google's in a frame that loads about a second later, so the form offered only Apple. It now keeps reading the page while it loads, and for a few seconds after the page moves on by itself, so a late button is still picked up.
 - **Approve & open asked for a second tap.** If the phone app had been in the background, for example while you opened the notification, approving a request showed "Browser paused" and you had to tap **Resume browser** too. Tapping Approve on the phone now opens the browser directly. Coming back to the app on its own still does not resume, and neither does an approval from another device.
 
 ## 5 December 2026
