@@ -7,6 +7,10 @@
  *   script by URL, so every DOM XSS sink (`innerHTML`, `document.write`,
  *   `script.src` and so on) throws. The one exception is the app's own service
  *   worker, through the `keep-safe-sw` policy, which allows `/sw.js` only.
+ * - `style-src 'self'`: the app's CSS is one file, and React sets styles
+ *   through the DOM, which the policy does not cover. A `<style>` element or a
+ *   `style` attribute put into the page is ignored, so injected CSS cannot
+ *   read the page through attribute selectors.
  * - `object-src 'none'`, explicit `worker-src` and `manifest-src`.
  * - `Cross-Origin-Opener-Policy: same-origin`: a page this app opens, or one
  *   that opens it, gets no handle on its window.
@@ -21,7 +25,7 @@ export function pageContentSecurityPolicy(extraConnect = ''): string {
   return [
     "default-src 'self'",
     "img-src 'self' data: blob:",
-    "style-src 'self' 'unsafe-inline'",
+    "style-src 'self'",
     "script-src 'self'",
     `connect-src ${connectSources}${extraConnect}`,
     "object-src 'none'",

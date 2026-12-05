@@ -36,11 +36,29 @@ describe('the app\'s page headers', () => {
       await page.getByRole('heading', { name: 'Sign in for your agents, from your phone.', exact: true }).waitFor();
       // The app's own worker goes through the one policy there is.
       await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.active?.scriptURL ?? '')).toBe(`${bridge.url}/sw.js`);
+      // Loading the app and its worker broke no rule.
+      expect(violations).toEqual([]);
       const sinks = await page.evaluate(async () => {
         const refused = (write: () => void) => { try { write(); return false; } catch (error) { return error instanceof TypeError; } };
         // The worker's own address as a plain string, without the app's policy.
         const worker = await navigator.serviceWorker.register('/sw.js').then(() => false, error => error instanceof TypeError);
+        // Injected CSS can read a page through attribute selectors. Styles set
+        // through the DOM, as React does, still apply.
+        const probe = document.createElement('div');
+        probe.style.position = 'absolute';
+        probe.style.width = '10px';
+        document.body.append(probe);
+        const sheet = document.createElement('style');
+        sheet.textContent = 'div.ks-probe { width: 123px !important; }';
+        document.head.append(sheet);
+        probe.className = 'ks-probe';
+        const tagged = document.createElement('span');
+        tagged.setAttribute('style', 'display: inline-block; width: 77px');
+        document.body.append(tagged);
+        const styles = { sheet: probe.getBoundingClientRect().width, attribute: tagged.getBoundingClientRect().width };
+        probe.remove(); tagged.remove(); sheet.remove();
         return {
+          styles,
           innerHTML: refused(() => { document.createElement('div').innerHTML = '<img src=x onerror=alert(1)>'; }),
           scriptSrc: refused(() => { document.createElement('script').src = 'https://evil.invalid/x.js'; }),
           documentWrite: refused(() => { document.write('<p>x</p>'); }),
@@ -48,9 +66,9 @@ describe('the app\'s page headers', () => {
           anotherWorker: worker,
         };
       });
-      expect(sinks).toEqual({ innerHTML: true, scriptSrc: true, documentWrite: true, anotherPolicy: true, anotherWorker: true });
-      // Opening the app brought no violation of its own: only the five tried above.
-      expect(violations.filter(text => !/evil|onerror|<p>x|other/.test(text))).toEqual([]);
+      expect(sinks).toEqual({ styles: { sheet: 10, attribute: 0 }, innerHTML: true, scriptSrc: true, documentWrite: true, anotherPolicy: true, anotherWorker: true });
+      // Opening the app brought no violation of its own: only the ones tried above.
+      expect(violations.filter(text => !/evil|onerror|<p>x|other|inline style|style-src/.test(text))).toEqual([]);
       expect(errors).toEqual([]);
     } finally { await context.close(); await bridge.close(); }
   }, 45_000);
