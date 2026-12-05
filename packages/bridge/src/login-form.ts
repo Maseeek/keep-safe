@@ -1,4 +1,4 @@
-import type { ElementHandle, Frame, JSHandle, Page, Request } from 'playwright';
+import type { CDPSession, ElementHandle, Frame, JSHandle, Page, Request } from 'playwright';
 import { isSignInPage } from '../../shared/src/sign-in-pages';
 import type { FormField, FormFieldKind, FormSsoOption, FormState, FormSubmitValue, SsoProvider } from '../../shared/src/protocol';
 
@@ -410,13 +410,42 @@ const framePoint = (frame: Element, args: { x: number; y: number }) => {
   return hit === frame ? { x, y } : null;
 };
 
+/** Plain-JS CDP callFunctionOn declarations (no tsx helper wrappers). */
+const cdpHoldsFocusDecl = `function(o,s){if(!(this instanceof HTMLInputElement)||!this.isConnected||this.disabled||this.readOnly||location.origin!==o||(s&&this.type!=='password')||!document.hasFocus())return false;let a=document.activeElement;for(let d=0;a&&a.shadowRoot&&a.shadowRoot.activeElement&&d<24;d++)a=a.shadowRoot.activeElement;return a===this}`;
+
+const cdpHoldsCodeFocusDecl = `function(o){if(!(this instanceof HTMLInputElement)||!this.isConnected||location.origin!==o||!document.hasFocus())return false;let a=document.activeElement;for(let d=0;a&&a.shadowRoot&&a.shadowRoot.activeElement&&d<24;d++)a=a.shadowRoot.activeElement;if(!(a instanceof HTMLInputElement)||a.disabled||a.readOnly)return false;if(a===this)return true;if(a.type!==this.type||a.form!==this.form||a.getRootNode()!==this.getRootNode())return false;for(const b of [this,a])if(b.maxLength!==1&&!(b.maxLength<0&&b.getBoundingClientRect().width<=80))return false;return true}`;
+
+const cdpPressPointDecl = `function(args) {
+  if (!this.isConnected || location.origin !== args.origin) return null;
+  this.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+  const box = this.getBoundingClientRect();
+  if (box.width <= 0 || box.height <= 0) return null;
+  const x = box.left + box.width / 2; const y = box.top + box.height / 2;
+  let hit = document.elementFromPoint(x, y);
+  for (let depth = 0; hit && hit.shadowRoot && hit !== this && depth < 24; depth++) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  const hasExisting = this instanceof HTMLInputElement && this.value.length > 0;
+  const label = hit && hit.closest ? hit.closest('label') : null;
+  if (label && label.control === this) return { x, y, hasExisting };
+  for (let node = hit; node; node = node instanceof ShadowRoot ? node.host : (node.assignedSlot || node.parentNode)) if (node === this) return { x, y, hasExisting };
+  return null;
+}`;
+
+const cdpFocusDecl = `function() {
+  if (this instanceof HTMLElement) HTMLElement.prototype.focus.call(this);
+  return this instanceof HTMLInputElement && this.value.length > 0;
+}`;
+
 /** Where to press an element so that nothing else is pressed, in every frame
  * from its own up to the page. Nothing when it is covered or gone. */
-async function findPressPoint(element: ElementHandle<Element>, expectedOrigin: string): Promise<{ x: number; y: number } | null> {
+async function findPressPoint(element: ElementHandle<Element>, expectedOrigin: string, knownFrame?: Frame | null): Promise<{ x: number; y: number } | null> {
   try {
-    await element.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
-    let frame = await element.ownerFrame();
+    let frame = knownFrame ?? await element.ownerFrame();
     if (!frame || originOf(frame.url()) !== expectedOrigin) return null;
+    if (frame.parentFrame()) await element.scrollIntoViewIfNeeded({ timeout: 1000 }).catch(() => {});
     let point: { x: number; y: number } | null = await element.evaluate(pressPoint, { origin: expectedOrigin });
     while (point && frame?.parentFrame()) {
       const holder = await frame.frameElement();
@@ -428,24 +457,22 @@ async function findPressPoint(element: ElementHandle<Element>, expectedOrigin: s
 }
 
 /** Whether the keyboard types into this element, on that site, now. */
-async function keyboardOn(element: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code = false): Promise<boolean> {
+async function keyboardOn(element: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code = false, knownFrame?: Frame | null): Promise<boolean> {
   try {
-    const frame = await element.ownerFrame();
-    if (!frame || originOf(frame.url()) !== expectedOrigin || !isSignInPage(frame.url())) return false;
+    const frame = knownFrame ?? await element.ownerFrame();
+    if (!frame || frame.isDetached() || originOf(frame.url()) !== expectedOrigin || !isSignInPage(frame.url())) return false;
     return code ? await element.evaluate(holdsCodeFocus, { origin: expectedOrigin }) : await element.evaluate(holdsFocus, { origin: expectedOrigin, secret });
   } catch { return false; } // The page or the element went away.
 }
 
-/** Human-like typing cadence with slight jitter, bounded so even long secrets finish quickly.
+/** Fast trusted typing cadence.
  * `holds` is asked before every character: a page can leave for another site,
  * or move the focus into another site's frame, while a value is being typed.
  * A page may send a `code` by itself once it is whole, so leaving after the last
  * character is not a reason to stop. */
 export async function humanTypeCdp(page: Page, value: string, holds: () => Promise<boolean>, code = false): Promise<boolean> {
   const chars = [...value];
-  // Cap total typing time near ~450ms for very long passwords while keeping per-key jitter.
-  const maxPerChar = chars.length > 0 ? Math.min(28, Math.max(4, Math.floor(450 / chars.length))) : 15;
-  const minPerChar = Math.max(2, Math.floor(maxPerChar * 0.45)) + (code ? 40 : 0);
+  const pauseMs = code ? 28 : chars.length > 60 ? 3 : 0;
   for (const char of chars) {
     if (char === '\n' || char === '\r') continue;
     if (!await holds()) return false;
@@ -454,21 +481,105 @@ export async function humanTypeCdp(page: Page, value: string, holds: () => Promi
     } else {
       await page.keyboard.insertText(char);
     }
-    // Boxes that move on by themselves need a moment before the next character.
-    const jitter = minPerChar + Math.floor(Math.random() * Math.max(1, maxPerChar - minPerChar + 1));
-    await sleep(jitter);
+    // Single-digit code boxes that move focus on a short timer need a brief pause.
+    if (pauseMs > 0) await sleep(pauseMs);
   }
   return code || holds();
 }
 
-interface ScanResult {
+interface InspectResult {
   origin: string;
   url: string;
   detected: DetectedForm;
+}
+
+interface ScanResult extends InspectResult {
+  frame: Frame;
   elements: ElementHandle<Element>[];
   providerElements: ElementHandle<Element>[];
   submitEl: ElementHandle<Element> | null;
   dispose(): Promise<void>;
+}
+
+interface CdpMainScan extends InspectResult {
+  session: CDPSession;
+  elementIds: (string | undefined)[];
+  submitId?: string;
+  dispose(): Promise<void>;
+}
+
+/** Single-roundtrip read-only form inspection (no ElementHandle allocation). */
+async function inspectFrameOnly(frame: Frame, deadline: number, mainSession?: CDPSession): Promise<InspectResult | null> {
+  const url = frame.url();
+  const origin = originOf(url);
+  if (!origin || frame.isDetached()) return null;
+  const expr = `((args) => { const r = (${inspectFormSource})(args); return { fields: r.fields, providers: r.providers, hasSubmit: r.hasSubmit, challenge: r.challenge }; })(${JSON.stringify({ deadline })})`;
+  try {
+    if (mainSession) {
+      const cdpExpr = `(() => { if (document.readyState === 'loading') return null; return { href: location.href, detected: ${expr} }; })()`;
+      const res = await mainSession.send('Runtime.evaluate', { expression: cdpExpr, returnByValue: true });
+      if (!res.exceptionDetails && res.result?.value) {
+        const val = res.result.value as { href?: string; detected: DetectedForm };
+        const actualUrl = typeof val.href === 'string' && originOf(val.href) ? val.href : url;
+        return { origin: originOf(actualUrl) || origin, url: actualUrl, detected: val.detected };
+      }
+      if (!res.exceptionDetails && res.result?.value === null) {
+        await frame.waitForLoadState('domcontentloaded', { timeout: Math.max(100, deadline - Date.now()) }).catch(() => {});
+      }
+    }
+    const detected = await frame.evaluate(expr) as DetectedForm;
+    const latestUrl = frame.isDetached() ? url : frame.url();
+    return { origin: originOf(latestUrl) || origin, url: latestUrl, detected };
+  } catch {
+    return null;
+  }
+}
+
+let cdpScanCounter = 0;
+
+/** Raw CDP main-frame scan holding private RemoteObject ids (2 CDP RTTs, no Playwright ElementHandles). */
+async function scanMainFrameCdp(page: Page, session: CDPSession, deadline: number): Promise<CdpMainScan | null> {
+  const url = page.url();
+  const origin = originOf(url);
+  if (!origin || page.isClosed()) return null;
+  const objectGroup = `ks-form-${++cdpScanCounter}`;
+  const release = () => session.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
+  try {
+    const evalRes = await session.send('Runtime.evaluate', {
+      expression: `(() => { const r = (${inspectFormSource})(${JSON.stringify({ deadline })}); const out = { meta: { fields: r.fields, providers: r.providers, hasSubmit: r.hasSubmit, challenge: r.challenge }, submitEl: r.submitEl }; for (let i = 0; i < r.elements.length; i++) out['e' + i] = r.elements[i]; return out; })()`,
+      objectGroup,
+      returnByValue: false,
+    });
+    const rootId = evalRes.result?.objectId;
+    if (evalRes.exceptionDetails || !rootId) { void release(); return null; }
+    const [metaRes, propsRes] = await Promise.all([
+      session.send('Runtime.callFunctionOn', { objectId: rootId, functionDeclaration: 'function(){return this.meta}', returnByValue: true }),
+      session.send('Runtime.getProperties', { objectId: rootId, ownProperties: true }),
+    ]);
+    if (metaRes.exceptionDetails || !metaRes.result?.value) { void release(); return null; }
+    const detected = metaRes.result.value as DetectedForm;
+    let submitId: string | undefined;
+    const byKey = new Map<string, string>();
+    for (const prop of propsRes.result) {
+      if (!prop.value?.objectId) continue;
+      if (prop.name === 'submitEl') submitId = prop.value.objectId;
+      else if (prop.name.startsWith('e')) byKey.set(prop.name, prop.value.objectId);
+    }
+    const elementIds: (string | undefined)[] = [];
+    for (let i = 0; i < detected.fields.length; i++) elementIds.push(byKey.get(`e${i}`));
+    return {
+      origin,
+      url,
+      detected,
+      session,
+      elementIds,
+      submitId,
+      async dispose() { void release(); },
+    };
+  } catch {
+    void release();
+    return null;
+  }
 }
 
 async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | null> {
@@ -481,19 +592,28 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
   let submitEl: ElementHandle<Element> | null = null;
   let kept = false;
   try {
-    const runner = await frame.evaluateHandle(inspectFormSource); handles.push(runner);
-    const result = await runner.evaluateHandle((run: (a: { deadline: number }) => unknown, args) => run(args), { deadline }); handles.push(result);
-    const fieldsHandle = await result.getProperty('fields'); handles.push(fieldsHandle);
-    const fields = await fieldsHandle.jsonValue() as DetectedField[];
-    const providersHandle = await result.getProperty('providers'); handles.push(providersHandle);
-    const providers = await providersHandle.jsonValue() as DetectedProvider[];
-    const hasSubmitHandle = await result.getProperty('hasSubmit'); handles.push(hasSubmitHandle);
-    const hasSubmit = await hasSubmitHandle.jsonValue() as boolean;
-    const challengeHandle = await result.getProperty('challenge'); handles.push(challengeHandle);
-    const challenge = await challengeHandle.jsonValue() as DetectedForm['challenge'];
+    const result = await frame.evaluateHandle(
+      `(${inspectFormSource})(${JSON.stringify({ deadline })})`,
+    );
+    handles.push(result);
+    const [detected, elementsHandle, providerElementsHandle, submitHandle] = await Promise.all([
+      result.evaluate((r: { fields: DetectedField[]; providers: DetectedProvider[]; hasSubmit: boolean; challenge: DetectedForm['challenge'] }) => ({
+        fields: r.fields,
+        providers: r.providers,
+        hasSubmit: r.hasSubmit,
+        challenge: r.challenge,
+      })),
+      result.getProperty('elements'),
+      result.getProperty('providerElements'),
+      result.getProperty('submitEl'),
+    ]);
+    handles.push(elementsHandle, providerElementsHandle);
+    const { fields, providers } = detected;
 
-    const elementsHandle = await result.getProperty('elements'); handles.push(elementsHandle);
-    const props = await elementsHandle.getProperties();
+    const [props, providerProps] = await Promise.all([
+      fields.length ? elementsHandle.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
+      providers.length ? providerElementsHandle.getProperties() : Promise.resolve(new Map<string, JSHandle>()),
+    ]);
     const elements: ElementHandle<Element>[] = [];
     for (let i = 0; i < fields.length; i++) {
       const el = props.get(String(i))?.asElement() as ElementHandle<Element> | null | undefined;
@@ -501,8 +621,6 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
     }
     for (const handle of props.values()) if (!elements.includes(handle as ElementHandle<Element>)) handles.push(handle);
 
-    const providerElementsHandle = await result.getProperty('providerElements'); handles.push(providerElementsHandle);
-    const providerProps = await providerElementsHandle.getProperties();
     const providerElements: ElementHandle<Element>[] = [];
     for (let i = 0; i < providers.length; i++) {
       const el = providerProps.get(String(i))?.asElement() as ElementHandle<Element> | null | undefined;
@@ -510,7 +628,6 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
     }
     for (const handle of providerProps.values()) if (!providerElements.includes(handle as ElementHandle<Element>)) handles.push(handle);
 
-    const submitHandle = await result.getProperty('submitEl');
     submitEl = submitHandle.asElement() as ElementHandle<Element> | null;
     if (!submitEl) handles.push(submitHandle);
     retained = elements;
@@ -519,7 +636,8 @@ async function scanFrame(frame: Frame, deadline: number): Promise<ScanResult | n
     return {
       origin,
       url,
-      detected: { fields, providers, hasSubmit, challenge },
+      frame,
+      detected,
       elements,
       providerElements,
       submitEl,
@@ -561,7 +679,7 @@ const focusedElementSource = String.raw`(() => {
  * performs trusted, human-like form filling on a CDP-controlled browser page
  * without ever exposing values to the agent.
  */
-export function createLoginFormController(activePage: () => Page, initialUrl: string): LoginFormController {
+export function createLoginFormController(activePage: () => Page, initialUrl: string, getSession?: (page: Page) => CDPSession | undefined): LoginFormController {
   const initialOrigin = originOf(initialUrl);
   const initialPath = pathOf(initialUrl);
   let sawLoginForm = false;
@@ -574,7 +692,7 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
     return KNOWN_IDP_ORIGINS.has(origin) || (ssoTargetOrigin !== null && origin === ssoTargetOrigin);
   };
 
-  const toFormState = (scan: ScanResult | null, fallbackUrl: string): FormState => {
+  const toFormState = (scan: InspectResult | null, fallbackUrl: string): FormState => {
     const url = scan?.url ?? fallbackUrl;
     const origin = scan?.origin ?? originOf(fallbackUrl);
     if (!scan || !origin) return { stage: 'browser', origin, fields: [] };
@@ -639,67 +757,305 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
   }
 
   async function inspect(): Promise<FormState> {
-    const { page, scan } = await scanActive();
-    try {
-      return toFormState(scan, page.isClosed() ? '' : page.url());
-    } finally {
-      await scan?.dispose();
+    const page = activePage();
+    if (page.isClosed()) return toFormState(null, '');
+    const deadline = Date.now() + 2500;
+    const main = await inspectFrameOnly(page.mainFrame(), deadline, getSession?.(page));
+    if (main && (main.detected.fields.length > 0 || main.detected.providers.length > 0 || main.detected.challenge !== 'none')) {
+      return toFormState(main, page.isClosed() ? '' : page.url());
     }
+    const childFrames = page.frames().slice(1, 7).filter(child => KNOWN_IDP_ORIGINS.has(originOf(child.url())));
+    for (const child of childFrames) {
+      if (Date.now() >= deadline) break;
+      const childScan = await inspectFrameOnly(child, deadline);
+      if (childScan && (childScan.detected.fields.length > 0 || childScan.detected.challenge !== 'none')) {
+        return toFormState(childScan, page.isClosed() ? '' : page.url());
+      }
+    }
+    return toFormState(main, page.isClosed() ? '' : page.url());
   }
 
   /** Presses an element only where the press would reach it and nothing over it. */
-  async function clickElement(page: Page, element: ElementHandle<Element>, expectedOrigin: string): Promise<boolean> {
-    const point = await findPressPoint(element, expectedOrigin);
+  async function clickElement(page: Page, element: ElementHandle<Element>, expectedOrigin: string, knownFrame?: Frame | null): Promise<boolean> {
+    const point = await findPressPoint(element, expectedOrigin, knownFrame);
     if (!point) return false;
     try { await page.mouse.click(point.x, point.y); return true; } catch { return false; }
   }
 
-  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, code: boolean, expectedOrigin: string): Promise<boolean> {
+  async function checkHoldsCdp(page: Page, session: CDPSession, objectId: string, expectedOrigin: string, secret: boolean, code: boolean): Promise<boolean> {
+    try {
+      const url = page.url();
+      if (page.isClosed() || originOf(url) !== expectedOrigin || !isSignInPage(url)) return false;
+      const res = await session.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: code ? cdpHoldsCodeFocusDecl : cdpHoldsFocusDecl,
+        arguments: code ? [{ value: expectedOrigin }] : [{ value: expectedOrigin }, { value: secret }],
+        returnByValue: true,
+      });
+      return !res.exceptionDetails && res.result?.value === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function clickCdpPoint(session: CDPSession, x: number, y: number): Promise<void> {
+    await Promise.all([
+      session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }),
+      session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 }),
+      session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 }),
+    ]);
+  }
+
+  async function clickAndTypeCdp(page: Page, session: CDPSession, objectId: string, value: string, isPassword: boolean, code: boolean, expectedOrigin: string): Promise<boolean> {
+    try {
+      if (page.isClosed() || originOf(page.url()) !== expectedOrigin || !isSignInPage(page.url())) return false;
+      const pressRes = await session.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: cdpPressPointDecl,
+        arguments: [{ value: { origin: expectedOrigin } }],
+        returnByValue: true,
+      });
+      const point = !pressRes.exceptionDetails ? (pressRes.result?.value as { x: number; y: number; hasExisting: boolean } | null) : null;
+      let hasExisting: boolean;
+      let heldNow: boolean;
+      if (point) {
+        hasExisting = point.hasExisting === true;
+        // Pipeline mouse click + focus verification in a single ordered CDP RTT.
+        const [, , , held] = await Promise.all([
+          session.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y }),
+          session.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 }),
+          session.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 }),
+          checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code),
+        ]);
+        heldNow = held;
+      } else {
+        const [focusRes, held] = await Promise.all([
+          session.send('Runtime.callFunctionOn', { objectId, functionDeclaration: cdpFocusDecl, returnByValue: true }),
+          checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code),
+        ]);
+        hasExisting = focusRes.result?.value === true;
+        heldNow = held;
+      }
+      if (!heldNow) {
+        await session.send('Runtime.callFunctionOn', { objectId, functionDeclaration: cdpFocusDecl, returnByValue: true });
+        if (!await checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code)) return false;
+      }
+      if (hasExisting) {
+        await page.keyboard.press('ControlOrMeta+A');
+        if (!await checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code)) return false;
+        await page.keyboard.press('Backspace');
+        if (!await checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code)) return false;
+      }
+      const chars = [...value];
+      const pauseMs = code ? 28 : chars.length > 60 ? 3 : 0;
+      let checkedAfterLast = true;
+      for (const char of chars) {
+        if (char === '\n' || char === '\r') continue;
+        const url = page.url();
+        if (page.isClosed() || originOf(url) !== expectedOrigin || !isSignInPage(url)) return false;
+        const cp = char.codePointAt(0)!;
+        const ascii = [...char].length === 1 && cp >= 0x20 && cp <= 0x7e;
+        if (ascii && pauseMs === 0 && !code) {
+          // Focus was verified immediately before this keystroke; pipeline keyDown + keyUp + focus check in one RTT.
+          const [, , held] = await Promise.all([
+            session.send('Input.dispatchKeyEvent', { type: 'keyDown', text: char, unmodifiedText: char, key: char }),
+            session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: char }),
+            checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, false),
+          ]);
+          if (!held) return false;
+          checkedAfterLast = true;
+        } else {
+          if (!checkedAfterLast && !await checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code)) return false;
+          if (ascii) {
+            await Promise.all([
+              session.send('Input.dispatchKeyEvent', { type: 'keyDown', text: char, unmodifiedText: char, key: char }),
+              session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: char }),
+            ]);
+          } else {
+            await session.send('Input.insertText', { text: char });
+          }
+          checkedAfterLast = false;
+          if (pauseMs > 0) await sleep(pauseMs);
+        }
+      }
+      return code || checkedAfterLast || checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code);
+    } catch {
+      return false;
+    }
+  }
+
+  async function triggerSubmitCdp(page: Page, session: CDPSession, submitId: string | undefined, lastId: string, expectedOrigin: string, secret: boolean, code: boolean): Promise<boolean> {
+    if (submitId) {
+      try {
+        const res = await session.send('Runtime.callFunctionOn', {
+          objectId: submitId,
+          functionDeclaration: cdpPressPointDecl,
+          arguments: [{ value: { origin: expectedOrigin } }],
+          returnByValue: true,
+        });
+        const point = !res.exceptionDetails ? (res.result?.value as { x: number; y: number } | null) : null;
+        if (point) {
+          await clickCdpPoint(session, point.x, point.y);
+          return true;
+        }
+      } catch { /* Fall through to Enter. */ }
+    }
+    if (!await checkHoldsCdp(page, session, lastId, expectedOrigin, secret, code)) return false;
+    await page.keyboard.press('Enter');
+    return true;
+  }
+
+  async function clickAndType(page: Page, element: ElementHandle<Element>, value: string, isPassword: boolean, code: boolean, expectedOrigin: string, knownFrame?: Frame | null): Promise<boolean> {
     try {
       // An earlier field on this form may have taken the page or frame elsewhere.
-      const frameOrigin = originOf((await element.ownerFrame().catch(() => null))?.url() ?? page.url());
+      const frame = knownFrame ?? await element.ownerFrame().catch(() => null);
+      const frameOrigin = originOf(frame?.url() ?? page.url());
       if (frameOrigin !== expectedOrigin) return false;
       // A covered box is not pressed: whatever is over it would take the press
       // and the keys. It is given the focus itself.
-      if (!await clickElement(page, element, expectedOrigin)) await element.focus();
-      const holds = () => keyboardOn(element, expectedOrigin, isPassword, code);
+      if (!await clickElement(page, element, expectedOrigin, frame)) await element.focus();
+      const holds = () => keyboardOn(element, expectedOrigin, isPassword, code, frame);
       if (!await holds()) {
         await element.focus();
         if (!await holds()) return false;
       }
-      await page.keyboard.press('ControlOrMeta+A');
-      if (!await holds()) return false;
-      await page.keyboard.press('Backspace');
+      // Clear only if the input already holds prefilled text (exports boolean only, never the value).
+      const hasExisting = await element.evaluate(el => el instanceof HTMLInputElement && el.value.length > 0).catch(() => true);
+      if (hasExisting) {
+        await page.keyboard.press('ControlOrMeta+A');
+        if (!await holds()) return false;
+        await page.keyboard.press('Backspace');
+      }
       return await humanTypeCdp(page, value, holds, code);
     } catch {
       return false;
     }
   }
 
-  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null, last: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code: boolean): Promise<boolean> {
-    if (submitEl && await clickElement(page, submitEl, expectedOrigin)) return true;
+  async function triggerSubmit(page: Page, submitEl: ElementHandle<Element> | null, last: ElementHandle<Element>, expectedOrigin: string, secret: boolean, code: boolean, knownFrame?: Frame | null): Promise<boolean> {
+    if (submitEl && await clickElement(page, submitEl, expectedOrigin, knownFrame)) return true;
     // Covered, or no button: Enter, where the value was typed.
-    if (!await keyboardOn(last, expectedOrigin, secret, code)) return false;
+    if (!await keyboardOn(last, expectedOrigin, secret, code, knownFrame)) return false;
     await page.keyboard.press('Enter');
     return true;
   }
 
-  async function waitForTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
+  /** Arms a navigation/popup/close listener BEFORE submit so fast navigations are never missed. */
+  function armSignal(page: Page, session?: CDPSession) {
+    let fired = page.isClosed();
+    let wake: (() => void) | undefined;
+    const onEvent = () => {
+      fired = true;
+      const fn = wake;
+      wake = undefined;
+      fn?.();
+    };
+    if (!fired) {
+      page.on('domcontentloaded', onEvent);
+      page.on('popup', onEvent);
+      page.on('close', onEvent);
+      session?.on('Page.domContentEventFired', onEvent);
+    }
+    return {
+      wait(maxMs: number): Promise<'event' | 'tick'> {
+        if (fired || page.isClosed()) {
+          fired = false;
+          return Promise.resolve('event');
+        }
+        return new Promise<'event' | 'tick'>(resolve => {
+          let done = false;
+          const finish = (kind: 'event' | 'tick') => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (wake === onWake) wake = undefined;
+            resolve(kind);
+          };
+          const onWake = () => { fired = false; finish('event'); };
+          wake = onWake;
+          const timer = setTimeout(() => finish('tick'), maxMs);
+        });
+      },
+      dispose() {
+        wake = undefined;
+        page.off('domcontentloaded', onEvent);
+        page.off('popup', onEvent);
+        page.off('close', onEvent);
+        session?.off('Page.domContentEventFired', onEvent);
+      },
+    };
+  }
+
+  /** Waits for either a real navigation/popup/close event or a bounded poll delay. */
+  function waitForSignal(page: Page, maxMs: number): Promise<'event' | 'tick'> {
+    if (page.isClosed()) return Promise.resolve('event');
+    return new Promise<'event' | 'tick'>(resolve => {
+      let done = false;
+      const finish = (kind: 'event' | 'tick') => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        page.off('domcontentloaded', onEvent);
+        page.off('load', onEvent);
+        page.off('popup', onEvent);
+        page.off('close', onEvent);
+        resolve(kind);
+      };
+      const onEvent = () => finish('event');
+      const timer = setTimeout(() => finish('tick'), maxMs);
+      page.on('domcontentloaded', onEvent);
+      page.on('load', onEvent);
+      page.on('popup', onEvent);
+      page.on('close', onEvent);
+    });
+  }
+
+  async function waitForTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number, armed?: ReturnType<typeof armSignal>): Promise<FormState> {
     const end = Date.now() + timeoutMs;
+    let pollDelay = 25;
     while (Date.now() < end) {
-      await sleep(180);
+      const currentNow = activePage();
+      if (previousPage.isClosed() || currentNow !== previousPage) {
+        if (!currentNow.isClosed()) await currentNow.waitForLoadState('domcontentloaded', { timeout: 1500 }).catch(() => {});
+        const next = await inspect();
+        if (next.stage !== 'browser' || next.fields.length > 0) return next;
+        await sleep(100);
+        return inspect();
+      }
+      if (!currentNow.isClosed() && currentNow.url() !== previousUrl) {
+        await currentNow.waitForLoadState('domcontentloaded', { timeout: 1500 }).catch(() => {});
+        const next = await inspect();
+        if (next.stage !== 'browser' || next.fields.length > 0) return next;
+        await sleep(20);
+        const retry = await inspect();
+        if (retry.stage !== 'browser' || retry.fields.length > 0) return retry;
+        await sleep(60);
+        return inspect();
+      }
+      const waitMs = Math.min(pollDelay, Math.max(1, end - Date.now()));
+      const signal = armed ? await armed.wait(waitMs) : await waitForSignal(previousPage, waitMs);
+      pollDelay = Math.min(140, Math.round(pollDelay * 1.6));
       const current = activePage();
       if (previousPage.isClosed() || current !== previousPage) {
-        // An OAuth popup opened or closed: let the newly active window settle briefly.
-        await sleep(260);
+        if (!current.isClosed()) await current.waitForLoadState('domcontentloaded', { timeout: 1500 }).catch(() => {});
+        const next = await inspect();
+        if (next.stage !== 'browser' || next.fields.length > 0) return next;
+        await sleep(25);
+        const retry = await inspect();
+        if (retry.stage !== 'browser' || retry.fields.length > 0) return retry;
+        await sleep(75);
         return inspect();
       }
       if (current.isClosed()) break;
       const next = await inspect();
       const kinds = next.fields.map(f => f.kind).join(',');
       if (current.url() !== previousUrl || kinds !== previousKinds) {
-        // Let immediate post-navigation DOM settle briefly.
-        await sleep(160);
+        if (signal === 'event' && (next.stage !== 'browser' || next.fields.length > 0)) return next;
+        if (next.stage === 'signed-in' || next.stage === 'otp' || next.stage === 'challenge' || next.fields.length > 0) return next;
+        await sleep(20);
+        const retry = await inspect();
+        if (retry.stage !== 'browser' || retry.fields.length > 0) return retry;
+        await sleep(60);
         return inspect();
       }
     }
@@ -709,8 +1065,10 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
   async function waitForSsoTransition(previousPage: Page, previousUrl: string, previousKinds: string, timeoutMs: number): Promise<FormState> {
     const end = Date.now() + timeoutMs;
     let navigatedAt: number | null = null;
+    let pollDelay = 40;
     while (Date.now() < end) {
-      await sleep(180);
+      await waitForSignal(previousPage, Math.min(pollDelay, Math.max(1, end - Date.now())));
+      pollDelay = Math.min(160, Math.round(pollDelay * 1.5));
       const current = activePage();
       if (current.isClosed()) continue;
       const currentUrl = current.url();
@@ -723,7 +1081,6 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         if (navigatedAt === null) {
           navigatedAt = Date.now();
           await current.waitForLoadState('domcontentloaded', { timeout: 2500 }).catch(() => {});
-          await sleep(200);
         }
         const next = await inspect();
         // Wait briefly for SPA login forms (Google/Apple/GitHub) to finish rendering inputs.
@@ -736,14 +1093,78 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       const next = await inspect();
       const kinds = next.fields.map(f => f.kind).join(',');
       if (kinds !== previousKinds && next.fields.length > 0) {
-        await sleep(160);
-        return inspect();
+        return next;
       }
     }
     return inspect();
   }
 
   async function fillStep(values: FormSubmitValue[], expectedOrigin?: string): Promise<{ filledKinds: Set<FormFieldKind>; submitted: boolean; mismatch?: boolean; stopped?: boolean; state?: FormState }> {
+    const valueFor = (kind: FormFieldKind): FormSubmitValue | undefined => {
+      const direct = values.find(item => item.kind === kind && item.value.length > 0);
+      if (direct) return direct;
+      // Treat email and username interchangeably when the form asks for one and the user provided the other.
+      if (kind === 'email') return values.find(item => item.kind === 'username' && item.value.length > 0);
+      if (kind === 'username') return values.find(item => item.kind === 'email' && item.value.length > 0);
+      return undefined;
+    };
+
+    // Fast path: when a direct CDP session is available on the active page and the main frame holds the form fields,
+    // use raw CDP objectIds and pipelined trusted key events to avoid per-keystroke Playwright IPC overhead.
+    const fastPage = activePage();
+    const fastSession = !fastPage.isClosed() ? getSession?.(fastPage) : undefined;
+    if (fastSession) {
+      const fastScan = await scanMainFrameCdp(fastPage, fastSession, Date.now() + 2500);
+      if (fastScan && fastScan.detected.fields.length > 0) {
+        try {
+          if (!expectedOrigin || fastScan.origin !== expectedOrigin) {
+            return { filledKinds: new Set(), submitted: false, mismatch: true, state: toFormState(fastScan, fastPage.url()) };
+          }
+          if (!isSignInPage(fastScan.url)) return { filledKinds: new Set(), submitted: false, stopped: true, state: toFormState(fastScan, fastPage.url()) };
+          const filledKinds = new Set<FormFieldKind>();
+          let last: { id: string; secret: boolean; code: boolean } | undefined;
+          const pageUrl = fastPage.url();
+          let leaving = false;
+          const requested = (request: Request) => { try { if (request.isNavigationRequest() && request.frame() === fastPage.mainFrame()) leaving = true; } catch { /* Its frame is gone. */ } };
+          for (const field of fastScan.detected.fields) {
+            const candidate = valueFor(field.kind);
+            if (!candidate) continue;
+            const id = fastScan.elementIds[field.index];
+            if (!id) continue;
+            const secret = field.kind === 'password';
+            const code = field.kind === 'otp';
+            if (code) fastPage.on('request', requested);
+            try {
+              if (!await clickAndTypeCdp(fastPage, fastSession, id, candidate.value, secret, code, fastScan.origin)) return { filledKinds, submitted: false, stopped: true };
+              if (code) await sleep(120);
+            } finally { fastPage.off('request', requested); }
+            last = { id, secret, code };
+            filledKinds.add(field.kind);
+            filledKinds.add(candidate.kind);
+          }
+          if (!last) return { filledKinds, submitted: false, state: toFormState(fastScan, fastPage.url()) };
+          const previousUrl = last.code ? pageUrl : fastPage.url();
+          const previousKinds = fastScan.detected.fields.map(f => f.kind).join(',');
+          submittedOnce = true;
+          const armed = armSignal(fastPage, fastSession);
+          try {
+            if (!leaving && !await triggerSubmitCdp(fastPage, fastSession, fastScan.submitId, last.id, fastScan.origin, last.secret, last.code).catch(() => false)) {
+              const checked = last.code ? await waitForTransition(fastPage, previousUrl, previousKinds, 3500, armed) : undefined;
+              if (!checked || checked.stage === 'otp') return { filledKinds, submitted: false, stopped: true, ...(checked ? { state: checked } : {}) };
+              return { filledKinds, submitted: true, state: checked };
+            }
+            const nextState = await waitForTransition(fastPage, previousUrl, previousKinds, 3500, armed);
+            return { filledKinds, submitted: true, state: nextState };
+          } finally {
+            armed.dispose();
+          }
+        } finally {
+          await fastScan.dispose();
+        }
+      }
+      await fastScan?.dispose();
+    }
+
     const { page, scan } = await scanActive();
     if (!scan || page.isClosed()) return { filledKinds: new Set(), submitted: false };
     try {
@@ -751,15 +1172,6 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         return { filledKinds: new Set(), submitted: false, mismatch: true, state: toFormState(scan, page.url()) };
       }
       const filledKinds = new Set<FormFieldKind>();
-      const valueFor = (kind: FormFieldKind): FormSubmitValue | undefined => {
-        const direct = values.find(item => item.kind === kind && item.value.length > 0);
-        if (direct) return direct;
-        // Treat email and username interchangeably when the form asks for one and the user provided the other.
-        if (kind === 'email') return values.find(item => item.kind === 'username' && item.value.length > 0);
-        if (kind === 'username') return values.find(item => item.kind === 'email' && item.value.length > 0);
-        return undefined;
-      };
-
       if (!isSignInPage(scan.url)) return { filledKinds: new Set(), submitted: false, stopped: true, state: toFormState(scan, page.url()) };
       let last: { element: ElementHandle<Element>; secret: boolean; code: boolean } | undefined;
       const pageUrl = page.url();
@@ -776,8 +1188,8 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         // Typing that had to stop is never carried on in the next field.
         if (code) page.on('request', requested);
         try {
-          if (!await clickAndType(page, el, candidate.value, secret, code, scan.origin)) return { filledKinds, submitted: false, stopped: true };
-          if (code) await sleep(150);
+          if (!await clickAndType(page, el, candidate.value, secret, code, scan.origin, scan.frame)) return { filledKinds, submitted: false, stopped: true };
+          if (code) await sleep(120);
         } finally { page.off('request', requested); }
         last = { element: el, secret, code };
         filledKinds.add(field.kind);
@@ -789,15 +1201,20 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
       const previousUrl = last.code ? pageUrl : page.url();
       const previousKinds = scan.detected.fields.map(f => f.kind).join(',');
       submittedOnce = true;
-      // A code the page has sent is not sent again: it works once.
-      if (!leaving && !await triggerSubmit(page, scan.submitEl, last.element, scan.origin, last.secret, last.code).catch(() => false)) {
-        // Nothing took the press. A page that checks a code without leaving may still be doing so.
-        const checked = last.code ? await waitForTransition(page, previousUrl, previousKinds, 3500) : undefined;
-        if (!checked || checked.stage === 'otp') return { filledKinds, submitted: false, stopped: true, ...(checked ? { state: checked } : {}) };
-        return { filledKinds, submitted: true, state: checked };
+      const armed = armSignal(page);
+      try {
+        // A code the page has sent is not sent again: it works once.
+        if (!leaving && !await triggerSubmit(page, scan.submitEl, last.element, scan.origin, last.secret, last.code, scan.frame).catch(() => false)) {
+          // Nothing took the press. A page that checks a code without leaving may still be doing so.
+          const checked = last.code ? await waitForTransition(page, previousUrl, previousKinds, 3500, armed) : undefined;
+          if (!checked || checked.stage === 'otp') return { filledKinds, submitted: false, stopped: true, ...(checked ? { state: checked } : {}) };
+          return { filledKinds, submitted: true, state: checked };
+        }
+        const nextState = await waitForTransition(page, previousUrl, previousKinds, 3500, armed);
+        return { filledKinds, submitted: true, state: nextState };
+      } finally {
+        armed.dispose();
       }
-      const nextState = await waitForTransition(page, previousUrl, previousKinds, 3500);
-      return { filledKinds, submitted: true, state: nextState };
     } finally {
       await scan.dispose();
     }

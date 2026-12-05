@@ -9,7 +9,7 @@
  * sides derive the same static secret, and then read what the owner types.
  *
  * A browser without IndexedDB, or one that cannot store a CryptoKey there,
- * keeps the key as a JWK in localStorage, as every version before 0.15.2 did.
+ * keeps the key as a JWK in localStorage, as every version before 0.15.3 did.
  */
 import { fromBase64Url, generateE2eeKeyPair, toBase64Url, type E2eePrivateKey } from "../../../packages/shared/src/e2ee";
 

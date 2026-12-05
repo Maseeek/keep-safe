@@ -37,7 +37,7 @@ import type {
 export interface ConnectionE2ee {
   publicKey: string;
   /** Only where the browser cannot keep the key in IndexedDB, or from a
-   * version before 0.15.2 until it is moved there (see phone-keys.ts). */
+   * version before 0.15.3 until it is moved there (see phone-keys.ts). */
   privateKey?: JsonWebKey;
   bridgePublicKey: string;
 }
@@ -462,6 +462,104 @@ function storedState(): { connection: Connection | null; notice: string } {
   }
   return { connection: null, notice: readStoredNotice() };
 }
+
+/** What a phone keeps between its auth message and the computer's answer. */
+interface PhoneHandshake { ephemPrivate: CryptoKey; staticPrivate: Awaited<ReturnType<typeof phonePrivateKey>>; clientNonce: string }
+
+/** The message a paired phone opens its socket with, and what it needs to
+ * finish the handshake. The static key comes from IndexedDB. A phone that
+ * signs its requests proves its key bound to this handshake, and never sends
+ * the key itself. */
+async function socketAuth(connection: Connection, ephemeral: Promise<{ publicKey: string; privateKey: CryptoKey }>): Promise<{ message: string; handshake: PhoneHandshake }> {
+  const [ephem, staticPrivate] = await Promise.all([ephemeral, phonePrivateKey(connection.e2ee!)]);
+  const clientNonce = randomNonce();
+  const hello = { version: E2EE_VERSION, publicKey: connection.e2ee!.publicKey, ephemeralPublicKey: ephem.publicKey, nonce: clientNonce };
+  const proven = signsRequests(connection) && connection.device
+    ? { device: connection.device.id, proof: await keyed(connection, socketProofMessage(connection.device.id, hello.publicKey, hello.ephemeralPublicKey, hello.nonce)) }
+    : { token: connection.token };
+  return { message: JSON.stringify({ type: "auth", ...proven, e2ee: hello }), handshake: { ephemPrivate: ephem.privateKey, staticPrivate, clientNonce } };
+}
+
+interface EarlyConnect {
+  url: string;
+  token: string;
+  deviceId?: string;
+  e2eePublicKey?: string;
+  ws: WebSocket;
+  useE2ee: boolean;
+  ephemPromise: Promise<{ publicKey: string; privateKey: CryptoKey }> | null;
+  pendingHandshake: PhoneHandshake | null;
+  /** IndexedDB lost this phone's key while the early socket set up. */
+  keyMissing: boolean;
+  authStarted: boolean;
+  buffered: MessageEvent[];
+  closed: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  sendAuth: () => void;
+}
+
+let earlyConnect: EarlyConnect | null = null;
+
+/** Begins TCP/WebSocket upgrade + P-256 ephemeral keygen while React is still
+ * mounting, overlapping handshake RTT with initial render on paired loads. */
+function startEarlyConnect() {
+  if (typeof window === "undefined" || typeof WebSocket !== "function" || document.visibilityState === "hidden") return;
+  try {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    if (params.has("pair") || params.has("bridge") || params.has("token") || params.has("qr") || params.has("desk")) return;
+    const { connection } = storedState();
+    if (!connection) return;
+    const ws = new WebSocket(connection.url.replace(/^http/, "ws") + "/ws");
+    ws.binaryType = "arraybuffer";
+    const useE2ee = Boolean(connection.device && connection.e2ee && globalThis.crypto?.subtle);
+    const ephemPromise = useE2ee && connection.e2ee ? generateEphemeralKeyPair() : null;
+    const entry: EarlyConnect = {
+      url: connection.url,
+      token: connection.token,
+      deviceId: connection.device?.id,
+      e2eePublicKey: connection.e2ee?.publicKey,
+      ws,
+      useE2ee,
+      ephemPromise,
+      pendingHandshake: null,
+      keyMissing: false,
+      authStarted: false,
+      buffered: [],
+      closed: false,
+      timer: setTimeout(() => {
+        if (earlyConnect === entry) {
+          earlyConnect = null;
+          entry.closed = true;
+          try { ws.close(); } catch { /* Already closed. */ }
+        }
+      }, 5000),
+      sendAuth() {
+        if (entry.authStarted || entry.closed || ws.readyState !== WebSocket.OPEN) return;
+        entry.authStarted = true;
+        if (useE2ee && connection.e2ee && ephemPromise) {
+          void socketAuth(connection, ephemPromise).then(({ message, handshake }) => {
+            if (entry.closed || ws.readyState !== WebSocket.OPEN) return;
+            entry.pendingHandshake = handshake;
+            ws.send(message);
+          }).catch(reason => {
+            entry.keyMissing = reason instanceof MissingPhoneKey;
+            // Keys that could not be read just now are tried again, like a lost connection.
+            if (!entry.closed && ws.readyState === WebSocket.OPEN) ws.close(reason instanceof KeyStoreUnavailable ? 4000 : 4003, "Encrypted channel setup failed");
+          });
+          return;
+        }
+        ws.send(JSON.stringify({ type: "auth", token: connection.token }));
+      },
+    };
+    ws.onopen = () => entry.sendAuth();
+    ws.onmessage = (event) => { entry.buffered.push(event); };
+    ws.onerror = () => { entry.closed = true; };
+    ws.onclose = () => { entry.closed = true; clearTimeout(entry.timer); if (earlyConnect === entry) earlyConnect = null; };
+    earlyConnect = entry;
+  } catch { /* Fall back cleanly to normal connect in useWorkspace. */ }
+}
+
+startEarlyConnect();
 
 export function demoRequests(): LoginRequest[] {
   const now = Date.now();
@@ -896,9 +994,9 @@ export function useWorkspace(onError: (message: string) => void) {
         setDeviceEpoch(epoch => epoch + 1);
       }).catch(() => { /* The existing date stays in force. */ });
     };
-    refresh();
+    const initialTimer = setTimeout(refresh, 1500);
     const timer = setInterval(refresh, 6 * 60 * 60 * 1000);
-    return () => { cancelled = true; clearInterval(timer); };
+    return () => { cancelled = true; clearTimeout(initialTimer); clearInterval(timer); };
   }, [connection, status]);
 
   useEffect(() => {
@@ -907,6 +1005,7 @@ export function useWorkspace(onError: (message: string) => void) {
     transportSource.current = connection;
     let stopped = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let wsReadyReceived = false;
     let current: WebSocket | undefined;
     let attempts = 0;
     const open = () => {
@@ -915,38 +1014,49 @@ export function useWorkspace(onError: (message: string) => void) {
       freshFrame.current = null;
       expectedFrameEpoch.current = null;
       setStatus(attempts ? "reconnecting" : "connecting");
-      current = new WebSocket(connection.url.replace(/^http/, "ws") + "/ws");
+      let claimed: EarlyConnect | null = null;
+      if (
+        attempts === 0 &&
+        earlyConnect &&
+        !earlyConnect.closed &&
+        earlyConnect.url === connection.url &&
+        earlyConnect.token === connection.token &&
+        earlyConnect.deviceId === connection.device?.id &&
+        earlyConnect.e2eePublicKey === connection.e2ee?.publicKey &&
+        (earlyConnect.ws.readyState === WebSocket.CONNECTING || earlyConnect.ws.readyState === WebSocket.OPEN)
+      ) {
+        claimed = earlyConnect;
+        earlyConnect = null;
+        clearTimeout(claimed.timer);
+      }
+      current = claimed ? claimed.ws : new WebSocket(connection.url.replace(/^http/, "ws") + "/ws");
       current.binaryType = "arraybuffer";
       socket.current = current;
       socketSource.current = connection;
       const ws = current;
       const useE2ee = Boolean(connection.device && connection.e2ee && globalThis.crypto?.subtle);
+      // Generate the per-connection P-256 ephemeral keypair in parallel with WebSocket upgrade.
+      const ephemPromise = claimed ? claimed.ephemPromise : (useE2ee && connection.e2ee ? generateEphemeralKeyPair() : null);
       const channelState = { ws, session: null as E2eeSession | null, required: useE2ee, sendQueue: Promise.resolve() };
       socketChannel.current = channelState;
-      let pendingHandshake: { ephemPrivate: CryptoKey; staticPrivate: Awaited<ReturnType<typeof phonePrivateKey>>; clientNonce: string } | null = null;
+      let pendingHandshake: PhoneHandshake | null = claimed?.pendingHandshake ?? null;
       /** IndexedDB lost this phone's key, so only pairing again helps. */
       let keyMissing = false;
       let recvQueue = Promise.resolve();
       const currentSocket = () => !stopped && socket.current === ws && currentConnection.current === connection;
       const receivingBrowser = () => currentSocket() && !paused.current && visible() &&
         !!watchId.current && watchId.current === transportWatchId.current && activeRequest(watchId.current);
-      ws.onopen = () => {
-        if (!currentSocket()) return;
-        if (useE2ee && connection.e2ee) {
-          void Promise.all([generateEphemeralKeyPair(), phonePrivateKey(connection.e2ee)]).then(([ephem, staticPrivate]) => {
+      const sendAuth = () => {
+        if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
+        if (claimed) {
+          claimed.sendAuth();
+          return;
+        }
+        if (useE2ee && connection.e2ee && ephemPromise) {
+          void socketAuth(connection, ephemPromise).then(({ message, handshake }) => {
             if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
-            const clientNonce = randomNonce();
-            const hello = { version: E2EE_VERSION, publicKey: connection.e2ee!.publicKey, ephemeralPublicKey: ephem.publicKey, nonce: clientNonce };
-            // A phone that signs its requests proves its key bound to this
-            // handshake, and never sends the key itself.
-            const credential = signsRequests(connection) && connection.device
-              ? keyed(connection, socketProofMessage(connection.device.id, hello.publicKey, hello.ephemeralPublicKey, hello.nonce)).then(proof => ({ device: connection.device!.id, proof }))
-              : Promise.resolve({ token: connection.token });
-            return credential.then(proven => {
-              if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
-              pendingHandshake = { ephemPrivate: ephem.privateKey, staticPrivate, clientNonce };
-              ws.send(JSON.stringify({ type: "auth", ...proven, e2ee: hello }));
-            });
+            pendingHandshake = handshake;
+            ws.send(message);
           }).catch(reason => {
             keyMissing = reason instanceof MissingPhoneKey;
             // Keys that could not be read just now are tried again, like a lost connection.
@@ -956,10 +1066,12 @@ export function useWorkspace(onError: (message: string) => void) {
         }
         ws.send(JSON.stringify({ type: "auth", token: connection.token }));
       };
+      ws.onopen = sendAuth;
       const handleDecoded = (message: ServerMessage, image: string | Blob | undefined, ack: (() => void) | undefined) => {
         if (!currentSocket()) return;
         if (message.type === "ready") {
           attempts = 0;
+          wsReadyReceived = true;
           setStatus("connected");
           setE2eeActive(Boolean(channelState.session));
           setError("");
@@ -1111,7 +1223,8 @@ export function useWorkspace(onError: (message: string) => void) {
         recvQueue = recvQueue.then(async () => {
           if (!currentSocket()) return;
           if (!channelState.session) {
-            if (typeof rawData !== "string" || !pendingHandshake || !connection.e2ee || !connection.device) {
+            const handshake = pendingHandshake ?? claimed?.pendingHandshake ?? null;
+            if (typeof rawData !== "string" || !handshake || !connection.e2ee || !connection.device) {
               ws.close(4003, "Encrypted channel required");
               return;
             }
@@ -1121,8 +1234,8 @@ export function useWorkspace(onError: (message: string) => void) {
               ws.close(4003, "Encrypted channel required");
               return;
             }
-            const handshake = pendingHandshake;
             pendingHandshake = null;
+            if (claimed) claimed.pendingHandshake = null;
             channelState.session = await deriveE2eeSession({
               role: "client",
               deviceId: connection.device.id,
@@ -1176,7 +1289,7 @@ export function useWorkspace(onError: (message: string) => void) {
         // browser focus. A full source/watch change resets the gate separately.
         clearControls(false);
         setE2eeActive(false);
-        if (event.code === 4003 && keyMissing) {
+        if (event.code === 4003 && (keyMissing || claimed?.keyMissing)) {
           invalidatePairing(connection, new MissingPhoneKey().message);
           return;
         }
@@ -1206,6 +1319,13 @@ export function useWorkspace(onError: (message: string) => void) {
           Math.min(1000 * 2 ** Math.min(attempts, 4), 15000),
         );
       };
+      if (claimed) {
+        if (ws.readyState === WebSocket.OPEN && !claimed.authStarted) sendAuth();
+        if (claimed.buffered.length) {
+          const queued = claimed.buffered.splice(0);
+          for (const ev of queued) ws.onmessage?.(ev);
+        }
+      }
     };
     if (sourceChanged) {
       currentRequests.current = [];
@@ -1217,13 +1337,15 @@ export function useWorkspace(onError: (message: string) => void) {
     setFrame(null);
     clearControls(sourceChanged);
     setError("");
+    open();
     // HTTP verifies pairing too, and provides a useful error when a socket is blocked.
+    // Started after open() so WS connects first; skips duplicate state updates once WS ready arrived.
     if (sourceChanged) void Promise.all([
       api<BridgeInfo>("/api/info"),
       api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>("/api/requests"),
     ])
       .then(([bridgeInfo, result]) => {
-        if (!stopped && currentConnection.current === connection) {
+        if (!stopped && !wsReadyReceived && currentConnection.current === connection) {
           setInfo(bridgeInfo);
           setRequests(Array.isArray(result) ? result : onPhoneClock(result.requests, result.now));
         }
@@ -1236,7 +1358,6 @@ export function useWorkspace(onError: (message: string) => void) {
               : "Could not connect to the bridge.",
           );
       });
-    open();
     return () => {
       stopped = true;
       clearTimeout(retry);
@@ -1731,14 +1852,26 @@ export function useWorkspace(onError: (message: string) => void) {
       if (!result.ok) throw new Error(result.message || declineUnconfirmed);
       return;
     }
-    await api(`/api/requests/${encodeURIComponent(requestId)}/${actionName}`, {
+    const updated = await api<LoginRequest>(`/api/requests/${encodeURIComponent(requestId)}/${actionName}`, {
       method: "POST",
       body: JSON.stringify(actionName === "complete" && options?.keepSignedIn ? { keepSignedIn: options.keepSignedIn } : {}),
     });
-    const result = await api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>(
-      "/api/requests",
-    );
-    setRequests(Array.isArray(result) ? result : onPhoneClock(result.requests, result.now));
+    if (updated && typeof updated.id === "string") {
+      const applyUpdate = (list: LoginRequest[]) => {
+        const exists = list.some(item => item.id === updated.id);
+        return exists ? list.map(item => item.id === updated.id ? updated : item) : [updated, ...list];
+      };
+      currentRequests.current = applyUpdate(currentRequests.current);
+      setRequests(applyUpdate);
+    }
+    if (socket.current?.readyState !== WebSocket.OPEN) {
+      const result = await api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>(
+        "/api/requests",
+      );
+      const next = Array.isArray(result) ? result : onPhoneClock(result.requests, result.now);
+      currentRequests.current = next;
+      setRequests(next);
+    }
   };
 
   const clearHistory = async () => {

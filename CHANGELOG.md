@@ -6,7 +6,7 @@
 
 ## 5 December 2026
 
-### Security hardening (0.15.2)
+### Security hardening (0.15.3)
 
 - **The pairing QR code now names the computer's encryption key.** Until now the phone learned the computer's key from the pairing answer, which crosses the tunnel. A tunnel that rewrote that answer could give the phone its own key and read the live view, typing and saved-login fills the phone encrypted afterwards. The link and QR code now carry a fingerprint of the key, read off your screen, and the phone keeps no other key.
 - **A new phone's key is encrypted to that phone.** The pairing answer used to carry the phone's device key in the clear inside the tunnel. A phone that pairs now gets it encrypted to its own key, so whoever carries the answer cannot read or use it.
@@ -17,6 +17,14 @@
 - **The agent key works only on your computer, too.** The browser address it is handed back is a loopback one, so an agent elsewhere could not use it. A leaked copy of the key used to reach the bridge through the tunnel, where it could put sign-in requests on your phone; it is now refused there.
 - **Injected styles are ignored.** The app's pages no longer allow inline styles. The app never used them, and a `<style>` element or `style` attribute put into the page could otherwise read it through CSS selectors.
 - **The phone's keys cannot be copied out.** Its private encryption key and its device key used to sit in localStorage as plain text. Both now live in IndexedDB as keys the browser lets the app use but never read: the encryption key, and in place of the device key the signing key made from it. Neither a copy of the phone's storage nor script injected into the page can take them away. With the encryption key, whoever carries the tunnel could pose as your computer; with the device key, anyone could approve or hand back requests as your phone. Keys from an earlier version move over at the next start. A phone whose keys are lost, for example after clearing site data, says to pair again.
+
+### Responsiveness and low-latency interaction overhaul (0.15.2)
+
+- **Synchronous native E2EE & zero-wait handshake:** Bridge WebSocket encryption and decryption now run synchronously via Node's native `AES-256-GCM` engine with cached static P-256 keys and a single-use pre-generated ephemeral keypair pool, preserving the exact `P-256 ECDH` + `AES-256-GCM` wire format.
+- **Warm standby browser pool & direct loopback CDP:** The bridge keeps at most one strictly isolated `about:blank` standby Chromium process ready for paired owners (never navigating before explicit approval and never reused across requests), paired with a direct loopback CDP WebSocket channel (`TCP_NODELAY`) for hot-path form typing and touch/text input.
+- **Faster Form-First guided login:** Guided form inspection uses single-roundtrip read-only evaluation, raw CDP remote-object typing with pipelined trusted keystroke + per-character focus verification, zero-cost screencast frame suspension during automated typing, and pre-armed navigation listeners (`Page.domContentEventFired` / `domcontentloaded`).
+- **Faster interactive streaming, controls, reload, and handback:** Interactive tap/type frames flush with zero artificial pacing on fast links while deferring heavy WebP still captures until interaction settles; page-control discovery collapses DOM runner setup and inspection into two round trips; and managed password handoff short-circuits the second verification pass when zero password inputs exist across any page or frame.
+- **Faster cold mobile web startup:** The web app preconnects its WebSocket and P-256 ephemeral keypair at module load, serves pre-gzipped in-memory static assets with immutable caching for hashed bundles, splits secondary views and `BrowserPanel` out of the initial JS chunk (`477 kB` → `313 kB`) with post-connect idle prefetching, keeps the live `<RemoteSurface>` mounted when switching from Form-First, and resets scroll on section navigation.
 
 ### Sign-in on DNS64 networks (0.15.1)
 

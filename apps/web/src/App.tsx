@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
   Activity,
   ArrowDownToLine,
@@ -28,20 +28,26 @@ import {
   X,
 } from "lucide-react";
 import type { LoginRequest } from "../../../packages/shared/src/protocol";
-import { AgentMark, BrowserPanel, domain, timeLeft } from "./BrowserPanel";
+import { AgentMark, domain, timeLeft } from "./request-helpers";
 import { useWorkspace, validateConnection, type Connection, type RequestActionOptions, type Workspace } from "./workspace";
 import { onPhoneClock } from "./clock";
 import { notificationMessage, readNotificationEntry, verifyNotificationIntent, withoutNotificationEntry, type NotificationIntent } from "./notification-intent";
-import { DeviceManager } from "./DeviceManager";
-import { Connectors } from "./Connectors";
-import { SavedLoginsSettings } from "./SavedLogins";
-import { SiteProfilesSettings } from "./SiteProfiles";
-import { HistoryControls } from "./HistoryControls";
 import { useNotifications } from "./useNotifications";
-import { PairForm, PromptCard } from "./pairing-ui";
-import { PairingDesk, readDeskLink } from "./PairingDesk";
-import { useInstall, Welcome } from "./Welcome";
+import { readDeskLink } from "./desk-link";
+import { useInstall } from "./useInstall";
+import { probeWebpSupport } from "./screen";
 import { serviceWorkerUrl } from "./trusted-types";
+
+const BrowserPanel = lazy(() => import("./BrowserPanel").then(m => ({ default: m.BrowserPanel })));
+const DeviceManager = lazy(() => import("./DeviceManager").then(m => ({ default: m.DeviceManager })));
+const Connectors = lazy(() => import("./Connectors").then(m => ({ default: m.Connectors })));
+const SavedLoginsSettings = lazy(() => import("./SavedLogins").then(m => ({ default: m.SavedLoginsSettings })));
+const SiteProfilesSettings = lazy(() => import("./SiteProfiles").then(m => ({ default: m.SiteProfilesSettings })));
+const HistoryControls = lazy(() => import("./HistoryControls").then(m => ({ default: m.HistoryControls })));
+const PairForm = lazy(() => import("./pairing-ui").then(m => ({ default: m.PairForm })));
+const PromptCard = lazy(() => import("./pairing-ui").then(m => ({ default: m.PromptCard })));
+const PairingDesk = lazy(() => import("./PairingDesk").then(m => ({ default: m.PairingDesk })));
+const Welcome = lazy(() => import("./Welcome").then(m => ({ default: m.Welcome })));
 
 type Section = "inbox" | "activity" | "connectors" | "devices" | "settings";
 type Filter = "all" | "pending" | "active";
@@ -119,7 +125,7 @@ function StatusPill({ request, now }: { request: LoginRequest; now: number }) {
   );
 }
 
-function RequestCard({
+const RequestCard = memo(function RequestCard({
   request,
   selected,
   now,
@@ -153,7 +159,7 @@ function RequestCard({
       <ChevronRight size={18} className="card-chevron" aria-hidden="true" />
     </button>
   );
-}
+});
 
 function EmptyState({
   title,
@@ -404,26 +410,33 @@ export function App() {
     });
   };
   const isDemo = !workspace.connection;
-  const current = workspace.requests.filter(
-    (request) =>
-      ["pending", "approved", "active"].includes(request.status) &&
-      new Date(request.expiresAt).getTime() > now,
-  );
-  const history = workspace.requests.filter(
-    (request) => !current.includes(request),
-  );
-  const pending = current.filter((request) => request.status === "pending");
-  const inProgress = current.filter((request) => request.status !== "pending");
-  const filtered = current.filter(
-    (request) =>
-      (filter === "all" ||
-        (filter === "pending"
-          ? request.status === "pending"
-          : request.status !== "pending")) &&
-      `${request.agent} ${request.title} ${request.origin}`
-        .toLowerCase()
-        .includes(query.toLowerCase()),
-  );
+  const { current, history, pending, inProgress } = useMemo(() => {
+    const cur: LoginRequest[] = [];
+    const hist: LoginRequest[] = [];
+    const pend: LoginRequest[] = [];
+    const prog: LoginRequest[] = [];
+    for (const request of workspace.requests) {
+      if ((request.status === "pending" || request.status === "approved" || request.status === "active") && Date.parse(request.expiresAt) > now) {
+        cur.push(request);
+        if (request.status === "pending") pend.push(request);
+        else prog.push(request);
+      } else {
+        hist.push(request);
+      }
+    }
+    return { current: cur, history: hist, pending: pend, inProgress: prog };
+  }, [workspace.requests, now]);
+  const filtered = useMemo(() => {
+    const needle = query.toLowerCase();
+    return current.filter(
+      (request) =>
+        (filter === "all" ||
+          (filter === "pending"
+            ? request.status === "pending"
+            : request.status !== "pending")) &&
+        (!needle || `${request.agent} ${request.title} ${request.origin}`.toLowerCase().includes(needle)),
+    );
+  }, [current, filter, query]);
   const selected =
     selectedId !== null ? workspace.requests.find((request) => request.id === selectedId)
       : notificationEntry.present ? undefined : filtered[0];
@@ -594,15 +607,21 @@ export function App() {
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => {
-    if ("serviceWorker" in navigator && window.isSecureContext)
-      navigator.serviceWorker.register(serviceWorkerUrl()).catch(() => {
-        /* The dashboard works without push. */
-      });
-    if (!("serviceWorker" in navigator)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if ("serviceWorker" in navigator && window.isSecureContext) {
+      timer = setTimeout(() => {
+        navigator.serviceWorker.register(serviceWorkerUrl()).catch(() => {
+          /* The dashboard works without push. */
+        });
+      }, 150);
+    }
+    if (!("serviceWorker" in navigator)) return () => { clearTimeout(timer); };
     const openRequest = (event: MessageEvent) => receiveNotification(notificationMessage(event.data));
     navigator.serviceWorker.addEventListener("message", openRequest);
-    return () =>
+    return () => {
+      clearTimeout(timer);
       navigator.serviceWorker.removeEventListener("message", openRequest);
+    };
   }, [receiveNotification]);
 
   const takeAction = async (
@@ -641,6 +660,7 @@ export function App() {
   const navigate = (next: Section) => {
     setSection(next);
     setSelectedId(null);
+    window.scrollTo?.(0, 0);
   };
   const exportHistory = () => {
     const file = new Blob(
@@ -681,7 +701,24 @@ export function App() {
   const sectionTitle = section === "inbox" ? "Inbox" : section === "activity" ? "Activity" : section === "connectors" ? "Connectors" : section === "devices" ? "Devices" : "Settings";
   const statusLabel = isDemo ? "Demo mode" : workspace.status === "connected" ? "Bridge connected" : workspace.status === "connecting" ? "Connecting…" : "Bridge offline";
 
-  if (deskLink) return <PairingDesk code={deskLink.code} link={deskLink.link} />;
+  // Prefetch secondary views and BrowserPanel shortly after initial connect so
+  // section switching and opening a request never wait on a network chunk fetch.
+  useEffect(() => {
+    if (workspace.status !== "connected") return;
+    const timer = setTimeout(() => {
+      probeWebpSupport();
+      void import("./BrowserPanel");
+      void import("./Connectors");
+      void import("./DeviceManager");
+      void import("./SavedLogins");
+      void import("./SiteProfiles");
+      void import("./HistoryControls");
+      void import("./pairing-ui");
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [workspace.status]);
+
+  if (deskLink) return <Suspense fallback={null}><PairingDesk code={deskLink.code} link={deskLink.link} /></Suspense>;
 
   // A pairing link opened during the demo is still a pairing link.
   if (!workspace.connection && (!demo || workspace.pendingInvite || workspace.pairingSwitch)) return (
@@ -693,7 +730,7 @@ export function App() {
           <button className="icon-button" aria-label="Dismiss pairing notice" onClick={workspace.dismissPairingNotice}><X size={15} /></button>
         </div>
       ) : null}
-      <Welcome workspace={workspace} onDemo={enterDemo} onOwnerToken={() => setConnectOpen(true)} onPaired={paired} />
+      <Suspense fallback={null}><Welcome workspace={workspace} onDemo={enterDemo} onOwnerToken={() => setConnectOpen(true)} onPaired={paired} /></Suspense>
       {connectOpen ? <ConnectDialog workspace={workspace} notificationForRemember={notifications.forRemember} onClose={() => setConnectOpen(false)} /> : null}
       {toast ? <Toast message={toast} onDismiss={() => setToast("")} /> : null}
     </div>
@@ -836,7 +873,7 @@ export function App() {
                   <NotificationNoticeView notice={notificationNotice} open={openNotificationRequest} dismiss={() => setNotificationNotice(null)} />
                 ) : null}
                 {selected && (!mobileLayout || selectedId) ? (
-                  <BrowserPanel request={selected} workspace={workspace} now={now} busy={busy} onAction={takeAction} onBack={() => setSelectedId(null)} />
+                  <Suspense fallback={null}><BrowserPanel request={selected} workspace={workspace} now={now} busy={busy} onAction={takeAction} onBack={() => setSelectedId(null)} /></Suspense>
                 ) : (
                   <div className="no-selection">
                     <span className="empty-icon"><ShieldCheck size={28} strokeWidth={1.5} aria-hidden="true" /></span>
@@ -878,11 +915,11 @@ export function App() {
                   <EmptyState title="Nothing here yet." text="Requests appear here after you hand back, decline, or let them expire." />
                 )}
               </div>
-              <HistoryControls workspace={workspace} now={now} notify={notify} />
+              <Suspense fallback={null}><HistoryControls workspace={workspace} now={now} notify={notify} /></Suspense>
               <p className="privacy-strip"><ShieldCheck size={16} aria-hidden="true" /> History records what happened to a request. Passwords, cookies and browser images are never part of it.</p>
             </div>
           ) : section === "connectors" ? (
-            <Connectors isDemo={isDemo} />
+            <Suspense fallback={null}><Connectors isDemo={isDemo} /></Suspense>
           ) : section === "devices" ? (
             <div className="page-column">
               <div className="section-title"><h1>Devices</h1></div>
@@ -914,11 +951,11 @@ export function App() {
                   ) : null}
                 </div>
               </section>
-              <DeviceManager workspace={workspace} notify={notify} notificationForRemember={notifications.forRemember} />
+              <Suspense fallback={null}><DeviceManager workspace={workspace} notify={notify} notificationForRemember={notifications.forRemember} /></Suspense>
               <section className="content-card setup-card">
                 <h2>Set up a computer</h2>
                 <p>Paste this into a coding agent on the computer your agents use. It installs Keep Safe, starts it and shows a QR code to scan here.</p>
-                <PromptCard compact />
+                <Suspense fallback={null}><PromptCard compact /></Suspense>
                 <a className="text-link" href={`${repository}/blob/main/docs/connection.md`} target="_blank" rel="noreferrer">Connection guide <ExternalLink size={13} aria-hidden="true" /></a>
               </section>
             </div>
@@ -952,8 +989,10 @@ export function App() {
                   <div className="notification-actions"><button className="button button-light" onClick={() => { void install.install(); }}>Install Keep Safe</button></div>
                 </section>
               ) : null}
-              <SavedLoginsSettings onConnectors={() => navigate("connectors")} />
-              <SiteProfilesSettings workspace={workspace} notify={notify} />
+              <Suspense fallback={null}>
+                <SavedLoginsSettings onConnectors={() => navigate("connectors")} />
+                <SiteProfilesSettings workspace={workspace} notify={notify} />
+              </Suspense>
               <section className="content-card settings-card privacy-card">
                 <div className="settings-card-head"><span className="settings-section-icon"><ShieldCheck size={20} aria-hidden="true" /></span><h2>Private by design</h2></div>
                 <ul className="privacy-list">
@@ -991,7 +1030,7 @@ export function App() {
       {pairOpen ? (
         <Sheet title="Pair with your computer" onClose={() => setPairOpen(false)}>
           <p>On your computer, run <code>keep-safe pair</code>, then scan the QR code it shows.</p>
-          <PairForm workspace={workspace} onPaired={paired} />
+          <Suspense fallback={null}><PairForm workspace={workspace} onPaired={paired} /></Suspense>
         </Sheet>
       ) : null}
       {welcomeBack && workspace.connection ? (
