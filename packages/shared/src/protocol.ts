@@ -61,6 +61,9 @@ export interface BridgeInfo {
   checkedFillAvailable?: boolean;
   /** The owner can decline a request with a note that tells the agent what to do instead. */
   declineNotesAvailable?: boolean;
+  /** Since 0.15.3: a paired phone signs each request (`KeepSafe-Proof`) and
+   * opens its socket with a proof, instead of sending its device key. */
+  requestProofsAvailable?: boolean;
   /** The bridge supports opt-in persistent per-site browser profiles (zero passwords stored). */
   siteProfilesAvailable?: boolean;
   /** The bridge supports WebRTC signaling/DataChannel transport with WebSocket fallback. */

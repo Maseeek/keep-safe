@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, timingSafeEqual, randomUUID, randomInt } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, timingSafeEqual, randomUUID, randomInt } from 'node:crypto';
 import { createServer, type ClientRequest, type IncomingMessage, type RequestOptions, type ServerResponse } from 'node:http';
 import { Agent as HttpsAgent } from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -20,15 +20,19 @@ import { validRtcCandidate, validRtcSdp, type RtcPeer, type RtcPeerFactory } fro
 import {
   deriveE2eeSession,
   E2EE_VERSION,
+  e2eeKeyFingerprint,
   generateE2eeKeyPair,
   generateEphemeralKeyPair,
   isValidE2eeNonce,
   isValidE2eePublicKey,
   randomNonce,
   registerNativeAesGcm,
+  sealPairingSecret,
   type E2eeKeyPairData,
   type E2eeSession,
 } from '../../shared/src/e2ee';
+import { pageSecurityHeaders } from '../../shared/src/page-headers';
+import { parseRequestProof, REQUEST_PROOF_WINDOW_MS, requestProofMessage, socketProofMessage, usesRequestProof } from '../../shared/src/request-proof';
 
 // Register native synchronous OpenSSL AES-256-GCM on Node.js so every E2EE
 // WebSocket message and 60fps binary frame avoids libuv threadpool hops while
@@ -143,6 +147,11 @@ interface Entry {
   navigationAvailable?: boolean;
 }
 interface Client {
+  /** The socket was opened on this computer, straight to the bridge. Only such
+   * a socket may use the owner key. */
+  local?: boolean;
+  /** A tunnel or Tailscale Serve passed the socket on. */
+  proxied?: boolean;
   lastFrame?: { data?: string; bytes?: Buffer; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
   /** Whatever is feeding this client images: a capture timer or a live stream. */
   frames?: { stop(): void; live: boolean };
@@ -225,6 +234,24 @@ function equalToken(actual: string | undefined, expected: string) {
   const right = Buffer.from(expected);
   return left.length === right.length && timingSafeEqual(left, right);
 }
+/** Headers a tunnel, Tailscale Serve or another proxy adds. A request that
+ * carries one came from somewhere else, whatever address it arrived from. */
+const forwardedHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'cf-ray', 'cdn-loop', 'tailscale-user-login'];
+/** True for a request made on this computer straight to the bridge: from a
+ * loopback address, to a loopback host name, through no proxy. A Cloudflare
+ * tunnel connects from loopback too, but with the public host name and its
+ * own headers; a tailnet listener sees the phone's address. */
+function onThisComputer(request: IncomingMessage) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress ?? '')) return false;
+  if (throughProxy(request)) return false;
+  const host = (request.headers.host ?? '').toLowerCase().replace(/:\d{1,5}$/, '');
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(host);
+}
+/** A request a tunnel or Tailscale Serve passed on. */
+function throughProxy(request: IncomingMessage) { return forwardedHeaders.some(name => request.headers[name] !== undefined); }
+const pairAgainEncrypted = 'Pair this phone again from your computer. A phone that reaches it through a tunnel must use an encrypted connection.';
+const ownerKeyHere = 'The owner key works only on the computer running Keep Safe. Pair this phone with a code from keep-safe pair.';
+const agentKeyHere = 'The agent key works only on the computer running Keep Safe, where the browser it is handed back is.';
 function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
   return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
@@ -252,16 +279,26 @@ function fieldNames(value: unknown): string[] | undefined {
   if (names.some(name => /[@\\:=]|\d{5,}/.test(name))) throw new HttpError(400, 'fields are names such as "Email" or "Password", never values.');
   return names.length ? [...new Set(names)] : undefined;
 }
-class HttpError extends Error { constructor(readonly status: number, message: string) { super(message); } }
+class HttpError extends Error { constructor(readonly status: number, message: string, readonly extra?: Record<string, unknown>) { super(message); } }
 /** Why the owner's phone could not do something, written for the owner. Other
  * errors are answered with a general message: they can name internals. */
 class OwnerNotice extends Error {}
-async function jsonBody(request: IncomingMessage) {
-  if (!request.headers['content-type']?.startsWith('application/json')) throw new HttpError(415, 'Use application/json.');
+/** Bodies read before their route, because a signed request's proof covers its body. */
+const readBodies = new WeakMap<IncomingMessage, Buffer>();
+async function rawBody(request: IncomingMessage) {
+  const read = readBodies.get(request);
+  if (read) return read;
   let length = 0;
   const parts: Buffer[] = [];
   for await (const part of request) { const data = Buffer.from(part); length += data.length; if (length > 16_384) throw new HttpError(413, 'Request body is too large.'); parts.push(data); }
-  try { const value: unknown = JSON.parse(Buffer.concat(parts).toString()); if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(); return value as Record<string, unknown>; }
+  const body = Buffer.concat(parts);
+  readBodies.set(request, body);
+  return body;
+}
+async function jsonBody(request: IncomingMessage) {
+  if (!request.headers['content-type']?.startsWith('application/json')) throw new HttpError(415, 'Use application/json.');
+  const body = await rawBody(request);
+  try { const value: unknown = JSON.parse(body.toString()); if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(); return value as Record<string, unknown>; }
   catch { throw new HttpError(400, 'Invalid JSON object.'); }
 }
 function pushSubscription(value: Record<string, unknown>): PushSubscription {
@@ -333,6 +370,9 @@ export async function createBridge(options: BridgeOptions) {
   const profiles = await createSiteProfileStore(options.profilesDir, now);
   await profiles.prune();
   const e2eeKeys = options.e2ee ?? await generateE2eeKeyPair();
+  /** Carried in every pairing link and QR code, so a phone checks the key the
+   * network hands it against the one on this computer's screen. */
+  const e2eeFingerprint = await e2eeKeyFingerprint(e2eeKeys.publicKey);
   const subscriptionsWriter = atomicJsonWriter(options.subscriptionsFile);
   const persistSubscriptions = () => subscriptionsWriter.write([...subscriptions.values()]);
   const available = !!options.browserFactory || await browserAvailable();
@@ -343,7 +383,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, webpAvailable: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, webpAvailable: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, requestProofsAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -355,7 +395,7 @@ export async function createBridge(options: BridgeOptions) {
     const address = options.link ? options.link.url() : options.publicUrl ?? localUrl;
     if (!address) return undefined;
     const link = new URL(options.appUrl ?? address);
-    link.hash = new URLSearchParams({ pair: code, ...(link.origin === new URL(address).origin ? {} : { bridge: address }) }).toString();
+    link.hash = new URLSearchParams({ pair: code, ...(link.origin === new URL(address).origin ? {} : { bridge: address }), key: e2eeFingerprint }).toString();
     return link.href;
   };
   const pairingCodes = new Map<string, { expiresAt: number; claimed?: { name: string; at: number } }>();
@@ -960,9 +1000,30 @@ export async function createBridge(options: BridgeOptions) {
     if (stopping || client.ws.readyState !== WebSocket.OPEN) return;
     if (!message) throw new Error('Invalid message.');
     if (!client.authenticated) {
-      if (message.type !== 'auth' || typeof message.token !== 'string') { client.ws.close(4001, 'Authentication required'); return; }
-      const master = equalToken(message.token, options.ownerToken);
-      const device = !master && !equalToken(message.token, options.agentToken) ? devices.authenticate(message.token) : undefined;
+      // A phone that signs its requests opens its socket the same way: a proof
+      // bound to the handshake it sends, never its key.
+      const proved = message.type === 'auth' && message.token === undefined && typeof message.device === 'string' && typeof message.proof === 'string';
+      if (message.type !== 'auth' || (!proved && typeof message.token !== 'string')) { client.ws.close(4001, 'Authentication required'); return; }
+      let master = false;
+      let device: ReturnType<typeof devices.authenticate>;
+      if (proved) {
+        const hello = message.e2ee && typeof message.e2ee === 'object' && !Array.isArray(message.e2ee) ? message.e2ee as Record<string, unknown> : undefined;
+        if (!hello || !isValidE2eePublicKey(hello.publicKey) || !isValidE2eePublicKey(hello.ephemeralPublicKey) || !isValidE2eeNonce(hello.nonce)) { client.ws.close(4003, 'Invalid encrypted handshake'); return; }
+        device = devices.prove(message.device, socketProofMessage(message.device as string, hello.publicKey, hello.ephemeralPublicKey, hello.nonce), message.proof);
+        // The handshake is what shows it is that phone, so its key must be pinned.
+        if (!device?.e2eePublicKey) { client.ws.close(4001, 'Authentication required'); return; }
+        // A copy of an earlier handshake could still hold a place, so each is good once.
+        if (!freshProof(`socket:${device.id}:${hello.nonce}`)) { client.ws.close(authTimeoutCode, 'Handshake already used'); return; }
+        if (!devices.requiresProof(device.id)) await devices.requireProof(device.id);
+      } else {
+        master = equalToken(message.token as string, options.ownerToken);
+        if (master && !client.local) { client.ws.close(4001, 'Owner key works only on this computer'); return; }
+        device = !master && !equalToken(message.token as string, options.agentToken) ? devices.authenticate(message.token as string) : undefined;
+        // Without a pinned encryption key, a key that should never travel would
+        // be enough to watch and type. 4026 leaves an older page paired.
+        if (device && devices.requiresProof(device.id) && !device.e2eePublicKey) { client.ws.close(4026, 'Reload Keep Safe on this phone'); return; }
+        if (device && !device.e2eePublicKey && client.proxied) { client.ws.close(4003, 'Encrypted channel required'); return; }
+      }
       if (!master && !device) { client.ws.close(4001, 'Authentication required'); return; }
       // Counted when it authenticates, so sockets that waited together cannot pass the limit.
       if ([...clients].filter(other => other.authenticated).length >= authenticatedSockets) { client.ws.close(1013, 'Too many connections'); return; }
@@ -1301,6 +1362,31 @@ export async function createBridge(options: BridgeOptions) {
     for (const client of clients) if (client.deviceId === id) { unwatch(client); client.ws.close(4001, 'Phone pairing expired or revoked'); }
     for (const [endpoint, subscription] of subscriptions) if (subscription.deviceId === id) subscriptions.delete(endpoint);
   }
+  /** Nonces of proofs already accepted, until their time can no longer pass. */
+  const usedProofs = new Map<string, number>();
+  function freshProof(key: string) {
+    const time = now();
+    if (usedProofs.size > 1000) for (const [used, until] of usedProofs) if (until <= time) usedProofs.delete(used);
+    if (usedProofs.has(key)) return false;
+    if (usedProofs.size >= 50_000) throw new HttpError(429, 'Too many requests. Try again shortly.');
+    usedProofs.set(key, time + 2 * REQUEST_PROOF_WINDOW_MS);
+    return true;
+  }
+  /** The phone a signed request comes from, if the proof holds. It covers the
+   * method, the path, the time, a nonce and the body, so it is good once. */
+  async function provenDevice(request: IncomingMessage, url: URL) {
+    const proof = parseRequestProof(request.headers.authorization);
+    if (!proof) return undefined;
+    const body = request.method === 'POST' ? await rawBody(request) : Buffer.alloc(0);
+    const message = requestProofMessage(request.method ?? 'GET', url.pathname + url.search, proof.time, proof.nonce, createHash('sha256').update(body).digest('hex'));
+    const device = devices.prove(proof.deviceId, message, proof.signature);
+    if (!device) return undefined;
+    // Only a phone that proved itself learns this computer's time.
+    if (Math.abs(proof.time - now()) > REQUEST_PROOF_WINDOW_MS) throw new HttpError(401, 'This phone\u2019s clock is too far from this computer\u2019s. Check the time on both.', { proof: 'clock', now: new Date(now()).toISOString() });
+    if (!freshProof(`request:${device.id}:${proof.nonce}`)) throw new HttpError(409, 'This request was already received.');
+    if (!devices.requiresProof(device.id)) await devices.requireProof(device.id);
+    return device;
+  }
   const staticTypes: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.ico': 'image/x-icon' };
   const compressibleExts = new Set(['.html', '.js', '.css', '.json', '.svg', '.webmanifest']);
   let cachedStaticRoot: string | undefined;
@@ -1363,7 +1449,9 @@ export async function createBridge(options: BridgeOptions) {
       // page names its own socket origin when the Host header is a plain host.
       const host = request.headers.host;
       const ownSocket = host && /^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$/.test(host) ? ` ws://${host}` : '';
-      response.setHeader('Content-Security-Policy', `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*${ownSocket}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`);
+      // The same headers as the hosted app, so a phone that loads the app from
+      // this computer is protected the same way.
+      for (const [name, value] of Object.entries(pageSecurityHeaders(ownSocket))) response.setHeader(name, value);
       const acceptEncoding = request.headers['accept-encoding'];
       if (cached.gzip && typeof acceptEncoding === 'string' && acceptEncoding.includes('gzip')) {
         response.setHeader('Content-Encoding', 'gzip');
@@ -1386,6 +1474,9 @@ export async function createBridge(options: BridgeOptions) {
       const found = pairingFrom(request, body.code);
       const name = safeText(body.name, 'Device name', 80, 'Phone');
       const e2eePublicKey = body.e2eePublicKey === undefined ? undefined : (isValidE2eePublicKey(body.e2eePublicKey) ? body.e2eePublicKey : (() => { throw new HttpError(400, 'Invalid device encryption key.'); })());
+      // A phone that can open it gets its new key encrypted to its own public
+      // key, so the tunnel that carries this answer never sees the key itself.
+      const sealed = body.sealed === true && !!e2eePublicKey;
       if (!found || found.item.claimed || now() >= found.item.expiresAt) throw new HttpError(401, 'This pairing code is not valid any more. Create a fresh one on your computer.');
       // Single use: mark before the first await so a second claim cannot race it.
       const claim = { name, at: now() };
@@ -1412,22 +1503,48 @@ export async function createBridge(options: BridgeOptions) {
         const answer = address === undefined ? undefined : devices.answer(known.id, `keep-safe-relinked:${found.code}:${String(address)}:${e2eeKeys.publicKey}`);
         json(response, 200, { device: e2eePublicKey ? { ...known, e2eePublicKey } : known, relinked: true, ...(answer ? { proof: answer } : {}), info }); return;
       }
-      const pairing = devicePairing.then(() => devices.pair(name, e2eePublicKey));
+      // A phone that can open a sealed key signs its requests from the start, so
+      // its key is never accepted as a bearer token, wherever it might turn up.
+      const pairing = devicePairing.then(() => devices.pair(name, e2eePublicKey, sealed));
       devicePairing = pairing.then(() => {}, () => {});
+      let pairedId: string | undefined;
       try {
         const paired = await pairing;
+        pairedId = paired.device.id;
+        const answer = sealed && e2eePublicKey
+          ? { device: paired.device, sealedToken: await sealPairingSecret({ localStaticPrivate: e2eeKeys.privateKey, remoteStaticPublic: e2eePublicKey, bridgePublicKey: e2eeKeys.publicKey, devicePublicKey: e2eePublicKey, deviceId: paired.device.id, code: found.code }, paired.token) }
+          : paired;
         pairingFailures = 0;
-        json(response, 201, { ...paired, info });
+        json(response, 201, { ...answer, info });
       } catch (error) {
+        // A phone that never received its key must not stay paired.
+        if (pairedId && devices.remove(pairedId)) await devices.persist().catch(() => {});
         if (found.item.claimed === claim) found.item.claimed = undefined;
         throw new HttpError(/already paired/.test((error as Error).message) ? 429 : 500, /already paired/.test((error as Error).message) ? (error as Error).message : 'The phone could not be paired. Try again.');
       }
       return;
     }
-    const token = authorization(request);
+    const proven = usesRequestProof(request.headers.authorization) ? await provenDevice(request, url) : undefined;
+    const token = proven ? undefined : authorization(request);
     const master = equalToken(token, options.ownerToken);
     const agent = equalToken(token, options.agentToken);
-    const device = !master && !agent ? devices.authenticate(token) : undefined;
+    // The owner key can pair phones. It is used on this computer and never
+    // needs to cross a tunnel or a tailnet, so a copy that does is refused.
+    if (master && !onThisComputer(request)) { rate(request); throw new HttpError(403, ownerKeyHere); }
+    // The agent key is handed a loopback debugging address, of no use to anyone
+    // elsewhere. A copy that arrives through a tunnel was leaked: it could only
+    // put sign-in requests on the owner's phone and read where they ended.
+    if (agent && !onThisComputer(request)) { rate(request); throw new HttpError(403, agentKeyHere); }
+    const bearer = !proven && !master && !agent ? devices.authenticate(token) : undefined;
+    // A phone that signs its requests never sends its key. One that arrives
+    // anyway was copied from somewhere. 426, not 401: an older page of the app
+    // still open on that phone must not take it as the pairing ending.
+    if (bearer && devices.requiresProof(bearer.id)) { rate(request); throw new HttpError(426, 'Reload Keep Safe on this phone to continue.'); }
+    // A phone paired before encryption, or by a page without Web Crypto (a
+    // plain-HTTP tailnet address), has no pinned key. Its typing would cross a
+    // tunnel in the clear, so it is served directly only.
+    if (bearer && !bearer.e2eePublicKey && throughProxy(request)) { rate(request); throw new HttpError(403, pairAgainEncrypted); }
+    const device = proven ?? bearer;
     const owner = master || !!device;
     rate(request, master ? 'owner:master' : agent ? 'agent' : device ? `owner:${device.id}` : undefined);
     if (!owner && !agent) throw new HttpError(401, 'A valid bridge token is required.');
@@ -1780,7 +1897,7 @@ export async function createBridge(options: BridgeOptions) {
       json(response, 200, { ok: true }); return;
     }
     throw new HttpError(404, 'Not found.');
-  })().catch(error => { if (!response.headersSent) json(response, error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : 'The bridge could not complete this request.' }); else response.end(); }); };
+  })().catch(error => { if (!response.headersSent) json(response, error instanceof HttpError ? error.status : 500, { error: error instanceof HttpError ? error.message : 'The bridge could not complete this request.', ...(error instanceof HttpError ? error.extra : {}) }); else response.end(); }); };
   const server = createServer(handler);
   // Loopback first. Extra listeners are private-network addresses the owner
   // chose, such as this computer's Tailscale IP.
@@ -1800,12 +1917,12 @@ export async function createBridge(options: BridgeOptions) {
     // Sockets that never authenticate must not keep the owner out. The oldest
     // one waiting gives way: a phone authenticates as soon as it is connected.
     if (waiting.length >= pendingSockets) { clients.delete(waiting[0]); clearTimeout(waiting[0].timer); waiting[0].ws.terminate(); }
-    sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws));
+    sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws, request));
   };
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
-  sockets.on('connection', ws => {
-    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), recvPending: 0, count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
+  sockets.on('connection', (ws, request: IncomingMessage) => {
+    const client: Client = { local: onThisComputer(request), proxied: throughProxy(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), recvPending: 0, count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });

@@ -6,6 +6,7 @@ import { createBridge, type BridgeOptions } from '../src/server';
 import type { BrowserSession } from '../src/browser';
 import type { ViewportRequest } from '../../shared/src/protocol';
 import { connectionOrigin, tailnetHost } from '../src/connection-options';
+import { e2eeKeyFingerprint, generateE2eeKeyPair, openPairingSecret } from '../../shared/src/e2ee';
 
 const ownerToken = 'pairing-owner-secret';
 const agentToken = 'pairing-agent-secret';
@@ -73,6 +74,35 @@ describe('one-time pairing codes', () => {
     expect((await bridge.call('/api/status', undefined, agentToken)).data).toMatchObject({ phones: 1 });
     expect((await bridge.call(`/api/devices/${paired.data.device.id}/revoke`, {}, ownerToken)).status).toBe(200);
     expect((await bridge.call('/api/requests', undefined, paired.data.token)).status).toBe(401);
+  });
+
+  it('names its encryption key in every link, and seals a new phone key to the phone that asks', async () => {
+    const bridge = await start();
+    const created = await bridge.call('/api/pairing', {}, ownerToken);
+    const key = new URLSearchParams(new URL(created.data.link).hash.slice(1)).get('key');
+    expect(key).toBe(await e2eeKeyFingerprint(bridge.info.e2eePublicKey!));
+    const phoneKeys = await generateE2eeKeyPair();
+    const paired = await bridge.call('/api/pair', { code: created.data.code, name: 'Pixel', e2eePublicKey: phoneKeys.publicKey, sealed: true });
+    expect(paired.status).toBe(201);
+    expect(paired.data.token).toBeUndefined();
+    expect(JSON.stringify(paired.data)).not.toMatch(/[a-f0-9]{64}/);
+    const input = { localStaticPrivate: phoneKeys.privateKey, remoteStaticPublic: bridge.info.e2eePublicKey!, bridgePublicKey: bridge.info.e2eePublicKey!, devicePublicKey: phoneKeys.publicKey, deviceId: paired.data.device.id, code: created.data.code };
+    const token = await openPairingSecret(input, paired.data.sealedToken);
+    expect(token).toMatch(/^[a-f0-9]{64}$/);
+    // It signs its requests from now on, so its key on its own is refused.
+    expect((await bridge.call('/api/requests', undefined, token)).status).toBe(426);
+    // Only for this phone, this code and this computer.
+    await expect(openPairingSecret({ ...input, code: 'AAAAAAAA' }, paired.data.sealedToken)).rejects.toThrow();
+    await expect(openPairingSecret({ ...input, deviceId: crypto.randomUUID() }, paired.data.sealedToken)).rejects.toThrow();
+    await expect(openPairingSecret({ ...input, localStaticPrivate: (await generateE2eeKeyPair()).privateKey }, paired.data.sealedToken)).rejects.toThrow();
+    // A phone page from before sealing, or one without keys of its own, is answered as before.
+    for (const extra of [{ e2eePublicKey: (await generateE2eeKeyPair()).publicKey }, { sealed: true }]) {
+      const { code } = (await bridge.call('/api/pairing', {}, ownerToken)).data;
+      const plain = await bridge.call('/api/pair', { code, name: 'Older', ...extra });
+      expect(plain.status).toBe(201);
+      expect(plain.data.token).toMatch(/^[a-f0-9]{64}$/);
+      expect(plain.data.sealedToken).toBeUndefined();
+    }
   });
 
   it('expires codes after ten minutes and cancels them after repeated wrong guesses', async () => {
@@ -194,7 +224,8 @@ describe('scanning again and a changing public address', () => {
     address = 'https://first-words.trycloudflare.com'; state = 'ready';
     const created = await bridge.call('/api/pairing', {}, ownerToken);
     expect(created.status).toBe(201);
-    expect(created.data.link).toBe(`https://app.example/#pair=${created.data.code}&bridge=${encodeURIComponent(address)}`);
+    const key = await e2eeKeyFingerprint(bridge.info.e2eePublicKey!);
+    expect(created.data.link).toBe(`https://app.example/#pair=${created.data.code}&bridge=${encodeURIComponent(address)}&key=${key}`);
     expect(created.data.link).not.toContain(ownerToken);
     expect((await bridge.call('/api/pair/status', { code: created.data.code })).data.link).toBe(created.data.link);
     expect((await bridge.call('/api/status', undefined, agentToken)).data).toMatchObject({ link: 'ready', publicUrl: address });
@@ -207,7 +238,7 @@ describe('scanning again and a changing public address', () => {
     // Without a separate app, the bridge's own address is the whole link.
     const own = await start();
     const code = (await own.invite()).code;
-    expect((await own.call('/api/pair/status', { code })).data.link).toBe(`${own.url}/#pair=${code}`);
+    expect((await own.call('/api/pair/status', { code })).data.link).toBe(`${own.url}/#pair=${code}&key=${await e2eeKeyFingerprint(own.info.e2eePublicKey!)}`);
   });
 });
 

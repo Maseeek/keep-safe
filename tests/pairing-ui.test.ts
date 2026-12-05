@@ -6,8 +6,10 @@ import { WebSocketServer } from 'ws';
 import { openBrowser } from '../packages/bridge/src/browser';
 import { createBridge } from '../packages/bridge/src/server';
 import { BridgeClient } from '../packages/mcp/src/client';
+import { e2eeKeyFingerprint, generateE2eeKeyPair } from '../packages/shared/src/e2ee';
 import { startLoginFixture } from './fixtures/login-site';
 import { switchToLiveBrowser } from './helpers/live-browser';
+import { containsDeviceKey, devicesFile, tokenInStore } from './helpers/phone-proof';
 
 const ownerToken = 'pairing-ui-owner-secret';
 const agentToken = 'pairing-ui-agent-secret';
@@ -70,8 +72,8 @@ describe('pairing and onboarding', () => {
       expect(saved.local).not.toBeNull();
       expect(JSON.stringify(saved)).not.toContain(ownerToken);
       expect(JSON.stringify(saved)).not.toContain(code);
-      const device = JSON.parse(saved.local!) as { token: string; device: { name: string } };
-      expect(device.token).toMatch(/^[a-f0-9]{64}$/);
+      // It signs its requests from the start, so it keeps a signing key no script can read instead of its key.
+      await expect.poll(async () => (JSON.parse((await stored(page)).local!) as { token: string }).token).toBe(tokenInStore);
       await page.getByRole('button', { name: 'Done', exact: true }).click();
       await page.getByText('Bridge connected', { exact: true }).waitFor();
 
@@ -276,6 +278,57 @@ describe('pairing and onboarding', () => {
       await silent(between);
       expect(test.errors).toEqual([]);
     } finally { await test.close(); await liar.close(); await between.close(); }
+  }, 60_000);
+
+  it('keeps only the computer key its link names, and only a phone key sealed to this phone', async () => {
+    const phones = await devicesFile();
+    const { bridge } = await start({ devicesFile: phones });
+    const created = async () => {
+      const response = await fetch(`${bridge.url}/api/pairing`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' }, body: '{}' });
+      const { code, link } = await response.json() as { code: string; link: string };
+      return { code, key: new URLSearchParams(new URL(link).hash.slice(1)).get('key')! };
+    };
+    const relay = async (path: string, body: object, request?: IncomingMessage) => (await fetch(bridge.url + path, request?.method === 'GET'
+      ? { headers: { Authorization: request.headers.authorization ?? '' } }
+      : { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: request?.headers.authorization ?? '' }, body: JSON.stringify(body) })).json() as Promise<Record<string, any>>;
+    const impostor = await generateE2eeKeyPair();
+    const answers: Array<Record<string, any>> = [];
+    // Passes the real code on and the real answer back, with its own key in place of the computer's.
+    const swapsKey = await stranger(async (path, body) => path === '/api/pair' ? { ...await relay(path, body), info: { ...bridge.info, e2eePublicKey: impostor.publicKey } } : {});
+    // Asks for the phone key in the clear, as a bridge from before sealing would send it.
+    const unseals = await stranger(async (path, body) => { const { sealed: _, ...rest } = body as Record<string, unknown>; return path === '/api/pair' ? relay(path, rest) : {}; });
+    // Passes everything on unchanged, and keeps a copy of each answer.
+    const honest = await stranger(async (path, body, request) => { const answer = await relay(path, body, request); answers.push(answer); return answer; });
+    const context = await browser.newContext(phone);
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      const { key } = await created();
+      expect(key).toBe(await e2eeKeyFingerprint(bridge.info.e2eePublicKey!));
+      for (const between of [swapsKey, unseals]) {
+        const { code } = await created();
+        await page.goto('about:blank');
+        await page.goto(`${bridge.url}/#pair=${code}&bridge=${encodeURIComponent(between.url)}&key=${key}`);
+        await page.getByRole('heading', { name: 'That code did not work', exact: true }).waitFor();
+        await page.getByRole('alert').filter({ hasText: 'nothing was saved' }).waitFor();
+        expect((await stored(page)).local).toBeNull();
+      }
+      const { code } = await created();
+      await page.goto('about:blank');
+      await page.goto(`${bridge.url}/#pair=${code}&bridge=${encodeURIComponent(honest.url)}&key=${key}`);
+      await page.getByRole('heading', { name: 'Paired with test-desk', exact: true }).waitFor();
+      const saved = JSON.parse((await stored(page)).local!) as { token: string; e2ee: { bridgePublicKey: string } };
+      expect(saved.e2ee.bridgePublicKey).toBe(bridge.info.e2eePublicKey);
+      // The phone's key crossed the network only encrypted to the phone.
+      const pairing = answers.find(answer => answer.device)!;
+      expect(pairing.token).toBeUndefined();
+      expect(pairing.sealedToken).toBeDefined();
+      expect(await containsDeviceKey(JSON.stringify(answers), phones)).toBe(false);
+      // The phone keeps no copy either, only a signing key no script can read.
+      await expect.poll(async () => containsDeviceKey(JSON.stringify(await stored(page)), phones)).toBe(false);
+      expect(errors).toEqual([]);
+    } finally { await context.close(); await bridge.close(); await swapsKey.close(); await unseals.close(); await honest.close(); }
   }, 60_000);
 
   it('asks before a link moves a paired phone to another computer, and keeps or switches as told', async () => {

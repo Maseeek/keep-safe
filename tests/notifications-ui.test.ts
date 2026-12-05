@@ -4,6 +4,7 @@ import { chromium, type Browser, type BrowserContext, type Locator, type Page } 
 import webpush, { type PushSubscription } from 'web-push';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBridge } from '../packages/bridge/src/server';
+import { issuedDeviceKeys, phoneAuthorization, tokenInStore, type StoredPhone } from './helpers/phone-proof';
 
 const ownerToken = 'synthetic-notification-owner';
 const agentToken = 'synthetic-notification-agent';
@@ -77,10 +78,11 @@ async function mockBrowserPush(context: BrowserContext, publicKey = vapid.public
   }, { key: mockKey, publicKey, options });
 }
 
-async function post(bridge: Bridge, token: string, action: 'status' | 'subscribe' | 'unsubscribe', subscription: PushSubscription) {
+async function post(bridge: Bridge, token: StoredPhone | string, action: 'status' | 'subscribe' | 'unsubscribe', subscription: PushSubscription) {
+  const body = JSON.stringify(subscription);
   const response = await fetch(`${bridge.url}/api/push/${action}`, {
-    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(subscription),
+    method: 'POST', headers: { Authorization: phoneAuthorization(token, 'POST', `/api/push/${action}`, body), 'Content-Type': 'application/json' },
+    body,
   });
   expect(response.status).toBe(200);
   return response.json() as Promise<{ enabled?: boolean }>;
@@ -175,6 +177,7 @@ describe('notification enrollment on a phone', () => {
     const bridge = await createBridge({ ownerToken, agentToken, port: 0, vapid, staticDir: resolve('apps/web/dist') });
     const other = await createBridge({ ownerToken: 'synthetic-other-owner', agentToken, port: 0, vapid });
     const { context, page, external, errors } = await phone(browser, width, [bridge.url]);
+    const issued = issuedDeviceKeys(page);
     try {
       await connected(page, bridge);
       await page.getByRole('navigation', { name: 'Mobile navigation' }).getByRole('button', { name: 'Devices', exact: true }).click();
@@ -182,11 +185,17 @@ describe('notification enrollment on a phone', () => {
       await page.getByLabel('Name this phone', { exact: true }).fill('Notification test phone');
       await page.getByRole('button', { name: 'Keep this phone paired', exact: true }).click();
       await page.getByText('Notification test phone is remembered', { exact: true }).waitFor();
+      // The computer says over the encrypted socket that it takes signed requests, and the phone keeps that with its pairing.
+      await expect.poll(async () => (JSON.parse((await pairing(page)).device!) as StoredPhone).proofs).toBe(true);
+      // From then on its key is needed only to sign, so storage keeps a signing key no script can read instead.
+      await expect.poll(async () => (JSON.parse((await pairing(page)).device!) as StoredPhone).token).toBe(tokenInStore);
+      await expect.poll(() => issued.length).toBe(1);
       const originalPairing = await pairing(page);
-      const device = JSON.parse(originalPairing.device!) as { token: string };
+      expect(JSON.stringify(originalPairing)).not.toContain(issued[0]);
+      const device = { ...JSON.parse(originalPairing.device!) as StoredPhone, token: issued[0]! };
       const subscription = await subscriptionOn(page);
       await post(other, 'synthetic-other-owner', 'subscribe', subscription);
-      expect(await post(bridge, device.token, 'status', subscription)).toEqual({ enabled: false });
+      expect(await post(bridge, device, 'status', subscription)).toEqual({ enabled: false });
       const card = await settings(page);
       await off(card);
       const enable = card.getByRole('button', { name: 'Enable notifications', exact: true });
@@ -198,7 +207,7 @@ describe('notification enrollment on a phone', () => {
         await card.locator('.notification-actions').scrollIntoViewIfNeeded();
         await page.screenshot({ path: '.keep-safe/qa/notifications-settings-320.png' });
       }
-      expect(await post(bridge, device.token, 'status', subscription)).toEqual({ enabled: true });
+      expect(await post(bridge, device, 'status', subscription)).toEqual({ enabled: true });
       expect(await post(bridge, ownerToken, 'status', subscription)).toEqual({ enabled: false });
       expect(await pairing(page)).toEqual(originalPairing);
 
@@ -210,7 +219,7 @@ describe('notification enrollment on a phone', () => {
       await disable.click();
       await off(settingsCard(page));
       await expect.poll(() => settingsCard(page).getByRole('button', { name: 'Enable notifications', exact: true }).evaluate(element => document.activeElement === element)).toBe(true);
-      expect(await post(bridge, device.token, 'status', subscription)).toEqual({ enabled: false });
+      expect(await post(bridge, device, 'status', subscription)).toEqual({ enabled: false });
       expect(await post(other, 'synthetic-other-owner', 'status', subscription)).toEqual({ enabled: true });
       expect(await subscriptionOn(page)).toEqual(subscription);
       expect(await page.evaluate(() => Notification.permission)).toBe('granted');
@@ -231,6 +240,7 @@ describe('notification enrollment on a phone', () => {
   it.each(['connected', 'fresh dialog'] as const)('moves an existing master enrollment only during explicit Remember from the %s flow and removes it on Forget', async entry => {
     const bridge = await createBridge({ ownerToken, agentToken, port: 0, vapid, staticDir: resolve('apps/web/dist') });
     const { context, page, external, errors } = await phone(browser, entry === 'connected' ? 320 : 390, [bridge.url]);
+    const issued = issuedDeviceKeys(page);
     const name = 'Migrated notification phone';
     try {
       if (entry === 'connected') {
@@ -252,15 +262,19 @@ describe('notification enrollment on a phone', () => {
         await page.getByRole('button', { name: 'Connect securely', exact: true }).click();
       }
       await expect.poll(() => page.evaluate(key => localStorage.getItem(key), deviceKey)).not.toBeNull();
+      // Once the computer takes signed requests, the key itself leaves storage.
+      await expect.poll(async () => JSON.parse((await pairing(page)).device ?? '{}').token).toBe(tokenInStore);
+      await expect.poll(() => issued.length).toBe(1);
       const stored = await pairing(page);
       expect(stored.device).not.toContain(ownerToken);
       expect(stored.device).not.toContain(agentToken);
       expect(stored.session).not.toContain(ownerToken);
-      const saved = JSON.parse(stored.device!) as { token: string; device: { id: string }; source?: string };
+      expect(JSON.stringify(stored)).not.toContain(issued[0]);
+      const saved = { ...JSON.parse(stored.device!) as StoredPhone & { device: { id: string }; source?: string }, token: issued[0]! };
       expect(saved.token).not.toBe(ownerToken);
       // The notification key is stored with the pairing at once, not after the first connection.
       expect(saved.source).toBe(vapid.publicKey);
-      expect(await post(bridge, saved.token, 'status', subscription)).toEqual({ enabled: true });
+      expect(await post(bridge, saved, 'status', subscription)).toEqual({ enabled: true });
       expect(await post(bridge, ownerToken, 'status', subscription)).toEqual({ enabled: false });
       await on(await settings(page));
       const after = await mockState(page);

@@ -36,6 +36,7 @@ import { useNotifications } from "./useNotifications";
 import { readDeskLink } from "./desk-link";
 import { useInstall } from "./useInstall";
 import { probeWebpSupport } from "./screen";
+import { serviceWorkerUrl } from "./trusted-types";
 
 const BrowserPanel = lazy(() => import("./BrowserPanel").then(m => ({ default: m.BrowserPanel })));
 const DeviceManager = lazy(() => import("./DeviceManager").then(m => ({ default: m.DeviceManager })));
@@ -609,7 +610,7 @@ export function App() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     if ("serviceWorker" in navigator && window.isSecureContext) {
       timer = setTimeout(() => {
-        navigator.serviceWorker.register("/sw.js").catch(() => {
+        navigator.serviceWorker.register(serviceWorkerUrl()).catch(() => {
           /* The dashboard works without push. */
         });
       }, 150);
