@@ -84,8 +84,11 @@ export function fromBase64(value: string): Uint8Array {
   return out;
 }
 
-function asArrayBuffer(bytes: Uint8Array): ArrayBuffer {
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+function asBufferSource(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) return bytes as Uint8Array<ArrayBuffer>;
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  return copy;
 }
 
 export function isValidE2eePublicKey(value: unknown): value is string {
@@ -131,7 +134,7 @@ export async function generateEphemeralKeyPair(): Promise<{ publicKey: string; p
 async function importPublicKey(encoded: string): Promise<CryptoKey> {
   if (!isValidE2eePublicKey(encoded)) throw new Error('Invalid E2EE public key.');
   const raw = fromBase64Url(encoded);
-  return subtle().importKey('raw', asArrayBuffer(raw), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  return subtle().importKey('raw', asBufferSource(raw), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
 }
 
 async function importPrivateKey(jwk: JsonWebKey): Promise<CryptoKey> {
@@ -195,19 +198,19 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
   const transcript = encoder.encode(
     `keep-safe-e2ee-v1|${input.deviceId}|${input.bridgePublicKey}|${input.devicePublicKey}|${input.clientNonce}|${input.serverNonce}`,
   );
-  const salt = await api.digest('SHA-256', asArrayBuffer(transcript));
-  const baseKey = await api.importKey('raw', asArrayBuffer(ikm), 'HKDF', false, ['deriveKey']);
+  const salt = await api.digest('SHA-256', asBufferSource(transcript));
+  const baseKey = await api.importKey('raw', asBufferSource(ikm), 'HKDF', false, ['deriveKey']);
 
   const [c2sKey, s2cKey] = await Promise.all([
     api.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt, info: asArrayBuffer(encoder.encode('keep-safe-e2ee-v1-c2s')) },
+      { name: 'HKDF', hash: 'SHA-256', salt, info: asBufferSource(encoder.encode('keep-safe-e2ee-v1-c2s')) },
       baseKey,
       { name: 'AES-GCM', length: 256 },
       false,
       ['encrypt', 'decrypt'],
     ),
     api.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt, info: asArrayBuffer(encoder.encode('keep-safe-e2ee-v1-s2c')) },
+      { name: 'HKDF', hash: 'SHA-256', salt, info: asBufferSource(encoder.encode('keep-safe-e2ee-v1-s2c')) },
       baseKey,
       { name: 'AES-GCM', length: 256 },
       false,
@@ -232,9 +235,9 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       const aad = buildAad(sendDir, 'json', seq);
       const plaintext = encoder.encode(JSON.stringify(payload));
       const cipher = await api.encrypt(
-        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        { name: 'AES-GCM', iv: asBufferSource(iv), additionalData: asBufferSource(aad) },
         sendKey,
-        asArrayBuffer(plaintext),
+        asBufferSource(plaintext),
       );
       const envelope: EncryptedEnvelope = { type: 'enc', v: E2EE_VERSION, seq, ct: toBase64(new Uint8Array(cipher)) };
       return JSON.stringify(envelope);
@@ -250,9 +253,9 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       const aad = buildAad(recvDir, 'json', seq);
       const cipher = fromBase64(env.ct);
       const plain = await api.decrypt(
-        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        { name: 'AES-GCM', iv: asBufferSource(iv), additionalData: asBufferSource(aad) },
         recvKey,
-        asArrayBuffer(cipher),
+        asBufferSource(cipher),
       );
       recvSeq = seq;
       return JSON.parse(decoder.decode(plain));
@@ -262,9 +265,9 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       const iv = buildIv(sendDir, seq);
       const aad = buildAad(sendDir, 'bin', seq);
       const cipher = new Uint8Array(await api.encrypt(
-        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        { name: 'AES-GCM', iv: asBufferSource(iv), additionalData: asBufferSource(aad) },
         sendKey,
-        asArrayBuffer(payload),
+        asBufferSource(payload),
       ));
       const packet = new Uint8Array(12 + cipher.length);
       packet.set(E2EE_BINARY_MAGIC, 0);
@@ -286,9 +289,9 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       const aad = buildAad(recvDir, 'bin', seq);
       const cipher = packet.subarray(12);
       const plain = await api.decrypt(
-        { name: 'AES-GCM', iv: asArrayBuffer(iv), additionalData: asArrayBuffer(aad) },
+        { name: 'AES-GCM', iv: asBufferSource(iv), additionalData: asBufferSource(aad) },
         recvKey,
-        asArrayBuffer(cipher),
+        asBufferSource(cipher),
       );
       recvSeq = seq;
       return new Uint8Array(plain);

@@ -103,15 +103,50 @@ export function createScreen(): Screen {
   };
 }
 
-/** Splits a binary frame into what it says about itself and its JPEG. */
+const headerDecoder = new TextDecoder();
+let webpProbed = false;
+let webpSupported = false;
+
+/** Checks actual WebP decoding support (synchronous via canvas where available,
+ * with an async Image probe fallback for WebKit/iOS Safari which decodes WebP
+ * natively even though canvas.toDataURL does not encode it). */
+export function probeWebpSupport(): void {
+  if (webpProbed) return;
+  webpProbed = true;
+  if (typeof document !== "undefined") {
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1;
+      canvas.height = 1;
+      if (canvas.toDataURL("image/webp").startsWith("data:image/webp")) {
+        webpSupported = true;
+        return;
+      }
+    } catch { /* Fall through to Image decode probe. */ }
+  }
+  if (typeof Image !== "function") return;
+  const probe = new Image();
+  probe.onload = () => { webpSupported = probe.width > 0 && probe.height > 0; };
+  probe.onerror = () => { webpSupported = false; };
+  probe.src = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+}
+
+export function supportsWebp(): boolean {
+  return webpSupported;
+}
+
+if (typeof Image === "function" || typeof document !== "undefined") probeWebpSupport();
+
+/** Splits a binary frame into what it says about itself and its encoded image. */
 export function readBinaryFrame(data: unknown): { header: FrameHeader; image: Blob } | null {
   if (!(data instanceof ArrayBuffer) || data.byteLength < 6) return null;
   const length = new DataView(data).getUint32(0);
   if (length < 2 || length > FRAME_HEADER_LIMIT || 4 + length >= data.byteLength) return null;
   try {
-    const header = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, length))) as FrameHeader | null;
+    const header = JSON.parse(headerDecoder.decode(new Uint8Array(data, 4, length))) as FrameHeader | null;
     if (!header || header.type !== "frame" || typeof header.requestId !== "string" || typeof header.url !== "string" ||
       !Number.isFinite(header.width) || !Number.isFinite(header.height) || header.width <= 0 || header.height <= 0) return null;
-    return { header, image: new Blob([new Uint8Array(data, 4 + length)], { type: "image/jpeg" }) };
+    const type = header.mime === "image/webp" ? "image/webp" : "image/jpeg";
+    return { header, image: new Blob([new Uint8Array(data, 4 + length)], { type }) };
   } catch { return null; }
 }

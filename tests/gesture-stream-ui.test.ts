@@ -256,6 +256,18 @@ describe('touching the live page as the website itself', () => {
     } finally { await cdp.detach().catch(() => {}); await test.close(); }
   }, 60000);
 
+  it('streams native 3x resolution to a 3x phone display without clamping', async () => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
+    const test = await open(context); const { page } = test;
+    try {
+      const image = page.locator('.remote-screen img');
+      expect(test.jsonFrames).toBe(0);
+      expect(test.binaryFrames).toBeGreaterThan(0);
+      expect(await image.evaluate(element => (element as HTMLImageElement).naturalWidth / Number(element.getAttribute('width')))).toBe(3);
+      expect(test.errors).toEqual([]);
+    } finally { await test.close(); }
+  }, 40000);
+
   it('hovers, drags and scrolls with a mouse on a computer', async () => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const test = await open(context); const { page, site } = test;

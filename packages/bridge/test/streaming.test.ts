@@ -51,8 +51,171 @@ describe('adaptive JPEG streaming, desktop drags, and WebRTC transport (#19)', (
     expect(crisp).toBeDefined();
     const crispBytes = Buffer.from(crisp!.data, 'base64').length;
     const avgMovingBytes = movingSizes.reduce((sum, n) => sum + n, 0) / movingSizes.length;
-    // Moving frames (~750px, q=45) are substantially smaller than the native crisp still (q=82).
+    // Moving frames (q=56) are substantially smaller than the native crisp JPEG still (q=88).
     expect(avgMovingBytes).toBeLessThan(crispBytes * 0.75);
+  }, 45_000);
+
+  it('streams full 3x native resolution without height clamping and settles to compact WebP stills', async () => {
+    const page = await startRichScrollPage();
+    cleanup.push(() => page.close());
+    const ownerToken = '3'.repeat(64);
+    const agentToken = '4'.repeat(64);
+    const bridge = await createBridge({ ownerToken, agentToken, port: 0, allowLocalUrls: true });
+    cleanup.push(() => bridge.close());
+
+    const agent = new BridgeClient({ url: bridge.url, token: agentToken });
+    const req = await agent.create({ agent: 'HiDPI Agent', title: '3x stream', url: page.origin, ttlSeconds: 120 });
+    await fetch(`${bridge.url}/api/requests/${req.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` } });
+
+    const ws = new WebSocket(bridge.url.replace(/^http/, 'ws') + '/ws');
+    cleanup.push(async () => ws.close());
+    const binary: Array<{ header: { seq?: number; mime?: string; width: number; height: number }; bytes: Buffer }> = [];
+    let readyInfo: { webpAvailable?: boolean } | undefined;
+    ws.on('message', (raw: Buffer, isBinary: boolean) => {
+      if (!isBinary) {
+        const msg = JSON.parse(raw.toString()) as ServerMessage;
+        if (msg.type === 'ready') readyInfo = msg.info;
+        return;
+      }
+      const len = raw.readUInt32BE(0);
+      const header = JSON.parse(raw.subarray(4, 4 + len).toString()) as { seq?: number; mime?: string; width: number; height: number };
+      binary.push({ header, bytes: Buffer.from(raw.subarray(4 + len)) });
+      if (typeof header.seq === 'number') ws.send(JSON.stringify({ type: 'frame-ack', seq: header.seq }));
+    });
+    await new Promise<void>(r => ws.once('open', r));
+    ws.send(JSON.stringify({ type: 'auth', token: ownerToken }));
+    await expect.poll(() => readyInfo?.webpAvailable).toBe(true);
+
+    // 390x844 @ 3x = 1170x2532 (previously clamped at maxHeight: 2400 and scale: 2).
+    ws.send(JSON.stringify({ type: 'watch', requestId: req.id, viewport: { width: 390, height: 844, scale: 3, touch: true }, stream: true, acks: true, webp: true }));
+
+    // Initial load settles to a crisp native 3x WebP still without needing a scroll burst.
+    await expect.poll(() => binary.some(f => f.header.mime === 'image/webp'), { timeout: 10_000 }).toBe(true);
+    const jpegFrames = binary.filter(f => !f.header.mime);
+    const webpFrame = binary.find(f => f.header.mime === 'image/webp')!;
+    // Both initial frame() and the live Page.startScreencast frame must be unclamped 1170x2532.
+    expect(jpegFrames.length).toBeGreaterThanOrEqual(2);
+    for (const jpegFrame of jpegFrames) {
+      const sof = jpegFrame.bytes.indexOf(Buffer.from([0xff, 0xc0]));
+      expect(sof).toBeGreaterThan(0);
+      expect(jpegFrame.bytes.readUInt16BE(sof + 5)).toBe(2532);
+      expect(jpegFrame.bytes.readUInt16BE(sof + 7)).toBe(1170);
+    }
+    const movingJpeg = jpegFrames[1];
+
+    // Verify WebP still magic bytes and exact 1170x2532 dimensions.
+    expect(webpFrame.bytes.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(webpFrame.bytes.subarray(8, 12).toString('ascii')).toBe('WEBP');
+    const chunk = webpFrame.bytes.subarray(12, 16).toString('ascii');
+    if (chunk === 'VP8 ') {
+      expect(webpFrame.bytes.readUInt16LE(26) & 0x3fff).toBe(1170);
+      expect(webpFrame.bytes.readUInt16LE(28) & 0x3fff).toBe(2532);
+    } else if (chunk === 'VP8X') {
+      const w = 1 + (webpFrame.bytes[24] | (webpFrame.bytes[25] << 8) | (webpFrame.bytes[26] << 16));
+      const h = 1 + (webpFrame.bytes[27] | (webpFrame.bytes[28] << 8) | (webpFrame.bytes[29] << 16));
+      expect(w).toBe(1170);
+      expect(h).toBe(2532);
+    }
+    // Native 3x WebP still is significantly more compact than the 3x JPEG frame.
+    expect(webpFrame.bytes.length).toBeLessThan(movingJpeg.bytes.length);
+  }, 45_000);
+
+  it('switches moving frames to compact tier when acks are slow, restores high idle tier without caret-blink loops, and preserves size on non-resizable resize', async () => {
+    const ownerToken = '5'.repeat(64);
+    const agentToken = '6'.repeat(64);
+    const tiers: Array<'high' | 'compact'> = [];
+    const inputs: Array<{ type: string }> = [];
+    const errors: string[] = [];
+    let pushFrame: ((frame: { data: string; width: number; height: number; url: string }) => void) | undefined;
+    let stillCalls = 0;
+
+    const bridge = await createBridge({
+      ownerToken, agentToken, port: 0, allowLocalUrls: true,
+      browserFactory: async ({ url }) => ({
+        async frame() { return { data: Buffer.from('f0').toString('base64'), width: 390, height: 844, url }; },
+        async still(opts) { stillCalls++; return { data: Buffer.from(opts?.webp ? 'RIFF0000WEBP' : 'jpeg-still').toString('base64'), mime: opts?.webp ? 'image/webp' : 'image/jpeg', width: 390, height: 844, url }; },
+        setStreamQuality(mode) { tiers.push(mode); },
+        async stream(listener) {
+          pushFrame = frame => { void listener(frame); };
+          return async () => { pushFrame = undefined; };
+        },
+        async input(input) { inputs.push({ type: input.type }); },
+        async close() {},
+      }),
+    });
+    cleanup.push(() => bridge.close());
+
+    const agent = new BridgeClient({ url: bridge.url, token: agentToken });
+    const req = await agent.create({ agent: 'Adaptive Agent', title: 'Adaptive tier', url: 'https://example.com/login', ttlSeconds: 120 });
+    await fetch(`${bridge.url}/api/requests/${req.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` } });
+
+    const ws = new WebSocket(bridge.url.replace(/^http/, 'ws') + '/ws');
+    cleanup.push(async () => ws.close());
+    const seqs: number[] = [];
+    let delayAckMs = 150;
+    ws.on('message', (raw: Buffer, isBinary: boolean) => {
+      if (!isBinary) {
+        const msg = JSON.parse(raw.toString()) as { type: string; message?: string };
+        if (msg.type === 'error' && msg.message) errors.push(msg.message);
+        return;
+      }
+      const len = raw.readUInt32BE(0);
+      const header = JSON.parse(raw.subarray(4, 4 + len).toString()) as { seq?: number };
+      if (typeof header.seq === 'number') {
+        const seq = header.seq;
+        seqs.push(seq);
+        if (delayAckMs > 0) setTimeout(() => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'frame-ack', seq })); }, delayAckMs);
+        else ws.send(JSON.stringify({ type: 'frame-ack', seq }));
+      }
+    });
+    await new Promise<void>(r => ws.once('open', r));
+    ws.send(JSON.stringify({ type: 'auth', token: ownerToken }));
+    await new Promise(r => setTimeout(r, 30));
+    ws.send(JSON.stringify({ type: 'watch', requestId: req.id, stream: true, acks: true, webp: true }));
+    await expect.poll(() => pushFrame !== undefined && seqs.length >= 1).toBe(true);
+
+    // Non-resizable browser: resize must not clear entry.size on a still live stream.
+    ws.send(JSON.stringify({ type: 'resize', width: 412, height: 860, scale: 3 }));
+    ws.send(JSON.stringify({ type: 'click', x: 50, y: 50 }));
+    await expect.poll(() => inputs.length, { timeout: 3000 }).toBe(1);
+    expect(errors).toEqual([]);
+
+    // Push slow-acked motion burst (run >= 2) -> bridge enters compact tier during motion.
+    pushFrame!({ data: Buffer.from('f1').toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+    await new Promise(r => setTimeout(r, 40));
+    pushFrame!({ data: Buffer.from('f2').toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+    await new Promise(r => setTimeout(r, 220));
+    pushFrame!({ data: Buffer.from('f3').toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+    await new Promise(r => setTimeout(r, 40));
+    pushFrame!({ data: Buffer.from('f4').toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+    await expect.poll(() => tiers.includes('compact'), { timeout: 5000 }).toBe(true);
+
+    // After settling, still() fires and restores high tier so idle caret blinks stay crisp without WebP loops.
+    await expect.poll(() => tiers.at(-1), { timeout: 5000 }).toBe('high');
+    const stillsAfterSettle = stillCalls;
+    const tiersAfterSettle = tiers.length;
+    await new Promise(r => setTimeout(r, 1600)); // Clear recentInput window (> 1500ms).
+    pushFrame!({ data: Buffer.from('caret-blink').toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+    await new Promise(r => setTimeout(r, 300));
+    expect(stillCalls).toBe(stillsAfterSettle);
+    expect(tiers.length).toBe(tiersAfterSettle);
+
+    // Once link recovers (fast acks), bridge restores desiredTier='high' so a
+    // subsequent motion burst stays in high tier without dropping back to compact.
+    delayAckMs = 0;
+    for (let i = 5; i <= 12; i++) {
+      pushFrame!({ data: Buffer.from(`f${i}`).toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+      await new Promise(r => setTimeout(r, 35));
+    }
+    await expect.poll(() => stillCalls, { timeout: 5000 }).toBeGreaterThan(stillsAfterSettle);
+    expect(tiers.at(-1)).toBe('high');
+    const tiersAfterRecovery = tiers.length;
+    for (let i = 13; i <= 15; i++) {
+      pushFrame!({ data: Buffer.from(`f${i}`).toString('base64'), width: 390, height: 844, url: 'https://example.com/login' });
+      await new Promise(r => setTimeout(r, 35));
+    }
+    await new Promise(r => setTimeout(r, 250));
+    expect(tiers.slice(tiersAfterRecovery)).toEqual([]);
   }, 45_000);
 
   it('negotiates WebRTC signaling + DataChannel frame delivery and falls back cleanly when unavailable', async () => {

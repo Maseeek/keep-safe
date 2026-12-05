@@ -120,12 +120,20 @@ describe('the phone screen', () => {
     expect(revoked).toEqual(expect.arrayContaining(['blob:frame-1', 'blob:frame-2', 'blob:frame-3']));
   });
 
-  it('reads the acknowledgement number a frame carries', () => {
+  it('reads the acknowledgement number and image MIME type a frame carries', () => {
     const header = Buffer.from(JSON.stringify({ type: 'frame', requestId: 'r', url: 'https://example.com/', width: 390, height: 720, seq: 7 }));
     const length = Buffer.alloc(4); length.writeUInt32BE(header.length);
     const bytes = Buffer.concat([length, header, Buffer.from([0xff, 0xd8, 0xff, 0xd9])]);
     const frame = readBinaryFrame(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
     expect(frame?.header.seq).toBe(7);
     expect(frame?.image.size).toBe(4);
+    expect(frame?.image.type).toBe('image/jpeg');
+
+    const webpHeader = Buffer.from(JSON.stringify({ type: 'frame', requestId: 'r', url: 'https://example.com/', width: 390, height: 844, seq: 8, mime: 'image/webp' }));
+    const webpLen = Buffer.alloc(4); webpLen.writeUInt32BE(webpHeader.length);
+    const webpBytes = Buffer.concat([webpLen, webpHeader, Buffer.from('RIFF0000WEBP')]);
+    const webpFrame = readBinaryFrame(webpBytes.buffer.slice(webpBytes.byteOffset, webpBytes.byteOffset + webpBytes.byteLength));
+    expect(webpFrame?.header.mime).toBe('image/webp');
+    expect(webpFrame?.image.type).toBe('image/webp');
   });
 });

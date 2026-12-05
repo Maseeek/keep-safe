@@ -169,12 +169,19 @@ describe.skipIf(process.env.KEEP_SAFE_BROWSER !== 'chrome' || !tools)('signing i
     // Chrome's window is at least 500 wide, with its own address bar in the picture.
     expect(frames[0]).toMatchObject({ width: 500, height: 720, addressInView: true });
     expect(frames[0].gestures).toBeUndefined();
-    // Moving frames are scaled to at most 750 pixels across. The still is the full 2x picture.
+    // Moving frames keep native width up to 1200px (full 2x here). The still is full resolution in JPEG or WebP.
     const across = (data: string) => { const jpeg = Buffer.from(data, 'base64'); return jpeg.readUInt16BE(jpeg.indexOf(Buffer.from([0xff, 0xc0])) + 7); };
-    expect(across(frames[0].data)).toBe(750);
+    expect(across(frames[0].data)).toBe(1000);
     const still = await session.still!();
     expect(still).toMatchObject({ width: 500, height: 720 });
     expect(across(still!.data)).toBe(1000);
+    const webpStill = await session.still!({ webp: true });
+    expect(webpStill).toMatchObject({ width: 500, height: 720 });
+    if (webpStill?.mime === 'image/webp') {
+      const raw = webpStill.bytes ?? Buffer.from(webpStill.data, 'base64');
+      expect(raw.subarray(0, 4).toString('ascii')).toBe('RIFF');
+      expect(raw.subarray(8, 12).toString('ascii')).toBe('WEBP');
+    }
     await pause(2500);
     // The page starts below Chrome's tab strip and toolbar.
     await session.input({ type: 'click', x: 250, y: 140 });

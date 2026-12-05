@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createScreen, readBinaryFrame, type Screen } from "./screen";
+import { createScreen, readBinaryFrame, supportsWebp, type Screen } from "./screen";
 import { onPhoneClock } from "./clock";
 import {
   deriveE2eeSession,
@@ -859,7 +859,7 @@ export function useWorkspace(onError: (message: string) => void) {
           setRequests(requests);
           if (watchId.current && !paused.current && visible() && activeRequest(watchId.current, requests)) {
             transportWatchId.current = watchId.current;
-            sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}) });
+            sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}), ...(message.info.streamAvailable && message.info.webpAvailable && supportsWebp() ? { webp: true } : {}) });
           }
         } else if (message.type === "requests") {
           const requests = onPhoneClock(message.requests, message.now);
@@ -973,7 +973,8 @@ export function useWorkspace(onError: (message: string) => void) {
           if (typeof event.data !== "string") { parseBinary(event.data); return; }
           let message: ServerMessage;
           try { message = JSON.parse(event.data) as ServerMessage; } catch { return; }
-          const image = message.type === "frame" && typeof message.data === "string" ? `data:image/jpeg;base64,${message.data}` : undefined;
+          const mime = message.type === "frame" && message.mime === "image/webp" ? "image/webp" : "image/jpeg";
+          const image = message.type === "frame" && typeof message.data === "string" ? `data:${mime};base64,${message.data}` : undefined;
           handleDecoded(message, image, undefined);
           return;
         }
@@ -1009,13 +1010,16 @@ export function useWorkspace(onError: (message: string) => void) {
           }
           if (typeof rawData !== "string") {
             const plain = await channelState.session.decryptBinary(new Uint8Array(rawData as ArrayBuffer));
-            const buffer = plain.buffer.slice(plain.byteOffset, plain.byteOffset + plain.byteLength) as ArrayBuffer;
+            const buffer = plain.byteOffset === 0 && plain.byteLength === plain.buffer.byteLength
+              ? (plain.buffer as ArrayBuffer)
+              : (plain.buffer.slice(plain.byteOffset, plain.byteOffset + plain.byteLength) as ArrayBuffer);
             parseBinary(buffer);
             return;
           }
           const envelope = JSON.parse(rawData) as Record<string, unknown>;
           const decrypted = await channelState.session.decryptJson(envelope) as ServerMessage;
-          const image = decrypted.type === "frame" && typeof decrypted.data === "string" ? `data:image/jpeg;base64,${decrypted.data}` : undefined;
+          const mime = decrypted.type === "frame" && decrypted.mime === "image/webp" ? "image/webp" : "image/jpeg";
+          const image = decrypted.type === "frame" && typeof decrypted.data === "string" ? `data:${mime};base64,${decrypted.data}` : undefined;
           handleDecoded(decrypted, image, undefined);
         }).catch(() => {
           if (currentSocket() && ws.readyState === WebSocket.OPEN) ws.close(4003, "Encrypted channel verification failed");
@@ -1442,7 +1446,7 @@ export function useWorkspace(onError: (message: string) => void) {
       if (canWatch) transportWatchId.current = requestId;
       sendWire(
         socket.current,
-        canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}) } : { type: "unwatch" },
+        canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.webpAvailable && supportsWebp() ? { webp: true } : {}) } : { type: "unwatch" },
       );
     }
   }, [clearControls, visible, activeRequest, abandonNavigation, pauseBrowser, sendWire]);
@@ -1451,9 +1455,10 @@ export function useWorkspace(onError: (message: string) => void) {
   const setViewport = useCallback((next: ViewportRequest | null) => {
     const previous = viewport.current;
     viewport.current = next;
-    if (!next || !previous || (previous.width === next.width && previous.height === next.height)) return;
+    if (!next) return;
+    if (previous && previous.width === next.width && previous.height === next.height && (previous.scale ?? 1) === (next.scale ?? 1)) return;
     if (currentInfo.current?.liveViewAvailable && freshFrame.current && socket.current?.readyState === WebSocket.OPEN && freshFrame.current.socket === socket.current && !navigationAttempt.current && !paused.current)
-      sendWire(socket.current, { type: "resize", width: next.width, height: next.height });
+      sendWire(socket.current, { type: "resize", width: next.width, height: next.height, ...(next.scale ? { scale: next.scale } : {}) });
   }, [sendWire]);
   const navigateBrowser = useCallback((direction: NavigationDirection) => {
     const ws = socket.current;

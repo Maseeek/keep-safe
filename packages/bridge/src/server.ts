@@ -83,19 +83,22 @@ interface Entry {
   navigationAvailable?: boolean;
 }
 interface Client {
-  lastFrame?: { data: string; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
+  lastFrame?: { data?: string; bytes?: Buffer; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
   /** Whatever is feeding this client images: a capture timer or a live stream. */
   frames?: { stop(): void; live: boolean };
   /** Asked for binary frames with `watch.stream`. */
   binary?: boolean;
   /** Acknowledges each frame it shows, so the stream is paced by the phone. */
   acks?: boolean;
+  /** Accepts WebP frames for settled stills (`watch.webp`). */
+  webp?: boolean;
   /** The last frame number sent and the last one the phone acknowledged.
    * Both only grow while the socket is open, so a late acknowledgement from
    * an earlier view can never release frames early by more than it covers. */
   seq: number; acked: number; ackWaiters: Set<() => void>;
-  /** Smoothed frame round-trip latency (ms) and per-seq send timestamps for adaptive pacing. */
-  seqSentAt: Map<number, number>; ackRttMs: number;
+  /** Smoothed frame round-trip latency (ms), per-seq send metadata, and link quality tier. */
+  seqSentAt: Map<number, { at: number; moving: boolean }>; ackRttMs: number;
+  streamTier: 'high' | 'compact'; desiredTier: 'high' | 'compact'; slowAcks: number; fastAcks: number;
   /** Optional WebRTC DataChannel peer for low-latency frame delivery (falls back to WebSocket). */
   rtc?: RtcPeer;
   /** Application-layer AES-256-GCM session when paired with an E2EE device key. */
@@ -105,6 +108,8 @@ interface Client {
   recvQueue: Promise<void>;
   /** When the last live frame left, to pace the stream. */
   streamedAt: number;
+  /** When the owner last sent interactive input, so post-input frames sharpen promptly. */
+  lastInputAt: number;
   /** Pointer moves received so far, and the ones that must not be skipped. */
   moves: number; keptMoves: Set<number>; lastWasMove: boolean;
   /** Serialized last sent form state, last URL inspected, and settle timer. */
@@ -126,15 +131,15 @@ const frameIntervalMs = 100;
 const streamIntervalMs = 33;
 const streamBytesPerMs = 2500;
 /** A phone that acknowledges frames is paced by what it has shown instead
- * of by image size: up to thirty frames a second, with at most two on their
- * way at once. A tunnel reads everything the bridge writes, so without
+ * of by image size: up to sixty frames a second on fast links, with at most two
+ * on their way at once. A tunnel reads everything the bridge writes, so without
  * acknowledgements a slow phone link would fill the tunnel with stale frames. */
-const ackedIntervalMs = streamIntervalMs;
+const ackedIntervalMs = 16;
 const framesInFlight = 2;
 /** A phone that stops acknowledging still gets about a frame a second. */
 const ackWaitMs = 1000;
 /** How long a stream must be still before the sharp image replaces the last moving one. */
-const settleMs = 300;
+const settleMs = 180;
 /** Pointer moves arrive up to sixty times a second, beside keys and taps. */
 const messagesPerSecond = 240;
 /** Phones and owner pages that have authenticated, and sockets that have not
@@ -218,7 +223,7 @@ function viewportOf(value: unknown): ViewportRequest | undefined {
   if (typeof width !== 'number' || typeof height !== 'number' || !Number.isFinite(width) || !Number.isFinite(height)) throw new Error('Invalid viewport.');
   return {
     width: clamp(Math.round(width), 320, 1280), height: clamp(Math.round(height), 320, 1400),
-    scale: typeof scale === 'number' && Number.isFinite(scale) ? Math.round(clamp(scale, 1, 2) * 4) / 4 : 1,
+    scale: typeof scale === 'number' && Number.isFinite(scale) ? Math.round(clamp(scale, 1, 3) * 8) / 8 : 1,
     touch: touch === true,
   };
 }
@@ -275,7 +280,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, webpAvailable: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -376,6 +381,11 @@ export async function createBridge(options: BridgeOptions) {
     client.rtc?.close();
     client.rtc = undefined;
     client.seqSentAt.clear();
+    client.ackRttMs = 0;
+    client.streamTier = 'high';
+    client.desiredTier = 'high';
+    client.slowAcks = 0;
+    client.fastAcks = 0;
     client.lastFrame = undefined;
     client.lastFormState = undefined;
     client.lastFormUrl = undefined;
@@ -397,28 +407,38 @@ export async function createBridge(options: BridgeOptions) {
     }
     client.watching = undefined;
   }
+  /** Compares two frame payloads without forcing base64 encoding on raw binary frames. */
+  function sameImage(left: { data?: string; bytes?: Buffer }, right: { data?: string; bytes?: Buffer }) {
+    if (left.bytes && right.bytes) return left.bytes.equals(right.bytes);
+    return left.data !== undefined && left.data === right.data;
+  }
   /** One image for the phone, in the form it asked for. */
-  function sendFrame(client: Client, header: FrameHeader, data: string) {
-    if (!client.binary) { send(client, { ...header, data }); return; }
+  function sendFrame(client: Client, header: FrameHeader, image: Pick<BrowserFrame, 'data' | 'bytes' | 'mime'>, moving = false) {
+    const withMime: FrameHeader = image.mime === 'image/webp' ? { ...header, mime: 'image/webp' } : header;
+    if (!client.binary) { send(client, { ...withMime, data: image.data }); return; }
     if (!validClient(client) || client.ws.readyState !== WebSocket.OPEN) return;
     const seq = client.acks ? ++client.seq : undefined;
     if (seq !== undefined) {
-      client.seqSentAt.set(seq, Date.now());
+      client.seqSentAt.set(seq, { at: Date.now(), moving });
       if (client.seqSentAt.size > 16) {
         const oldest = client.seqSentAt.keys().next().value;
         if (oldest !== undefined) client.seqSentAt.delete(oldest);
       }
     }
-    const meta = Buffer.from(JSON.stringify(seq !== undefined ? { ...header, seq } : header));
-    const length = Buffer.alloc(4); length.writeUInt32BE(meta.length);
-    const packet = Buffer.concat([length, meta, Buffer.from(data, 'base64')]);
+    const meta = Buffer.from(JSON.stringify(seq !== undefined ? { ...withMime, seq } : withMime));
+    const body = image.bytes ?? Buffer.from(image.data, 'base64');
+    const packet = Buffer.allocUnsafe(4 + meta.length + body.length);
+    packet.writeUInt32BE(meta.length, 0);
+    meta.copy(packet, 4);
+    body.copy(packet, 4 + meta.length);
     if (client.e2ee) {
       const channel = client.e2ee;
       client.sendQueue = client.sendQueue.then(async () => {
         if (client.ws.readyState !== WebSocket.OPEN) return;
-        const encrypted = Buffer.from(await channel.encryptBinary(packet));
-        if (client.rtc?.ready && client.rtc.sendBinary(encrypted)) return;
-        if (client.ws.readyState === WebSocket.OPEN) client.ws.send(encrypted, { binary: true });
+        const encrypted = await channel.encryptBinary(packet);
+        const wire = Buffer.from(encrypted.buffer, encrypted.byteOffset, encrypted.byteLength);
+        if (client.rtc?.ready && client.rtc.sendBinary(wire)) return;
+        if (client.ws.readyState === WebSocket.OPEN) client.ws.send(wire, { binary: true });
       }).catch(() => {
         if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
       });
@@ -443,11 +463,28 @@ export async function createBridge(options: BridgeOptions) {
   function acknowledge(client: Client, seq: unknown) {
     if (!Number.isSafeInteger(seq) || (seq as number) <= client.acked || (seq as number) > client.seq) return;
     const confirmed = seq as number;
-    const sentAt = client.seqSentAt.get(confirmed);
-    if (sentAt !== undefined) {
-      const sample = Math.max(0, Date.now() - sentAt);
+    const sent = client.seqSentAt.get(confirmed);
+    if (sent !== undefined) {
+      const sample = Math.max(0, Date.now() - sent.at);
       client.ackRttMs = client.ackRttMs > 0 ? Math.round(client.ackRttMs * 0.7 + sample * 0.3) : sample;
       for (const key of client.seqSentAt.keys()) if (key <= confirmed) client.seqSentAt.delete(key);
+      // Track link speed from every ack, and record the target moving tier without
+      // retargeting while idle (applied cleanly once moving frames flow).
+      if (client.desiredTier === 'high') {
+        if (sample > 110 || client.ackRttMs > 110) {
+          client.fastAcks = 0;
+          if (++client.slowAcks >= 2) {
+            client.desiredTier = 'compact';
+            client.slowAcks = 0;
+          }
+        } else client.slowAcks = 0;
+      } else if (sent.moving && sample < 65 && client.ackRttMs < 75) {
+        client.slowAcks = 0;
+        if (++client.fastAcks >= 4) {
+          client.desiredTier = 'high';
+          client.fastAcks = 0;
+        }
+      } else if (sent.moving) client.fastAcks = 0;
     }
     client.acked = confirmed;
     for (const waiter of [...client.ackWaiters]) waiter();
@@ -559,10 +596,11 @@ export async function createBridge(options: BridgeOptions) {
         // that keeps the phone's freshness checks satisfied.
         const last = client.lastFrame;
         const time = Date.now();
-        if (last && last.epoch === epoch && last.url === result.url && last.data === result.data && time - last.at < 1000) { client.idle++; return; }
-        if (!last || last.data !== result.data) client.idle = 0; else client.idle++;
-        client.lastFrame = { data: result.data, url: result.url, epoch, at: time };
-        sendFrame(client, { type: 'frame', requestId: entry.request.id, width: result.width, height: result.height, url: result.url, frameEpoch: epoch, navigationAvailable: entry.navigationAvailable, ...(result.gestures ? { gestures: true } : {}), ...(result.addressInView ? { addressInView: true } : {}) }, result.data);
+        const unchanged = !!last && sameImage(last, result);
+        if (last && last.epoch === epoch && last.url === result.url && unchanged && time - last.at < 1000) { client.idle++; return; }
+        if (!last || !unchanged) client.idle = 0; else client.idle++;
+        client.lastFrame = { ...(result.bytes ? { bytes: result.bytes } : { data: result.data }), url: result.url, epoch, at: time };
+        sendFrame(client, { type: 'frame', requestId: entry.request.id, width: result.width, height: result.height, url: result.url, frameEpoch: epoch, navigationAvailable: entry.navigationAvailable, ...(result.gestures ? { gestures: true } : {}), ...(result.addressInView ? { addressInView: true } : {}) }, result);
         maybeReportForm(entry, client, result.url);
       }
     } catch (error) { if (!(error instanceof BrowserFrameChangedError) && active(entry, client) && !entry.navigating && entry.frameEpoch === epoch) { send(client, { type: 'error', message: 'The browser could not be displayed. Reopen the session to try again.' }); unwatch(client); } }
@@ -608,6 +646,8 @@ export async function createBridge(options: BridgeOptions) {
     };
     const browser = entry.browser;
     if (!client.binary || !browser?.stream) return { stop: capture(), live: false };
+    client.streamTier = 'high'; client.desiredTier = 'high'; client.slowAcks = 0; client.fastAcks = 0;
+    browser.setStreamQuality?.('high');
     // The browser pushes a frame whenever the page repaints. Nothing is sent
     // while the page is still.
     let stopped = false; let end: (() => void) | undefined; let settle: ReturnType<typeof setTimeout> | undefined;
@@ -616,48 +656,80 @@ export async function createBridge(options: BridgeOptions) {
     const current = () => !stopped && !!client.frames && !entry.navigating && entry.browser === browser && active(entry, client);
     /** Moving frames sent so far. A sharp still is sent only if none followed it. */
     let moving = 0;
-    /** Moving frames since the page last settled, and the last one sent. */
-    let run = 0; let previous: BrowserFrame | undefined;
-    const show = (image: BrowserFrame) => {
+    /** Moving frames since the page last settled, whether a sharp still is due, and the last one sent. */
+    let run = 0; let needsStill = false; let previous: BrowserFrame | undefined;
+    const show = (image: BrowserFrame, isMoving: boolean) => {
       const epoch = entry.frameEpoch ??= randomUUID();
       entry.size = { width: image.width, height: image.height };
       entry.navigationAvailable = !!browser.navigate && image.navigationAvailable === true;
-      sendFrame(client, { type: 'frame', requestId: entry.request.id, width: image.width, height: image.height, url: image.url, frameEpoch: epoch, navigationAvailable: entry.navigationAvailable, ...(image.gestures ? { gestures: true } : {}), ...(image.addressInView ? { addressInView: true } : {}) }, image.data);
+      sendFrame(client, { type: 'frame', requestId: entry.request.id, width: image.width, height: image.height, url: image.url, frameEpoch: epoch, navigationAvailable: entry.navigationAvailable, ...(image.gestures ? { gestures: true } : {}), ...(image.addressInView ? { addressInView: true } : {}) }, image, isMoving);
       maybeReportForm(entry, client, image.url);
     };
     /** Once the page stops moving, one sharper image replaces the last moving one. */
     const sharpen = async () => {
       const seen = moving;
-      // Only after real motion such as a scroll. A lone change, such as a
-      // blinking caret, keeps the stream's own quality instead of flickering.
-      const burst = run >= 3; run = 0;
-      if (!burst) return;
+      const due = needsStill;
+      needsStill = false;
+      run = 0;
+      if (!due) return;
       try {
         await waitForRoom(client, isStopped);
         if (!current() || seen !== moving) return;
-        const image = await browser.still?.();
-        if (image && current() && seen === moving && roomFor(client)) show(image);
+        const image = await browser.still?.({ webp: client.webp === true });
+        if (image && current() && seen === moving && roomFor(client)) {
+          show(image, false);
+          // Restore high-density idle screencast once settled so lone idle repaints
+          // (e.g. a blinking caret) stay crisp without re-triggering WebP stills.
+          if (client.streamTier === 'compact' && browser.setStreamQuality) {
+            client.streamTier = 'high';
+            browser.setStreamQuality('high');
+          }
+        }
       } catch { /* The next change streams again; a page that moved needs no still. */ }
     };
     const deliver = async (image: BrowserFrame) => {
       if (!current()) return;
       // Taking the sharp still repaints the page, which the browser streams
       // again unchanged. The same image twice in a row is not motion.
-      if (previous && previous.data === image.data && previous.url === image.url && previous.width === image.width && previous.height === image.height) return;
-      previous = image;
-      moving++; run++;
-      show(image);
+      if (previous && sameImage(previous, image) && previous.url === image.url && previous.width === image.width && previous.height === image.height) return;
+      // Cancel any armed settle timer before awaiting pacing/ack room so a still
+      // never fires mid-stream while this newer moving frame is waiting to send.
       clearTimeout(settle);
-      if (browser.still) settle = setTimeout(() => { void sharpen(); }, settleMs);
-      // Hold the browser's next frame until this one has left and the pace
-      // allows another. A slow link gets fewer frames, never a backlog.
-      const sent = client.streamedAt = Date.now();
-      if (client.acks) {
-        const adaptivePace = client.ackRttMs > 120 ? Math.min(120, Math.round(client.ackRttMs * 0.45)) : ackedIntervalMs;
-        await sleep(adaptivePace);
+      const changedView = !previous || previous.url !== image.url || previous.width !== image.width || previous.height !== image.height;
+      const recentInput = Date.now() - client.lastInputAt < 1500;
+      previous = image;
+      // Pace relative to when the previous frame left rather than sleeping
+      // blindly after sending, so browser capture overlaps network transfer and phone decode.
+      // When acks are on, `framesInFlight` + link-adaptive quality pace slow links natively.
+      const payloadBytes = image.bytes ? image.bytes.length : Math.floor(image.data.length * 0.75);
+      const pace = client.acks
+        ? ackedIntervalMs
+        : Math.max(streamIntervalMs, Math.min(250, payloadBytes / streamBytesPerMs));
+      const remaining = pace - (Date.now() - client.streamedAt);
+      if (remaining > 0) await sleep(remaining);
+      if (!current()) return;
+      if (client.acks && !roomFor(client)) {
         await waitForRoom(client, isStopped);
-      } else await sleep(Math.max(streamIntervalMs, Math.min(250, image.data.length * 0.75 / streamBytesPerMs)));
-      while (!stopped && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount > 128_000 && Date.now() - sent < 2000) await sleep(15);
+        if (!current()) return;
+      }
+      moving++; run++;
+      if (browser.setStreamQuality) {
+        if (client.desiredTier === 'compact' && client.streamTier !== 'compact' && run >= 2) {
+          client.streamTier = 'compact';
+          browser.setStreamQuality('compact');
+        } else if (client.desiredTier === 'high' && client.streamTier !== 'high') {
+          client.streamTier = 'high';
+          browser.setStreamQuality('high');
+        }
+      }
+      if (moving === 1 || changedView || run >= 2 || recentInput) needsStill = true;
+      client.streamedAt = Date.now();
+      show(image, true);
+      clearTimeout(settle);
+      if (browser.still && needsStill) settle = setTimeout(() => { void sharpen(); }, settleMs);
+      // Only hold back the browser once the in-flight window or socket buffer is full.
+      if (client.acks && !roomFor(client)) await waitForRoom(client, isStopped);
+      while (!stopped && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount > 128_000 && Date.now() - client.streamedAt < 2000) await sleep(15);
     };
     // One frame is sent at a time. A frame that arrives meanwhile waits, and a
     // newer one replaces it, releasing the browser to paint the next.
@@ -698,7 +770,7 @@ export async function createBridge(options: BridgeOptions) {
     entry.opening = undefined;
     entry.browser = opened;
   }
-  async function watch(client: Client, id: unknown, requestedViewport?: unknown, stream?: unknown, acks?: unknown) {
+  async function watch(client: Client, id: unknown, requestedViewport?: unknown, stream?: unknown, acks?: unknown, webp?: unknown) {
     if (typeof id !== 'string') throw new Error('Choose a valid request.');
     const viewport = viewportOf(requestedViewport);
     const entry = checkEntry(id);
@@ -708,6 +780,7 @@ export async function createBridge(options: BridgeOptions) {
     client.watching = id;
     client.binary = stream === true;
     client.acks = stream === true && acks === true;
+    client.webp = stream === true && webp === true;
     // Frames of an earlier view no longer hold this one back.
     client.acked = client.seq;
     entry.controller = client;
@@ -850,7 +923,7 @@ export async function createBridge(options: BridgeOptions) {
       return;
     }
     if (!validClient(client)) return;
-    if (message.type === 'watch') { await watch(client, message.requestId, message.viewport, message.stream, message.acks); return; }
+    if (message.type === 'watch') { await watch(client, message.requestId, message.viewport, message.stream, message.acks, message.webp); return; }
     if (message.type === 'unwatch') { unwatch(client); return; }
     if (message.type === 'rtc-offer' || message.type === 'rtc-ice' || message.type === 'rtc-close') {
       const requestId = typeof message.requestId === 'string' ? message.requestId : '';
@@ -1036,10 +1109,11 @@ export async function createBridge(options: BridgeOptions) {
         if (active(entry, client)) send(client, { type: 'selection', requestId: entry.request.id, copyId: message.copyId as string, text: typeof text === 'string' ? text.slice(0, 4096) : '' });
       });
     } else if (message.type === 'resize') {
-      const viewport = viewportOf({ width: message.width, height: message.height });
+      const viewport = viewportOf({ width: message.width, height: message.height, ...(message.scale !== undefined ? { scale: message.scale } : {}) });
       const browser = entry.browser;
+      if (!browser.resize) return;
       entry.size = undefined;
-      operation = Promise.resolve(browser.resize?.(viewport!)).then(() => {});
+      operation = Promise.resolve(browser.resize(viewport!)).then(() => {});
     } else {
       if (message.type === 'click') {
         if (typeof message.x !== 'number' || typeof message.y !== 'number' || !Number.isFinite(message.x) || !Number.isFinite(message.y) || !entry.size || message.x < 0 || message.y < 0 || message.x > entry.size.width || message.y > entry.size.height) throw new Error('Invalid tap coordinates.');
@@ -1071,6 +1145,14 @@ export async function createBridge(options: BridgeOptions) {
       });
     }
     client.idle = 0;
+    if (['click', 'scroll', 'touch', 'mouse', 'text', 'key', 'focus', 'tab', 'close-tab', 'form-submit', 'form-sso', 'fill', 'navigate'].includes(message.type as string)) {
+      client.lastInputAt = Date.now();
+      if ((message.type === 'scroll' || (message.type === 'touch' && message.phase === 'move')) &&
+          client.streamTier !== client.desiredTier && entry.browser.setStreamQuality) {
+        client.streamTier = client.desiredTier;
+        entry.browser.setStreamQuality(client.streamTier);
+      }
+    }
     // Show the result of this action without waiting for the next capture tick.
     // A live stream already sends every repaint.
     if (!client.frames?.live) void operation.then(() => frame(entry, client), () => {});
@@ -1580,7 +1662,7 @@ export async function createBridge(options: BridgeOptions) {
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
   sockets.on('connection', ws => {
-    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0 };
+    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });

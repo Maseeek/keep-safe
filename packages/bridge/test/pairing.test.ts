@@ -220,13 +220,17 @@ describe('phone-sized live view', () => {
     await phone.ready; await phone.until('ready');
     phone.socket.send(JSON.stringify({ type: 'watch', requestId: created.data.id, viewport: { width: 5000, height: 100, scale: 9, touch: true } }));
     await phone.until('frame');
-    expect(bridge.opened).toEqual([{ width: 1280, height: 320, scale: 2, touch: true }]);
+    expect(bridge.opened).toEqual([{ width: 1280, height: 320, scale: 3, touch: true }]);
 
     phone.socket.send(JSON.stringify({ type: 'resize', width: 412, height: 700 }));
+    phone.socket.send(JSON.stringify({ type: 'resize', width: 412, height: 700, scale: 2.625 }));
     phone.socket.send(JSON.stringify({ type: 'click', x: 10, y: 10 }));
     const hint = await phone.until('editable');
     expect(hint).toEqual({ type: 'editable', requestId: created.data.id, editable: true, kind: 'password' });
-    expect(bridge.resized).toEqual([{ width: 412, height: 700, scale: 1, touch: false }]);
+    expect(bridge.resized).toEqual([
+      { width: 412, height: 700, scale: 1, touch: false },
+      { width: 412, height: 700, scale: 2.625, touch: false },
+    ]);
     expect(bridge.inputs.map(input => input.type)).toEqual(['click']);
     expect(phone.messages.filter(message => message.type === 'error')).toEqual([]);
   });
