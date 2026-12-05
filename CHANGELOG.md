@@ -6,6 +6,14 @@
 
 ## 5 December 2026
 
+### Responsiveness and low-latency interaction overhaul (0.15.2)
+
+- **Synchronous native E2EE & zero-wait handshake:** Bridge WebSocket encryption and decryption now run synchronously via Node's native `AES-256-GCM` engine with cached static P-256 keys and a single-use pre-generated ephemeral keypair pool, preserving the exact `P-256 ECDH` + `AES-256-GCM` wire format.
+- **Warm standby browser pool & direct loopback CDP:** The bridge keeps at most one strictly isolated `about:blank` standby Chromium process ready for paired owners (never navigating before explicit approval and never reused across requests), paired with a direct loopback CDP WebSocket channel (`TCP_NODELAY`) for hot-path form typing and touch/text input.
+- **Faster Form-First guided login:** Guided form inspection uses single-roundtrip read-only evaluation, raw CDP remote-object typing with pipelined trusted keystroke + per-character focus verification, zero-cost screencast frame suspension during automated typing, and pre-armed navigation listeners (`Page.domContentEventFired` / `domcontentloaded`).
+- **Faster interactive streaming, controls, reload, and handback:** Interactive tap/type frames flush with zero artificial pacing on fast links while deferring heavy WebP still captures until interaction settles; page-control discovery collapses DOM runner setup and inspection into two round trips; and managed password handoff short-circuits the second verification pass when zero password inputs exist across any page or frame.
+- **Faster cold mobile web startup:** The web app preconnects its WebSocket and P-256 ephemeral keypair at module load, serves pre-gzipped in-memory static assets with immutable caching for hashed bundles, splits secondary views and `BrowserPanel` out of the initial JS chunk (`477 kB` → `313 kB`) with post-connect idle prefetching, keeps the live `<RemoteSurface>` mounted when switching from Form-First, and resets scroll on section navigation.
+
 ### Sign-in on DNS64 networks (0.15.1)
 
 - **Websites without IPv6 would not open on a DNS64 network.** Such a network answers a website that has only IPv4 addresses, such as x.com, with a NAT64 address as well (`64:ff9b::ac42:e3` for `172.66.0.227`). The bridge treated the whole NAT64 prefix as reserved and refused the website, and the phone showed only "The requested action was not accepted". A well-known-prefix NAT64 address is now as public as the IPv4 address it carries, so one carrying a private address is still refused.
