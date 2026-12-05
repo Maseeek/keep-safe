@@ -256,8 +256,9 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'e2ee-ready'; version: 1; ephemeralPublicKey: string; nonce: string }
   | { type: 'enc'; v: 1; seq: number; ct: string }
-  | { type: 'ready'; info: BridgeInfo; requests: LoginRequest[] }
-  | { type: 'requests'; requests: LoginRequest[] }
+  /** `now` is the computer's clock when sent (0.14.2 and later), so a phone whose clock differs can tell how long a request has. */
+  | { type: 'ready'; info: BridgeInfo; requests: LoginRequest[]; now?: string }
+  | { type: 'requests'; requests: LoginRequest[]; now?: string }
   | (FrameHeader & { data: string })
   | { type: 'navigated'; requestId: string; navigationId: string; frameEpoch: string; ok: boolean; message?: string }
   | { type: 'controls'; requestId: string; inspectionId: string; snapshot: PageControlsSnapshot }

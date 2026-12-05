@@ -9,7 +9,7 @@ import { connectionPort } from '../../bridge/src/connection-options';
 import { BridgeAuthError, BridgeClient } from '../../mcp/src/client';
 import { createMcpServer, type LoginClient } from '../../mcp/src/server';
 import { mcpSnippet, registerAgents, type Registration } from './agents';
-import { bridgeStatus, CliError, down, keepSettings, ownerConfig, readState, runForeground, running, startWith, up, type DaemonState } from './daemon';
+import { bridgeStatus, CliError, down, keepSettings, markStopped, ownerConfig, readState, runForeground, running, startWith, stoppedByOwner, up, type DaemonState } from './daemon';
 import { invite, openInBrowser, waitForPhone, type Invitation } from './pairing';
 import { bridgeCli, configDirectory, tsxLoader } from './paths';
 import { qrHtml, terminalQr } from './qr';
@@ -250,7 +250,8 @@ async function mcp(options: Options) {
     wait: (id, seconds, signal) => follow(bridge => bridge.wait(id, seconds, signal)),
     status: () => follow(bridge => bridge.status()).catch(() => undefined),
   };
-  void ready().catch(error => process.stderr.write(`Keep Safe: ${error instanceof Error ? error.message : 'could not start the bridge.'}\n`));
+  // Ready before the first call, after a reboot say, but not against `keep-safe down`.
+  void stoppedByOwner(options.directory).then(stopped => stopped ? undefined : ready()).catch(error => process.stderr.write(`Keep Safe: ${error instanceof Error ? error.message : 'could not start the bridge.'}\n`));
   await createMcpServer(login).connect(new StdioServerTransport());
 }
 
@@ -290,6 +291,7 @@ async function main() {
     case 'run': process.exitCode = await runForeground(startOptions); return;
     case 'down': {
       const stopped = await down(options.directory);
+      await markStopped(options.directory);
       console.log(json ? JSON.stringify({ stopped }) : stopped ? 'Keep Safe stopped.' : 'Keep Safe was not running.');
       return;
     }

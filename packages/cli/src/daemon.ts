@@ -16,6 +16,11 @@ export class CliError extends Error {}
 
 const stateFile = (directory: string) => join(directory, 'daemon.json');
 const settingsFile = (directory: string) => join(directory, 'settings.json');
+/** Written by `keep-safe down`. A new agent session leaves Keep Safe stopped
+ * while it is there; an agent's sign-in request, or any start, removes it. */
+const stoppedFile = (directory: string) => join(directory, 'stopped');
+export async function markStopped(directory: string): Promise<void> { await writeFile(stoppedFile(directory), '', { mode: 0o600 }).catch(() => {}); }
+export async function stoppedByOwner(directory: string): Promise<boolean> { return readFile(stoppedFile(directory)).then(() => true, () => false); }
 const routeChoices: readonly unknown[] = ['auto', 'tailscale', 'cloudflare', 'local'];
 
 /** What the owner asked for by name. It outlives `down`, which forgets the rest:
@@ -167,6 +172,7 @@ async function startedElsewhere(directory: string, port: number): Promise<Daemon
 /** Recorded as soon as the bridge answers, so other commands find it while its
  * tunnel is still opening. Its address is read from the bridge, never from here. */
 async function record(directory: string, state: DaemonState) {
+  await unlink(stoppedFile(directory)).catch(() => {});
   const temporary = `${stateFile(directory)}.${state.pid}.tmp`;
   try {
     await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });

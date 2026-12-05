@@ -357,7 +357,7 @@ export async function createBridge(options: BridgeOptions) {
   /** Held long-poll responses. Each callback re-checks its own request and releases itself when it changed. */
   const waiters = new Set<(stop?: boolean) => void>();
   function broadcast() {
-    const message: ServerMessage = { type: 'requests', requests: list() };
+    const message: ServerMessage = { type: 'requests', requests: list(), now: new Date(now()).toISOString() };
     for (const client of clients) if (client.authenticated) send(client, message);
     for (const waiter of [...waiters]) waiter();
   }
@@ -836,7 +836,7 @@ export async function createBridge(options: BridgeOptions) {
           clearTimeout(client.timer);
           // Handshake confirmation goes out first, then `ready` and every subsequent message are encrypted.
           client.ws.send(JSON.stringify({ type: 'e2ee-ready', version: E2EE_VERSION, ephemeralPublicKey: ephem.publicKey, nonce: serverNonce }));
-          send(client, { type: 'ready', info, requests: list() });
+          send(client, { type: 'ready', info, requests: list(), now: new Date(now()).toISOString() });
           return;
         } catch {
           client.ws.close(4003, 'Encrypted channel setup failed'); return;
@@ -846,7 +846,7 @@ export async function createBridge(options: BridgeOptions) {
       client.master = master;
       client.deviceId = device?.id;
       clearTimeout(client.timer);
-      send(client, { type: 'ready', info, requests: list() });
+      send(client, { type: 'ready', info, requests: list(), now: new Date(now()).toISOString() });
       return;
     }
     if (!validClient(client)) return;
@@ -1323,7 +1323,7 @@ export async function createBridge(options: BridgeOptions) {
       if (result.removed) broadcast();
       json(response, 200, result); return;
     }
-    if (url.pathname === '/api/requests' && request.method === 'GET') { if (!owner) throw new HttpError(403, 'Owner access is required.'); json(response, 200, { requests: list() }); return; }
+    if (url.pathname === '/api/requests' && request.method === 'GET') { if (!owner) throw new HttpError(403, 'Owner access is required.'); json(response, 200, { requests: list(), now: new Date(now()).toISOString() }); return; }
     if (url.pathname === '/api/requests' && request.method === 'POST') {
       if (!agent) throw new HttpError(403, 'Agent access is required.');
       if ([...entries.values()].filter(entry => !terminal.has(entry.request.status)).length >= 20) throw new HttpError(429, 'The request queue is full.');

@@ -42,7 +42,7 @@ Routes: `auto` (the default) opens a secure public link through a Cloudflare qui
 
 The tunnel runs as its own process and is left running across `up --restart`, so the phone's address survives restarts and updates. The bridge replaces it if it ends.
 
-`down` stops the bridge, the tunnel, and the Tailscale Serve entry Keep Safe created. Stopping closes managed browsers and clears the in-memory request queue, so finish any active handoff first. An agent that was waiting for a sign-in is told, and does not start Keep Safe again. Its next `request_login` does. Only a process that really is a background bridge is stopped: after a reboot the recorded process number can belong to another program, which is left alone.
+`down` stops the bridge, the tunnel, and the Tailscale Serve entry Keep Safe created. Stopping closes managed browsers and clears the in-memory request queue, so finish any active handoff first. An agent that was waiting for a sign-in is told, and does not start Keep Safe again. A new agent session does not either, although its MCP server otherwise starts Keep Safe as soon as it runs. The next `request_login` from any agent does, and so does `keep-safe up`. Only a process that really is a background bridge is stopped: after a reboot the recorded process number can belong to another program, which is left alone.
 
 `up` clears a lock left by a crashed bridge when the process named in the lock is gone or its number now belongs to a program that is not Keep Safe, the lock was written on this computer, and nothing answers on the port. Any other lock is left alone.
 

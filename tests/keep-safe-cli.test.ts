@@ -265,6 +265,21 @@ setInterval(() => {}, 1000);
     expect(await health(port)).toBe(true);
   }, 90_000);
 
+  it('stays stopped when a new agent session starts, until an agent asks for a sign-in', async () => {
+    const { directory, port, common } = await workspace();
+    expect((await run(['up', '--route', 'local', '--port', String(port), ...common])).code).toBe(0);
+    expect((await run(['down', ...common])).stdout).toContain('Keep Safe stopped.');
+    // An agent client starts its MCP server with every new session.
+    const agent = await agentOf(directory, port);
+    await new Promise(done => setTimeout(done, 4000));
+    expect(await health(port)).toBe(false);
+    expect(((await agent.request()).structuredContent as { request: { status: string } }).request.status).toBe('pending');
+    expect(await health(port)).toBe(true);
+    // Started again, it is ready for the next session as before.
+    const next = await agentOf(directory, port);
+    expect(((await next.request()).structuredContent as { request: { status: string } }).request.status).toBe('pending');
+  }, 90_000);
+
   it('starts again on the private route the owner chose, never on a public link instead', async () => {
     const { directory, port, common } = await workspace();
     const helper = join(directory, 'cloudflared');
@@ -281,7 +296,7 @@ setInterval(() => {}, 1000);
     const client = new Client({ name: 'keep-safe-cli-test', version: '1.0.0' });
     cleanup.push(() => client.close());
     await client.connect(transport);
-    await expect.poll(() => health(port), { timeout: 15_000 }).toBe(true);
+    expect((await client.callTool({ name: 'request_login', arguments: { agent: 'CLI test', title: 'Sign in', url: 'https://example.com/login', ttl_seconds: 60 } })).isError).not.toBe(true);
     await expect.poll(async () => (JSON.parse((await run(['status', '--json', ...common], env)).stdout) as { route?: { kind: string } }).route?.kind, { timeout: 15_000 }).toBe('local');
     await expect(stat(join(directory, 'opened'))).rejects.toThrow();
     expect((await stat(join(directory, 'settings.json'))).mode & 0o077).toBe(0);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createScreen, readBinaryFrame, type Screen } from "./screen";
+import { onPhoneClock } from "./clock";
 import {
   deriveE2eeSession,
   E2EE_VERSION,
@@ -853,16 +854,18 @@ export function useWorkspace(onError: (message: string) => void) {
               sessionStorage.setItem(storageKey, JSON.stringify(connection));
             } catch { /* Kept in memory for this tab. */ }
           }
-          currentRequests.current = message.requests;
-          setRequests(message.requests);
-          if (watchId.current && !paused.current && visible() && activeRequest(watchId.current, message.requests)) {
+          const requests = onPhoneClock(message.requests, message.now);
+          currentRequests.current = requests;
+          setRequests(requests);
+          if (watchId.current && !paused.current && visible() && activeRequest(watchId.current, requests)) {
             transportWatchId.current = watchId.current;
             sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}) });
           }
         } else if (message.type === "requests") {
-          currentRequests.current = message.requests;
-          setRequests(message.requests);
-          if (navigationAttempt.current && !activeRequest(navigationAttempt.current.requestId, message.requests)) {
+          const requests = onPhoneClock(message.requests, message.now);
+          currentRequests.current = requests;
+          setRequests(requests);
+          if (navigationAttempt.current && !activeRequest(navigationAttempt.current.requestId, requests)) {
             abandonNavigation();
             freshFrame.current = null;
           }
@@ -1080,12 +1083,12 @@ export function useWorkspace(onError: (message: string) => void) {
     // HTTP verifies pairing too, and provides a useful error when a socket is blocked.
     if (sourceChanged) void Promise.all([
       api<BridgeInfo>("/api/info"),
-      api<LoginRequest[] | { requests: LoginRequest[] }>("/api/requests"),
+      api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>("/api/requests"),
     ])
       .then(([bridgeInfo, result]) => {
         if (!stopped && currentConnection.current === connection) {
           setInfo(bridgeInfo);
-          setRequests(Array.isArray(result) ? result : result.requests);
+          setRequests(Array.isArray(result) ? result : onPhoneClock(result.requests, result.now));
         }
       })
       .catch((reason: unknown) => {
@@ -1573,10 +1576,10 @@ export function useWorkspace(onError: (message: string) => void) {
       method: "POST",
       body: JSON.stringify(actionName === "complete" && options?.keepSignedIn ? { keepSignedIn: options.keepSignedIn } : {}),
     });
-    const result = await api<LoginRequest[] | { requests: LoginRequest[] }>(
+    const result = await api<LoginRequest[] | { requests: LoginRequest[]; now?: string }>(
       "/api/requests",
     );
-    setRequests(Array.isArray(result) ? result : result.requests);
+    setRequests(Array.isArray(result) ? result : onPhoneClock(result.requests, result.now));
   };
 
   const clearHistory = async () => {

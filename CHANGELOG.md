@@ -2,6 +2,13 @@
 
 ## 4 December 2026
 
+### Round four (0.14.2)
+
+Each has a test that fails on 0.14.1.
+
+- **`keep-safe down` was undone by the next agent session.** An agent's MCP server starts Keep Safe as soon as it runs, so that it is ready after a restart. It did that after `down` too, with the tunnel, every time an agent client started. Now it waits after `down` until an agent asks for a sign-in, or you run `keep-safe up`.
+- **A computer whose clock was off made every request look expired on the phone.** That can happen after sleep in a VM or WSL. The phone compared the computer's deadlines with its own clock, hid the request and would not approve it. The bridge now sends its time with each request list, and the phone works out the deadline on its own clock. A computer whose clock is ahead no longer shows more time than a request has.
+
 ### Round three (0.14.1)
 
 Each has a test that fails on 0.14.0.
