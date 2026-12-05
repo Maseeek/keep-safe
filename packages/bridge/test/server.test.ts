@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { createBridge, type BridgeOptions } from '../src/server';
 import { loadConfig } from '../src/config';
 import { validateCdpUrl, validateTargetUrl, type BrowserSession } from '../src/browser';
+import { DestinationError } from '../src/network';
 
 const ownerToken = 'owner-test-secret';
 const agentToken = 'agent-test-secret';
@@ -552,6 +553,23 @@ describe('live browser lifecycle', () => {
     await bridge.request(`/api/requests/${sixth.id}/approve`, ownerToken, 'POST');
     phone.send({ type: 'watch', requestId: sixth.id });
     expect((await phone.next('error')).message).toBe('Five browser sessions are already open. Complete or expire an existing session first.');
+  });
+
+  it('tells the owner why a browser did not open instead of a generic refusal', async () => {
+    let failure: Error = new DestinationError('example.com points to a private or reserved network address, so Keep Safe will not open it.');
+    const bridge = await start({ browserFactory: async () => { throw failure; } });
+    const phone = await socket(bridge.url);
+    await phone.auth();
+    const item = await bridge.create();
+    await bridge.request(`/api/requests/${item.id}/approve`, ownerToken, 'POST');
+    phone.send({ type: 'watch', requestId: item.id });
+    expect((await phone.next('error')).message).toBe('example.com points to a private or reserved network address, so Keep Safe will not open it.');
+    // Any other launch failure still names what to check, and says nothing of its cause.
+    failure = new Error('/home/owner/.cache/ms-playwright is missing');
+    phone.send({ type: 'watch', requestId: item.id });
+    expect((await phone.next('error')).message).toBe('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.');
+    // The request stays open for another try.
+    expect(((await (await bridge.request(`/api/requests/${item.id}`)).json()) as { status: string }).status).toBe('approved');
   });
 });
 

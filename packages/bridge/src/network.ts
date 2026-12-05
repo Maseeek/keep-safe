@@ -9,10 +9,32 @@ for (const [network, prefix] of [ ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0'
 for (const [network, prefix] of [ ['::', 96], ['::ffff:0:0', 96], ['::ffff:0:0:0', 96], ['64:ff9b::', 96], ['64:ff9b:1::', 48], ['100::', 64], ['2001::', 32], ['2001:db8::', 32], ['2002::', 16], ['fc00::', 7], ['fe80::', 10], ['fec0::', 10], ['ff00::', 8] ] as const) reservedV6.addSubnet(network, prefix, 'ipv6');
 
 export function isLoopback(host: string) { return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(host.toLowerCase()); }
-export function publicAddress(address: string) {
-  const family = isIP(address);
-  return family !== 0 && !(family === 4 ? reservedV4.check(address, 'ipv4') : reservedV6.check(address, 'ipv6'));
+const nat64 = new BlockList();
+nat64.addSubnet('64:ff9b::', 96, 'ipv6');
+/** The IPv4 address inside a well-known-prefix NAT64 address (RFC 6052), such
+ * as 64:ff9b::ac42:e3 for 172.66.0.227. DNS64 networks answer with these for
+ * websites that have no IPv6 address of their own. */
+function embeddedIpv4(address: string) {
+  if (!nat64.check(address, 'ipv6')) return undefined;
+  const tail = address.toLowerCase().split(':').slice(-2);
+  // Written as dotted IPv4, as in 64:ff9b::172.66.0.227.
+  if (tail[1] && isIP(tail[1]) === 4) return tail[1];
+  if (tail.length < 2 || !tail.every(part => /^[0-9a-f]{0,4}$/.test(part))) return undefined;
+  const value = (parseInt(tail[0] || '0', 16) << 16 | parseInt(tail[1] || '0', 16)) >>> 0;
+  return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255].join('.');
 }
+export function publicAddress(address: string): boolean {
+  const family = isIP(address);
+  if (family === 4) return !reservedV4.check(address, 'ipv4');
+  if (family !== 6) return false;
+  // A NAT64 address reaches only the IPv4 address it carries, so it is as
+  // public as that address. Its prefix stays reserved for everything else.
+  const inner = embeddedIpv4(address);
+  if (inner) return publicAddress(inner);
+  return !reservedV6.check(address, 'ipv6');
+}
+/** A website the bridge will not open, for a reason the owner can act on. */
+export class DestinationError extends Error {}
 export function validateTargetUrl(raw: unknown, allowLocalUrls = false): string {
   if (typeof raw !== 'string' || raw.length > 2048) throw new Error('A valid HTTPS website URL is required.');
   let url: URL;
@@ -32,14 +54,16 @@ export function validateTargetUrl(raw: unknown, allowLocalUrls = false): string 
 export async function resolveDestinations(host: string, allowLocalUrls = false, resolver: AddressResolver = hostname => lookup(hostname, { all: true, verbatim: true })) {
   const hostname = host.replace(/^\[|\]$/g, '');
   if (allowLocalUrls && isLoopback(hostname)) return [{ address: hostname === '::1' ? '::1' : '127.0.0.1', family: hostname === '::1' ? 6 : 4 }];
-  if (isLoopback(hostname)) throw new Error('Private network destinations are disabled.');
+  if (isLoopback(hostname)) throw new DestinationError('Private network destinations are disabled.');
   let timer: ReturnType<typeof setTimeout> | undefined;
   let addresses: Array<{ address: string; family: number }>;
   try {
-    addresses = isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : await Promise.race([resolver(hostname), new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Website DNS lookup timed out.')), 5000); timer.unref(); })]);
+    addresses = isIP(hostname) ? [{ address: hostname, family: isIP(hostname) }] : await Promise.race([resolver(hostname), new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new DestinationError('Website DNS lookup timed out. Check this computer\'s internet connection.')), 5000); timer.unref(); })]);
+  } catch (error) {
+    throw error instanceof DestinationError ? error : new DestinationError(`${hostname} could not be found. Check the website address and this computer's internet connection.`);
   } finally { if (timer) clearTimeout(timer); }
   // Reject mixed public/private answers too. Never silently select a public answer from a suspect set.
-  if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new Error('Private or reserved network destinations are disabled.');
+  if (!addresses.length || addresses.some(item => !publicAddress(item.address))) throw new DestinationError(`${hostname} points to a private or reserved network address, so Keep Safe will not open it.`);
   return addresses;
 }
 export const resolveDestination: (...input: Parameters<typeof resolveDestinations>) => Promise<{ address: string; family: number }> = async (...input) => (await resolveDestinations(...input))[0];
