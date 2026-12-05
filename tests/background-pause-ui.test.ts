@@ -113,6 +113,34 @@ describe('explicit browser resume after mobile background pause', () => {
     } finally { await context.close(); await bridge.close(); await site.close(); }
   }, 45000);
 
+  it('opens the browser straight after Approve on a page that was backgrounded first, but not after an approval elsewhere', async () => {
+    const site = await startBackgroundLoginFixture(); const bridge = await createBridge({ ownerToken: owner, agentToken: agent, port: 0, allowLocalUrls: true, staticDir: resolve('apps/web/dist') });
+    const client = new BridgeClient({ url: bridge.url, token: agent });
+    const context = await browser.newContext({ viewport: { width: 390, height: 900 }, isMobile: true, hasTouch: true }); const page = await context.newPage();
+    const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
+    try {
+      const request = await client.create({ agent: 'Background login fixture', title: 'Synthetic approve after background', url: site.loginUrl, ttlSeconds: 120 });
+      await page.goto(`${bridge.url}/#${new URLSearchParams({ bridge: bridge.url, token: owner })}`);
+      await page.getByText('Bridge connected', { exact: true }).waitFor();
+      // Switching apps to open the notification pauses the browser.
+      await visibility(page, true); await visibility(page, false); await page.getByText('Bridge connected', { exact: true }).waitFor();
+      await page.getByRole('button', { name: /Background login fixture/ }).click(); await page.getByRole('button', { name: 'Approve & open', exact: true }).click();
+      await switchToLiveBrowser(page); await page.locator('.remote-screen img').waitFor();
+      expect(await page.getByRole('heading', { name: 'Browser paused', exact: true }).count()).toBe(0);
+
+      // An approval from another device is not this phone's go-ahead.
+      const other = await client.create({ agent: 'Background login fixture', title: 'Synthetic approved elsewhere', url: site.loginUrl, ttlSeconds: 120 });
+      await visibility(page, true); await visibility(page, false); await page.getByText('Bridge connected', { exact: true }).waitFor();
+      expect((await fetch(`${bridge.url}/api/requests/${other.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${owner}`, 'Content-Type': 'application/json' }, body: '{}' })).ok).toBe(true);
+      await page.goto(`${bridge.url}/#${new URLSearchParams({ bridge: bridge.url, token: owner })}`);
+      await page.getByText('Bridge connected', { exact: true }).waitFor();
+      await visibility(page, true); await visibility(page, false); await page.getByText('Bridge connected', { exact: true }).waitFor();
+      await page.getByRole('button', { name: /Synthetic approved elsewhere/ }).click();
+      await page.getByRole('heading', { name: 'Browser paused', exact: true }).waitFor();
+      expect(errors).toEqual([]);
+    } finally { await context.close(); await bridge.close(); await site.close(); }
+  }, 45000);
+
   async function controlledHarness(paired = false) {
     const server = await harnessServer(); const remote = await browser.newPage({ viewport: { width: 390, height: 720 } });
     await remote.setContent('<label><input id="target" type="checkbox">Synthetic recovery checkbox</label>'); await remote.locator('#target').focus();

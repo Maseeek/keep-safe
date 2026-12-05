@@ -264,6 +264,17 @@ export function BrowserPanel({
     workspace.watch(active && !isDemo && !expired ? request.id : null);
     return () => workspace.watch(null);
   }, [active, isDemo, request.id, workspace.watch, expired]);
+  // Tapping Approve here is the explicit go-ahead, so a browser that paused while
+  // the page was hidden (opening the notification, switching apps) resumes once
+  // the request opens instead of asking for a second tap. Merely becoming
+  // visible still never resumes, and an approval from elsewhere does not either.
+  const resumeOnOpen = useRef<string | null>(null);
+  useEffect(() => {
+    if (resumeOnOpen.current !== request.id) { resumeOnOpen.current = null; return; }
+    if (busy) return;
+    resumeOnOpen.current = null;
+    if (active && !isDemo && workspace.browserPaused && workspace.browserVisible) workspace.resumeBrowser(request.id);
+  }, [active, busy, isDemo, request.id, workspace.browserPaused, workspace.browserVisible, workspace.resumeBrowser]);
   // Follow the browser's own full-screen state (Escape, system back).
   useEffect(() => {
     const changed = () => { if (!document.fullscreenElement) setFullScreen(false); };
@@ -1149,13 +1160,14 @@ export function BrowserPanel({
           </button>
           <button
             className="button button-dark"
-            onClick={() =>
+            onClick={() => {
+              resumeOnOpen.current = active ? null : request.id;
               onAction(
                 request.id,
                 active ? "complete" : "approve",
                 active && keepSignedInHours ? { keepSignedIn: { ttlHours: keepSignedInHours } } : undefined,
-              )
-            }
+              );
+            }}
             disabled={
               busy ||
               (active && workspace.navigationBusy) ||
