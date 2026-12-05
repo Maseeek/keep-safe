@@ -91,6 +91,8 @@ interface Client {
   /** The socket was opened on this computer, straight to the bridge. Only such
    * a socket may use the owner key. */
   local?: boolean;
+  /** A tunnel or Tailscale Serve passed the socket on. */
+  proxied?: boolean;
   lastFrame?: { data?: string; bytes?: Buffer; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
   /** Whatever is feeding this client images: a capture timer or a live stream. */
   frames?: { stop(): void; live: boolean };
@@ -181,10 +183,13 @@ const forwardedHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x
  * own headers; a tailnet listener sees the phone's address. */
 function onThisComputer(request: IncomingMessage) {
   if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress ?? '')) return false;
-  if (forwardedHeaders.some(name => request.headers[name] !== undefined)) return false;
+  if (throughProxy(request)) return false;
   const host = (request.headers.host ?? '').toLowerCase().replace(/:\d{1,5}$/, '');
   return ['127.0.0.1', 'localhost', '[::1]'].includes(host);
 }
+/** A request a tunnel or Tailscale Serve passed on. */
+function throughProxy(request: IncomingMessage) { return forwardedHeaders.some(name => request.headers[name] !== undefined); }
+const pairAgainEncrypted = 'Pair this phone again from your computer. A phone that reaches it through a tunnel must use an encrypted connection.';
 const ownerKeyHere = 'The owner key works only on the computer running Keep Safe. Pair this phone with a code from keep-safe pair.';
 function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
@@ -919,6 +924,7 @@ export async function createBridge(options: BridgeOptions) {
         // Without a pinned encryption key, a key that should never travel would
         // be enough to watch and type. 4026 leaves an older page paired.
         if (device && devices.requiresProof(device.id) && !device.e2eePublicKey) { client.ws.close(4026, 'Reload Keep Safe on this phone'); return; }
+        if (device && !device.e2eePublicKey && client.proxied) { client.ws.close(4003, 'Encrypted channel required'); return; }
       }
       if (!master && !device) { client.ws.close(4001, 'Authentication required'); return; }
       // Counted when it authenticates, so sockets that waited together cannot pass the limit.
@@ -1395,6 +1401,10 @@ export async function createBridge(options: BridgeOptions) {
     // anyway was copied from somewhere. 426, not 401: an older page of the app
     // still open on that phone must not take it as the pairing ending.
     if (bearer && devices.requiresProof(bearer.id)) { rate(request); throw new HttpError(426, 'Reload Keep Safe on this phone to continue.'); }
+    // A phone paired before encryption, or by a page without Web Crypto (a
+    // plain-HTTP tailnet address), has no pinned key. Its typing would cross a
+    // tunnel in the clear, so it is served directly only.
+    if (bearer && !bearer.e2eePublicKey && throughProxy(request)) { rate(request); throw new HttpError(403, pairAgainEncrypted); }
     const device = proven ?? bearer;
     const owner = master || !!device;
     rate(request, master ? 'owner:master' : agent ? 'agent' : device ? `owner:${device.id}` : undefined);
@@ -1765,7 +1775,7 @@ export async function createBridge(options: BridgeOptions) {
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
   sockets.on('connection', (ws, request: IncomingMessage) => {
-    const client: Client = { local: onThisComputer(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
+    const client: Client = { local: onThisComputer(request), proxied: throughProxy(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });

@@ -42,6 +42,8 @@ The bridge always listens on loopback. `--listen` adds named private addresses, 
 
 With Tailscale Serve the bridge stays on loopback and Tailscale terminates HTTPS for tailnet members only.
 
+A phone without a pinned encryption key, paired before end-to-end encryption or by a page without Web Crypto (a plain-HTTP tailnet address is not a secure context), is served on loopback and on a tailnet listener only. Since 0.15.1 a request or socket from such a phone that a tunnel or Tailscale Serve passed on (it carries a proxy header) is refused, 403 over HTTP and 4003 on a socket, because its typing would cross the tunnel in the clear. Scanning a new code pins a key.
+
 The default route is a Cloudflare quick tunnel, so a phone needs nothing installed and no shared network. It publishes the bridge on a random public HTTPS address, where device keys and pairing codes are the only barrier, and Cloudflare carries the traffic. The bridge still listens on loopback only. `keep-safe up` fetches a pinned `cloudflared` release into the configuration folder and checks its SHA-256 before use. The bridge starts it with `--tunnel`, reads the address from its log, checks that the address answers, and accepts that address as an app origin while it is current.
 
 The tunnel process is detached and recorded in `tunnel.json`. A bridge restart adopts it when the recorded process is still `cloudflared`, serves the same port and its address still answers, so the address survives restarts and updates. The bridge checks it every five seconds and opens a new tunnel when it has ended. A recorded process ID is only ever stopped after confirming it is `cloudflared`.
