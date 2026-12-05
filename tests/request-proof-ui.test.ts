@@ -3,6 +3,7 @@ import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createBridge } from '../packages/bridge/src/server';
 import { generateE2eeKeyPair } from '../packages/shared/src/e2ee';
+import { containsDeviceKey, devicesFile } from './helpers/phone-proof';
 
 const ownerToken = 'proof-ui-owner-secret';
 const agentToken = 'proof-ui-agent-secret';
@@ -23,7 +24,8 @@ describe('a phone that signs its requests', () => {
   afterAll(async () => { await browser?.close(); });
 
   it('never puts its key on the network after pairing, in requests or on its socket', async () => {
-    const bridge = await createBridge({ ownerToken, agentToken, port: 0, staticDir: resolve('apps/web/dist'), computerName: 'test-desk' });
+    const phones = await devicesFile();
+    const bridge = await createBridge({ ownerToken, agentToken, port: 0, staticDir: resolve('apps/web/dist'), computerName: 'test-desk', devicesFile: phones });
     const context = await browser.newContext(phone);
     const wire = listen(context);
     const page = await context.newPage();
@@ -39,11 +41,11 @@ describe('a phone that signs its requests', () => {
       const again = await context.newPage();
       await again.goto(bridge.url);
       await again.getByText('Bridge connected', { exact: true }).waitFor();
-      const saved = JSON.parse(await page.evaluate(key => localStorage.getItem(key)!, deviceKey)) as { token: string; proofs?: boolean };
+      const saved = JSON.parse(await page.evaluate(key => localStorage.getItem(key)!, deviceKey)) as { proofs?: boolean };
       expect(saved.proofs).toBe(true);
       await expect.poll(() => wire.filter(line => line.includes('KeepSafe-Proof')).length).toBeGreaterThan(1);
       await expect.poll(() => wire.filter(line => line.startsWith('socket ') && line.includes('"proof"')).length).toBeGreaterThan(1);
-      expect(wire.filter(line => line.includes(saved.token)).map(line => line.slice(0, 80))).toEqual([]);
+      expect(await containsDeviceKey(wire.join('\n'), phones)).toBe(false);
       expect(errors).toEqual([]);
     } finally { await context.close(); await bridge.close(); }
   }, 60_000);

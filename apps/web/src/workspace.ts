@@ -5,7 +5,6 @@ import {
   deriveE2eeSession,
   e2eeKeyFingerprint,
   E2EE_VERSION,
-  generateE2eeKeyPair,
   generateEphemeralKeyPair,
   isValidE2eeFingerprint,
   isValidE2eeNonce,
@@ -17,6 +16,7 @@ import {
   type E2eeSession,
 } from "../../../packages/shared/src/e2ee";
 import { formatRequestProof, requestProofMessage, socketProofMessage } from "../../../packages/shared/src/request-proof";
+import { adoptPhoneKey, adoptProofKey, createPhoneKey, KeyStoreUnavailable, MissingPhoneKey, phonePrivateKey, proofKey } from "./phone-keys";
 import type {
   BrowserTab,
   BridgeInfo,
@@ -36,7 +36,9 @@ import type {
 
 export interface ConnectionE2ee {
   publicKey: string;
-  privateKey: JsonWebKey;
+  /** Only where the browser cannot keep the key in IndexedDB, or from a
+   * version before 0.15.2 until it is moved there (see phone-keys.ts). */
+  privateKey?: JsonWebKey;
   bridgePublicKey: string;
 }
 
@@ -157,8 +159,9 @@ const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(byte => byte.
 /** Keyed by this phone's key, which only this phone and the computer it paired with can do. */
 async function keyed(connection: Connection, message: string): Promise<string> {
   const text = new TextEncoder();
-  const digest = await crypto.subtle.digest("SHA-256", text.encode(connection.token));
-  const key = await crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const key = connection.token === tokenInStore
+    ? await proofKey(connection.device?.id ?? "")
+    : await crypto.subtle.importKey("raw", await crypto.subtle.digest("SHA-256", text.encode(connection.token)), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return hex(await crypto.subtle.sign("HMAC", key, text.encode(message)));
 }
 /** Shows the computer this phone already holds a key, without sending the key.
@@ -257,14 +260,64 @@ function parseE2ee(value: unknown): ConnectionE2ee | undefined {
   const candidate = value as Record<string, unknown>;
   if (
     !isValidE2eePublicKey(candidate.publicKey) ||
-    !isValidE2eePrivateJwk(candidate.privateKey) ||
+    (candidate.privateKey !== undefined && !isValidE2eePrivateJwk(candidate.privateKey)) ||
     !isValidE2eePublicKey(candidate.bridgePublicKey)
   ) return undefined;
   return {
     publicKey: candidate.publicKey,
-    privateKey: candidate.privateKey,
+    ...(candidate.privateKey ? { privateKey: candidate.privateKey as JsonWebKey } : {}),
     bridgePublicKey: candidate.bridgePublicKey,
   };
+}
+
+/** Stands in for the device key of a phone that signs its requests, once the
+ * key it signs with is in IndexedDB (see phone-keys.ts). It is never sent:
+ * such a phone sends no bearer token. */
+const tokenInStore = "in-key-store";
+/** Phone keys now held in IndexedDB. Their JWK is never written to storage again. */
+const keysInStore = new Set<string>();
+/** Devices whose signing key is in IndexedDB. Their device key is never written to storage again. */
+const tokensInStore = new Set<string>();
+const signingKeyStored = (connection: Connection) => connection.proofs === true && !!connection.device && tokensInStore.has(connection.device.id);
+/** The pairing as it is written to storage: without the secrets IndexedDB holds. */
+function persistable<T extends Connection>(connection: T): T {
+  void moveSecretsToStore(connection);
+  let stored: T = connection;
+  if (stored.e2ee?.privateKey && keysInStore.has(stored.e2ee.publicKey)) {
+    const { privateKey: _moved, ...e2ee } = stored.e2ee;
+    stored = { ...stored, e2ee };
+  }
+  if (stored.token !== tokenInStore && signingKeyStored(stored)) stored = { ...stored, token: tokenInStore };
+  return stored;
+}
+const moving = new Set<string>();
+/** Moves the phone's private key and, once it signs its requests, its device
+ * key into IndexedDB as keys that cannot be read out, then takes them out of
+ * both storage areas. Earlier versions kept both in localStorage. */
+async function moveSecretsToStore(connection: Connection): Promise<void> {
+  const e2ee = connection.e2ee;
+  const device = connection.device;
+  const keyToMove = e2ee?.privateKey && !keysInStore.has(e2ee.publicKey) ? e2ee : undefined;
+  const tokenToMove = connection.proofs === true && device && connection.token !== tokenInStore && !tokensInStore.has(device.id) ? connection.token : undefined;
+  const job = `${keyToMove?.publicKey ?? ""}|${tokenToMove ? device!.id : ""}`;
+  if ((!keyToMove && !tokenToMove) || moving.has(job)) return;
+  moving.add(job);
+  try {
+    if (keyToMove && await adoptPhoneKey({ publicKey: keyToMove.publicKey, privateKey: keyToMove.privateKey! })) keysInStore.add(keyToMove.publicKey);
+    if (tokenToMove && await adoptProofKey(device!.id, tokenToMove)) tokensInStore.add(device!.id);
+    for (const area of [sessionStorage, localStorage]) {
+      try {
+        const key = area === sessionStorage ? storageKey : deviceStorageKey;
+        const raw = area.getItem(key);
+        if (!raw) continue;
+        const saved = JSON.parse(raw) as { token?: unknown; proofs?: unknown; device?: { id?: unknown }; e2ee?: { publicKey?: unknown; privateKey?: unknown } };
+        let changed = false;
+        if (saved.e2ee && typeof saved.e2ee.publicKey === "string" && keysInStore.has(saved.e2ee.publicKey) && saved.e2ee.privateKey !== undefined) { delete saved.e2ee.privateKey; changed = true; }
+        if (saved.proofs === true && typeof saved.device?.id === "string" && tokensInStore.has(saved.device.id) && saved.token !== tokenInStore) { saved.token = tokenInStore; changed = true; }
+        if (changed) area.setItem(key, JSON.stringify(saved));
+      } catch { /* Tried again at the next start. */ }
+    }
+  } finally { moving.delete(job); }
 }
 
 function parseDevice(value: unknown): PairedDevice | undefined {
@@ -322,7 +375,7 @@ function initialState(): InitialState {
       const previous = storedState().connection;
       if (previous?.device && previous.url !== connection.url) return { connection: null, notice: "", previous, switchTo: connection };
       try {
-        sessionStorage.setItem(storageKey, JSON.stringify(connection));
+        sessionStorage.setItem(storageKey, JSON.stringify(persistable(connection)));
       } catch {
         /* Memory-only if storage is unavailable. */
       }
@@ -344,16 +397,18 @@ function storedState(): { connection: Connection | null; notice: string } {
       const device = parseDevice(value.device);
       if (!device || Date.parse(device.expiresAt) > Date.now()) {
         const e2ee = parseE2ee((value as { e2ee?: unknown }).e2ee);
-        return {
-          connection: {
-            ...validateConnection(value.url, value.token),
-            ...(device ? { device } : {}),
-            ...(validSource(value.source) ? { source: value.source } : {}),
-            ...(e2ee ? { e2ee } : {}),
-            ...(device && value.proofs === true ? { proofs: true as const } : {}),
-          },
-          notice: readStoredNotice(),
+        const connection: Connection = {
+          ...validateConnection(value.url, value.token),
+          ...(device ? { device } : {}),
+          ...(validSource(value.source) ? { source: value.source } : {}),
+          ...(e2ee ? { e2ee } : {}),
+          ...(device && value.proofs === true ? { proofs: true as const } : {}),
         };
+        // A stored-away device key works only for a phone that signs its requests.
+        if (connection.token !== tokenInStore || connection.proofs) {
+          void moveSecretsToStore(connection);
+          return { connection, notice: readStoredNotice() };
+        }
       }
       sessionStorage.removeItem(storageKey);
     }
@@ -390,8 +445,13 @@ function storedState(): { connection: Connection | null; notice: string } {
         ...(e2ee ? { e2ee } : {}),
         ...(value.proofs === true ? { proofs: true as const } : {}),
       };
+      // A stored-away device key works only for a phone that signs its requests.
+      if (connection.token === tokenInStore && !connection.proofs) {
+        clearPairingStorage();
+        return { connection: null, notice: readStoredNotice() };
+      }
       try {
-        sessionStorage.setItem(storageKey, JSON.stringify(connection));
+        sessionStorage.setItem(storageKey, JSON.stringify(persistable(connection)));
       } catch {
         /* Memory-only session mirror. */
       }
@@ -775,6 +835,10 @@ export function useWorkspace(onError: (message: string) => void) {
       try {
         return await callBridge<T>(connection, path, options);
       } catch (reason) {
+        if (reason instanceof MissingPhoneKey) {
+          invalidatePairing(connection, reason.message);
+          throw reason;
+        }
         if (
           reason instanceof BridgeError &&
           reason.status === 404 &&
@@ -826,8 +890,8 @@ export function useWorkspace(onError: (message: string) => void) {
         if (cancelled || currentConnection.current !== connection || !connection.device || !current || !Number.isFinite(Date.parse(current.expiresAt)) || current.expiresAt === connection.device.expiresAt) return;
         connection.device.expiresAt = current.expiresAt;
         try {
-          if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...connection }));
-          sessionStorage.setItem(storageKey, JSON.stringify(connection));
+          if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...persistable(connection) }));
+          sessionStorage.setItem(storageKey, JSON.stringify(persistable(connection)));
         } catch { /* The in-memory date still applies. */ }
         setDeviceEpoch(epoch => epoch + 1);
       }).catch(() => { /* The existing date stays in force. */ });
@@ -859,7 +923,9 @@ export function useWorkspace(onError: (message: string) => void) {
       const useE2ee = Boolean(connection.device && connection.e2ee && globalThis.crypto?.subtle);
       const channelState = { ws, session: null as E2eeSession | null, required: useE2ee, sendQueue: Promise.resolve() };
       socketChannel.current = channelState;
-      let pendingHandshake: { ephemPrivate: CryptoKey; clientNonce: string } | null = null;
+      let pendingHandshake: { ephemPrivate: CryptoKey; staticPrivate: Awaited<ReturnType<typeof phonePrivateKey>>; clientNonce: string } | null = null;
+      /** IndexedDB lost this phone's key, so only pairing again helps. */
+      let keyMissing = false;
       let recvQueue = Promise.resolve();
       const currentSocket = () => !stopped && socket.current === ws && currentConnection.current === connection;
       const receivingBrowser = () => currentSocket() && !paused.current && visible() &&
@@ -867,7 +933,7 @@ export function useWorkspace(onError: (message: string) => void) {
       ws.onopen = () => {
         if (!currentSocket()) return;
         if (useE2ee && connection.e2ee) {
-          void generateEphemeralKeyPair().then(ephem => {
+          void Promise.all([generateEphemeralKeyPair(), phonePrivateKey(connection.e2ee)]).then(([ephem, staticPrivate]) => {
             if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
             const clientNonce = randomNonce();
             const hello = { version: E2EE_VERSION, publicKey: connection.e2ee!.publicKey, ephemeralPublicKey: ephem.publicKey, nonce: clientNonce };
@@ -878,11 +944,13 @@ export function useWorkspace(onError: (message: string) => void) {
               : Promise.resolve({ token: connection.token });
             return credential.then(proven => {
               if (!currentSocket() || ws.readyState !== WebSocket.OPEN) return;
-              pendingHandshake = { ephemPrivate: ephem.privateKey, clientNonce };
+              pendingHandshake = { ephemPrivate: ephem.privateKey, staticPrivate, clientNonce };
               ws.send(JSON.stringify({ type: "auth", ...proven, e2ee: hello }));
             });
-          }).catch(() => {
-            if (currentSocket()) ws.close(4003, "Encrypted channel setup failed");
+          }).catch(reason => {
+            keyMissing = reason instanceof MissingPhoneKey;
+            // Keys that could not be read just now are tried again, like a lost connection.
+            if (currentSocket()) ws.close(reason instanceof KeyStoreUnavailable ? 4000 : 4003, "Encrypted channel setup failed");
           });
           return;
         }
@@ -902,16 +970,16 @@ export function useWorkspace(onError: (message: string) => void) {
             // it on or off. From now on this phone's key stays on this phone.
             connection.proofs = true;
             try {
-              if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...connection }));
-              sessionStorage.setItem(storageKey, JSON.stringify(connection));
+              if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...persistable(connection) }));
+              sessionStorage.setItem(storageKey, JSON.stringify(persistable(connection)));
             } catch { /* Kept in memory for this tab. */ }
           }
           if (connection.device && !connection.source && validSource(message.info.vapidPublicKey)) {
             // Phones paired before address updates existed learn the key here.
             connection.source = message.info.vapidPublicKey;
             try {
-              if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...connection }));
-              sessionStorage.setItem(storageKey, JSON.stringify(connection));
+              if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...persistable(connection) }));
+              sessionStorage.setItem(storageKey, JSON.stringify(persistable(connection)));
             } catch { /* Kept in memory for this tab. */ }
           }
           const requests = onPhoneClock(message.requests, message.now);
@@ -1058,7 +1126,7 @@ export function useWorkspace(onError: (message: string) => void) {
             channelState.session = await deriveE2eeSession({
               role: "client",
               deviceId: connection.device.id,
-              localStaticPrivate: connection.e2ee.privateKey,
+              localStaticPrivate: handshake.staticPrivate,
               remoteStaticPublic: connection.e2ee.bridgePublicKey,
               localEphemeralPrivate: handshake.ephemPrivate,
               remoteEphemeralPublic: hello.ephemeralPublicKey,
@@ -1108,6 +1176,10 @@ export function useWorkspace(onError: (message: string) => void) {
         // browser focus. A full source/watch change resets the gate separately.
         clearControls(false);
         setE2eeActive(false);
+        if (event.code === 4003 && keyMissing) {
+          invalidatePairing(connection, new MissingPhoneKey().message);
+          return;
+        }
         if (event.code === 4003) {
           setStatus("error");
           setError("End-to-end encryption verification failed. Pair again from your computer if its keys changed.");
@@ -1188,7 +1260,7 @@ export function useWorkspace(onError: (message: string) => void) {
         throw new Error(
           "Use the owner token from your bridge to create a new remembered device.",
         );
-      const generatedE2ee = globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined;
+      const generatedE2ee = await createPhoneKey();
       let result: DevicePairResult & { info?: BridgeInfo };
       try {
         result = await callBridge<DevicePairResult & { info?: BridgeInfo }>(checked, "/api/devices", {
@@ -1216,7 +1288,7 @@ export function useWorkspace(onError: (message: string) => void) {
           "The bridge returned invalid device details. Update the bridge and try again.",
         );
       const pinnedE2ee = generatedE2ee && isValidE2eePublicKey(result.info?.e2eePublicKey)
-        ? { publicKey: generatedE2ee.publicKey, privateKey: generatedE2ee.privateKey, bridgePublicKey: result.info.e2eePublicKey }
+        ? { ...generatedE2ee, bridgePublicKey: result.info.e2eePublicKey }
         : undefined;
       next = {
         ...validateConnection(checked.url, result.token),
@@ -1234,7 +1306,7 @@ export function useWorkspace(onError: (message: string) => void) {
         clearPairingStorage();
         localStorage.setItem(
           deviceStorageKey,
-          JSON.stringify({ version: 1, ...next }),
+          JSON.stringify({ version: 1, ...persistable(next) }),
         );
       } catch {
         await callBridge(
@@ -1251,7 +1323,7 @@ export function useWorkspace(onError: (message: string) => void) {
   };
   const adopt = (next: Connection) => {
     try {
-      sessionStorage.setItem(storageKey, JSON.stringify(next));
+      sessionStorage.setItem(storageKey, JSON.stringify(persistable(next)));
     } catch {
       /* Memory-only pairing is supported. */
     }
@@ -1272,13 +1344,13 @@ export function useWorkspace(onError: (message: string) => void) {
     try { url = validateBridgeUrl(found.url); } catch { return; }
     if (url === source.url) return;
     const next: Connection = { ...source, url };
-    try { if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...next })); }
+    try { if (localStorage.getItem(deviceStorageKey)) localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...persistable(next) })); }
     catch { /* The move still applies to this tab. */ }
     adopt(next);
   };
   const keepPairing = (next: Connection) => {
     clearPairingStorage();
-    try { localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...next })); }
+    try { localStorage.setItem(deviceStorageKey, JSON.stringify({ version: 1, ...persistable(next) })); }
     catch { /* Private browsing: paired until this tab closes. */ }
     adopt(next);
   };
@@ -1307,8 +1379,10 @@ export function useWorkspace(onError: (message: string) => void) {
     try {
       const url = validateBridgeUrl(invite.url);
       const existing = currentConnection.current ?? previousPairing.current;
-      const again = await relinkProof(existing, invite.code, url);
-      const localE2ee = existing?.e2ee ?? (globalThis.crypto?.subtle ? await generateE2eeKeyPair().catch(() => undefined) : undefined);
+      // A pairing whose key IndexedDB lost cannot be kept, only replaced.
+      const keyKept = existing?.e2ee ? await phonePrivateKey(existing.e2ee).then(() => true, () => false) : true;
+      const again = keyKept ? await relinkProof(existing, invite.code, url) : undefined;
+      const localE2ee = (keyKept ? existing?.e2ee : undefined) ?? await createPhoneKey();
       // A link that names the computer's key can only be checked with keys of the phone's own.
       if (invite.key && !localE2ee) throw new Error("This browser cannot check which computer it is pairing with. Open the link in an up-to-date browser.");
       let response: Response;
@@ -1343,7 +1417,7 @@ export function useWorkspace(onError: (message: string) => void) {
         // new key to this phone. A plain key in that answer was readable on the
         // way here, so it is not taken.
         token = localE2ee && body.device && typeof body.device.id === "string" && isValidE2eePublicKey(bridgeKey) && body.token === undefined
-          ? await openPairingSecret({ localStaticPrivate: localE2ee.privateKey, remoteStaticPublic: bridgeKey, bridgePublicKey: bridgeKey, devicePublicKey: localE2ee.publicKey, deviceId: body.device.id, code: invite.code }, body.sealedToken).catch(() => undefined)
+          ? await phonePrivateKey(localE2ee).then(localStaticPrivate => openPairingSecret({ localStaticPrivate, remoteStaticPublic: bridgeKey, bridgePublicKey: bridgeKey, devicePublicKey: localE2ee.publicKey, deviceId: body.device!.id, code: invite.code }, body.sealedToken)).catch(() => undefined)
           : undefined;
         if (!token || !/^[a-f0-9]{64}$/.test(token))
           throw new Error("Your computer\u2019s answer could not be opened by this phone, so nothing was saved. Run keep-safe pair there for a fresh code.");
@@ -1352,7 +1426,7 @@ export function useWorkspace(onError: (message: string) => void) {
         throw new Error("Your computer sent an unexpected answer. Update Keep Safe there and try again.");
       if (attempt !== connectionAttempt.current) throw new Error("Pairing was replaced by a newer attempt.");
       const pinnedE2ee = localE2ee && isValidE2eePublicKey(body.info?.e2eePublicKey)
-        ? { publicKey: localE2ee.publicKey, privateKey: localE2ee.privateKey, bridgePublicKey: body.info.e2eePublicKey }
+        ? { publicKey: localE2ee.publicKey, ...(localE2ee.privateKey ? { privateKey: localE2ee.privateKey } : {}), bridgePublicKey: body.info.e2eePublicKey }
         : body.relinked ? existing?.e2ee : undefined;
       const next: Connection = {
         ...validateConnection(url, token),

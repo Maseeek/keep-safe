@@ -125,8 +125,9 @@ export async function generateE2eeKeyPair(): Promise<E2eeKeyPairData> {
   return { publicKey: toBase64Url(rawPub), privateKey };
 }
 
+/** A key pair for one handshake. Its private half is never read out, so it is not extractable. */
 export async function generateEphemeralKeyPair(): Promise<{ publicKey: string; privateKey: CryptoKey }> {
-  const pair = await subtle().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const pair = await subtle().generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
   const rawPub = new Uint8Array(await subtle().exportKey('raw', pair.publicKey));
   return { publicKey: toBase64Url(rawPub), privateKey: pair.privateKey };
 }

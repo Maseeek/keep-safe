@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { chromium, type Browser } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createBridge } from "../packages/bridge/src/server";
+import { issuedDeviceKeys, tokenInStore } from "./helpers/phone-proof";
 
 const deviceKey = "keep-safe.device.v1";
 const sessionKey = "keep-safe.connection.v1";
@@ -83,10 +84,10 @@ describe("remembered phone interface", () => {
       isMobile: true,
       hasTouch: true,
     });
-    let second: Awaited<ReturnType<Browser["newContext"]>> | undefined;
     let stale: Awaited<ReturnType<Browser["newContext"]>> | undefined;
     try {
       const page = await first.newPage();
+      const issued = issuedDeviceKeys(page);
       await page.goto(
         `${bridge.url}/#${new URLSearchParams({ bridge: bridge.url, token: owner })}`,
       );
@@ -116,10 +117,21 @@ describe("remembered phone interface", () => {
           page.getByText("Test phone is remembered", { exact: true }).count(),
         )
         .toBe(1);
-      const saved = (await page.evaluate(
-        (key) => JSON.parse(localStorage.getItem(key)!),
-        deviceKey,
-      )) as { token: string; device: { id: string; expiresAt: string } };
+      // Once the computer takes signed requests, storage keeps a signing key
+      // no script can read in place of the device key.
+      await expect
+        .poll(async () =>
+          (JSON.parse((await page.evaluate((key) => localStorage.getItem(key), deviceKey))!) as { token: string }).token,
+        )
+        .toBe(tokenInStore);
+      await expect.poll(() => issued.length).toBe(1);
+      const saved = {
+        ...(await page.evaluate(
+          (key) => JSON.parse(localStorage.getItem(key)!),
+          deviceKey,
+        )) as { device: { id: string; expiresAt: string } },
+        token: issued[0]!,
+      };
       expect(saved.token).not.toBe(owner);
       expect(Date.parse(saved.device.expiresAt)).toBeGreaterThan(Date.now());
       expect(
@@ -127,16 +139,10 @@ describe("remembered phone interface", () => {
       ).not.toContain(owner);
       const state = await first.storageState();
       expect(JSON.stringify(state)).not.toContain(owner);
-      await first.close();
+      expect(JSON.stringify(state)).not.toContain(saved.token);
 
-      // Browser storageState excludes sessionStorage. A new context proves durable pairing works.
-      second = await browser.newContext({
-        viewport: phone,
-        storageState: state,
-        isMobile: true,
-        hasTouch: true,
-      });
-      const restored = await second.newPage();
+      // A new tab starts with empty sessionStorage, so it proves the pairing lasts.
+      const restored = await first.newPage();
       await restored.goto(bridge.url);
       await expect
         .poll(() =>
@@ -181,7 +187,9 @@ describe("remembered phone interface", () => {
       }).then((response) => response.json())) as { devices: unknown[] };
       expect(devices.devices).toEqual([]);
 
-      // A separate stale copy must discard its revoked key and explain how to reconnect.
+      // A copy of the phone's storage holds no key it can use: the signing key
+      // and the encryption key stay in IndexedDB, and cannot be read out to
+      // copy. The copy discards its pairing and explains how to reconnect.
       stale = await browser.newContext({
         viewport: phone,
         storageState: state,
@@ -196,13 +204,12 @@ describe("remembered phone interface", () => {
       await expect
         .poll(() =>
           revoked
-            .getByText(/This phone’s pairing expired or was revoked/)
+            .getByText(/This phone’s keys are gone/)
             .count(),
         )
         .toBeGreaterThan(0);
     } finally {
       await first.close().catch(() => {});
-      await second?.close();
       await stale?.close();
       await bridge.close();
     }
