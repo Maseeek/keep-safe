@@ -1310,6 +1310,9 @@ export function useWorkspace(onError: (message: string) => void) {
           );
           return;
         }
+        // The phone closed it before authenticating: IndexedDB would not hand over
+        // its key. Said here, since the computer is not the one to blame.
+        if (event.code === 4000 && event.reason === "Encrypted channel setup failed") setError(new KeyStoreUnavailable().message);
         attempts += 1;
         setStatus("reconnecting");
         // The computer's address may have changed: a notification carries the new one.
@@ -1931,6 +1934,12 @@ export function useWorkspace(onError: (message: string) => void) {
     dropPendingInvite: () => setPendingInvite(null),
     clearPairingError: () => setPairingError(""),
     typingTarget, setViewport,
+    /** Tries the computer again now, instead of after the growing wait between attempts. */
+    reconnect: () => {
+      if (!currentConnection.current || status === "connected" || status === "demo") return;
+      setError("");
+      setTransportEpoch(epoch => epoch + 1);
+    },
     dismissPairingNotice: () => {
       storeNotice("");
       setPairingNotice("");

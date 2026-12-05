@@ -477,6 +477,9 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   .session-actions .button svg { display: none; }
 }
 .closed-back { width: 100%; }
+.session-offline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin: 10px 0 0; font-size: 0.875rem; color: var(--warn); }
+.session-offline .text-link { min-height: 44px; }
+.browser-panel.is-live .session-offline { padding: 0 8px; }
 .redirect-note { display: flex; gap: 8px; padding: 12px 14px; border-radius: var(--r-m); background: var(--warn-soft); color: var(--warn); font-size: 0.875rem; }
 .redirect-note svg { flex: none; margin-top: 2px; }
 .redirect-note strong { overflow-wrap: anywhere; }
