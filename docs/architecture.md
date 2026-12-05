@@ -103,7 +103,7 @@ Remote access requires the computer to remain awake and a secure route to the br
 
 ## Controls and limits
 
-The bridge validates request URLs, accepts loopback-only CDP endpoints, rejects unsupported message types, bounds message sizes and queue length, checks permitted frontend origins, and limits request/input rates. Only one owner connection can control a given request at a time. Managed browser traffic passes through a local proxy that resolves and validates DNS, rejects private and reserved addresses, and connects to the validated IP. Subresources and redirects use the same boundary. External CDP browsers remain outside that managed network boundary.
+The bridge validates request URLs, accepts loopback-only CDP endpoints, rejects unsupported message types, bounds message sizes and queue length, checks permitted frontend origins, and limits request/input rates. Only one owner connection can control a given request at a time. Managed browser traffic passes through a local proxy that resolves and validates DNS, rejects private and reserved addresses, and connects to the validated IP. A well-known-prefix NAT64 address (`64:ff9b::/96`, from a DNS64 network) counts as the IPv4 address it carries, so it is accepted only when that address is public. Subresources and redirects use the same boundary. External CDP browsers remain outside that managed network boundary.
 
 Owner pairing links are sensitive credentials. Share them only with yourself. The app supplies revocable phone keys but does not provide a multi-user account service. Closing a tab is not equivalent to revocation. Use Connections to revoke a phone; possession of the original private owner link remains bootstrap authority.
 

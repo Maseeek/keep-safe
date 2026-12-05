@@ -6,6 +6,11 @@
 
 ## 5 December 2026
 
+### Sign-in on DNS64 networks (0.15.1)
+
+- **Websites without IPv6 would not open on a DNS64 network.** Such a network answers a website that has only IPv4 addresses, such as x.com, with a NAT64 address as well (`64:ff9b::ac42:e3` for `172.66.0.227`). The bridge treated the whole NAT64 prefix as reserved and refused the website, and the phone showed only "The requested action was not accepted". A well-known-prefix NAT64 address is now as public as the IPv4 address it carries, so one carrying a private address is still refused.
+- **The phone says why a browser did not open.** A website whose name cannot be found, or that points to a private address, is now named with the reason. Any other launch failure says to check Chromium or the agent's CDP connection instead of the generic refusal.
+
 ### Native-density live view with WebP stills and adaptive streaming (0.15.0)
 
 - **Native phone resolution up to 3×:** The live view now renders and streams up to 3× pixel density (`devicePixelRatio` in 1/8 steps, preserving 2.625×/2.75×/3× phones) instead of capping at 2× and downscaling tall screens above 2400 px. Opening in **Sign-in form** first also reports the phone's real density immediately so switching to **Live browser** starts crisp from the first frame.

@@ -1,13 +1,13 @@
 import { afterEach, expect, it } from 'vitest';
 import { createServer, get } from 'node:http';
 import { connect, createServer as createTcpServer } from 'node:net';
-import { checkedAddresses, createOutboundProxy, publicAddress, resolveDestination, validateTargetUrl } from '../src/network';
+import { checkedAddresses, createOutboundProxy, DestinationError, publicAddress, resolveDestination, validateTargetUrl } from '../src/network';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
 it('rejects DNS answers resolving to private, reserved, or mixed network addresses', async () => {
-  for (const address of ['127.0.0.1', '10.1.2.3', '192.168.1.5', '169.254.169.254', '100.64.0.1', '::1', '::ffff:127.0.0.1', '::ffff:0:127.0.0.1', 'fd00::1', 'fe80::1', '64:ff9b::7f00:1', '100::1', '2001::1', '2002:7f00:1::']) {
+  for (const address of ['127.0.0.1', '10.1.2.3', '192.168.1.5', '169.254.169.254', '100.64.0.1', '::1', '::ffff:127.0.0.1', '::ffff:0:127.0.0.1', 'fd00::1', 'fe80::1', '64:ff9b::7f00:1', '64:ff9b::a00:1', '64:ff9b::192.168.1.5', '64:ff9b::a9fe:a9fe', '64:ff9b:1::ac42:e3', '100::1', '2001::1', '2002:7f00:1::']) {
     expect(publicAddress(address), address).toBe(false);
     await expect(resolveDestination('looks-public.example', false, async () => [{ address, family: address.includes(':') ? 6 : 4 }])).rejects.toThrow();
   }
@@ -20,6 +20,20 @@ it('rejects DNS answers resolving to private, reserved, or mixed network address
   // Another name for the same website, which no rule made for that website would know.
   for (const url of ['https://github.com./login/device', 'https://accounts.google.com.:443/', 'https://printer.local./', 'https://a..']) expect(() => validateTargetUrl(url), url).toThrow('ending in a dot');
   expect(validateTargetUrl('https://github.com/login')).toBe('https://github.com/login');
+});
+
+it('accepts DNS64 answers that carry a public IPv4 address', async () => {
+  // A DNS64 network answers x.com with both of these. 64:ff9b::ac42:e3 is the
+  // well-known NAT64 form of 172.66.0.227 (RFC 6052), so it reaches nothing else.
+  for (const address of ['64:ff9b::ac42:e3', '64:FF9B::AC42:E3', '64:ff9b::172.66.0.227', '64:ff9b:0:0:0:0:ac42:e3']) expect(publicAddress(address), address).toBe(true);
+  const answer = [{ address: '64:ff9b::ac42:e3', family: 6 }, { address: '172.66.0.227', family: 4 }];
+  expect(await resolveDestination('x.com', false, async () => answer)).toEqual(answer[0]);
+  await expect(resolveDestination('mixed.example', false, async () => [...answer, { address: '64:ff9b::7f00:1', family: 6 }])).rejects.toThrow('private or reserved');
+});
+
+it('tells the owner why a website was not opened', async () => {
+  await expect(resolveDestination('internal.example', false, async () => [{ address: '10.0.0.1', family: 4 }])).rejects.toThrow(DestinationError);
+  await expect(resolveDestination('missing.example', false, async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }); })).rejects.toThrow(new DestinationError('missing.example could not be found. Check the website address and this computer\'s internet connection.'));
 });
 
 it('blocks private DNS at the proxy CONNECT boundary', async () => {

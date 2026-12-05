@@ -14,6 +14,7 @@ import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, ope
 import { chooseBrowser } from './chrome';
 import { atomicJsonWriter, createDeviceStore, DEVICE_LIFETIME_DAYS } from './devices';
 import { createSiteProfileStore } from './site-profiles';
+import { DestinationError } from './network';
 import { validRtcCandidate, validRtcSdp, type RtcPeer, type RtcPeerFactory } from './webrtc';
 import {
   deriveE2eeSession,
@@ -819,7 +820,7 @@ export async function createBridge(options: BridgeOptions) {
     } catch (error) {
       unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined;
       // Five open sessions is not a missing browser: the owner is told which it is.
-      throw error instanceof OwnerNotice ? error : new Error('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.');
+      throw error instanceof OwnerNotice ? error : error instanceof DestinationError ? new OwnerNotice(error.message) : new OwnerNotice('Unable to open this browser. Install Chromium with npx playwright install chromium, or check the agent CDP connection.');
     }
   }
   /** Ends a request the owner will not sign in to. The agent learns of it, and
