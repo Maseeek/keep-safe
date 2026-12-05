@@ -70,7 +70,7 @@ If you already run a reverse proxy or a named tunnel, start the bridge in the fo
 npm run bridge -- --public-url https://bridge.example.com --app-url https://keep-safe-eight.vercel.app
 ```
 
-Then pair with `keep-safe pair --config-dir ./.keep-safe`, or open the owner link the bridge prints. See the [command reference](cli.md#foreground-bridge).
+Then pair with `keep-safe pair --config-dir ./.keep-safe`. The owner link the bridge prints works only in a browser on the same computer. See the [command reference](cli.md#foreground-bridge).
 
 ## Pairing
 

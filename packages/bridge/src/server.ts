@@ -87,6 +87,9 @@ interface Entry {
   navigationAvailable?: boolean;
 }
 interface Client {
+  /** The socket was opened on this computer, straight to the bridge. Only such
+   * a socket may use the owner key. */
+  local?: boolean;
   lastFrame?: { data?: string; bytes?: Buffer; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
   /** Whatever is feeding this client images: a capture timer or a live stream. */
   frames?: { stop(): void; live: boolean };
@@ -168,6 +171,20 @@ function equalToken(actual: string | undefined, expected: string) {
   const right = Buffer.from(expected);
   return left.length === right.length && timingSafeEqual(left, right);
 }
+/** Headers a tunnel, Tailscale Serve or another proxy adds. A request that
+ * carries one came from somewhere else, whatever address it arrived from. */
+const forwardedHeaders = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip', 'cf-connecting-ip', 'cf-ray', 'cdn-loop', 'tailscale-user-login'];
+/** True for a request made on this computer straight to the bridge: from a
+ * loopback address, to a loopback host name, through no proxy. A Cloudflare
+ * tunnel connects from loopback too, but with the public host name and its
+ * own headers; a tailnet listener sees the phone's address. */
+function onThisComputer(request: IncomingMessage) {
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress ?? '')) return false;
+  if (forwardedHeaders.some(name => request.headers[name] !== undefined)) return false;
+  const host = (request.headers.host ?? '').toLowerCase().replace(/:\d{1,5}$/, '');
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(host);
+}
+const ownerKeyHere = 'The owner key works only on the computer running Keep Safe. Pair this phone with a code from keep-safe pair.';
 function authorization(request: IncomingMessage) {
   const header = request.headers.authorization;
   return header?.startsWith('Bearer ') ? header.slice(7) : undefined;
@@ -896,6 +913,7 @@ export async function createBridge(options: BridgeOptions) {
         if (!devices.requiresProof(device.id)) await devices.requireProof(device.id);
       } else {
         master = equalToken(message.token as string, options.ownerToken);
+        if (master && !client.local) { client.ws.close(4001, 'Owner key works only on this computer'); return; }
         device = !master && !equalToken(message.token as string, options.agentToken) ? devices.authenticate(message.token as string) : undefined;
         // Without a pinned encryption key, a key that should never travel would
         // be enough to watch and type. 4026 leaves an older page paired.
@@ -1366,6 +1384,9 @@ export async function createBridge(options: BridgeOptions) {
     const token = proven ? undefined : authorization(request);
     const master = equalToken(token, options.ownerToken);
     const agent = equalToken(token, options.agentToken);
+    // The owner key can pair phones. It is used on this computer and never
+    // needs to cross a tunnel or a tailnet, so a copy that does is refused.
+    if (master && !onThisComputer(request)) { rate(request); throw new HttpError(403, ownerKeyHere); }
     const bearer = !proven && !master && !agent ? devices.authenticate(token) : undefined;
     // A phone that signs its requests never sends its key. One that arrives
     // anyway was copied from somewhere. 426, not 401: an older page of the app
@@ -1736,12 +1757,12 @@ export async function createBridge(options: BridgeOptions) {
     // Sockets that never authenticate must not keep the owner out. The oldest
     // one waiting gives way: a phone authenticates as soon as it is connected.
     if (waiting.length >= pendingSockets) { clients.delete(waiting[0]); clearTimeout(waiting[0].timer); waiting[0].ws.terminate(); }
-    sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws));
+    sockets.handleUpgrade(request, socket, head, ws => sockets.emit('connection', ws, request));
   };
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
-  sockets.on('connection', ws => {
-    const client: Client = { idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
+  sockets.on('connection', (ws, request: IncomingMessage) => {
+    const client: Client = { local: onThisComputer(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });

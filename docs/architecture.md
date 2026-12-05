@@ -30,7 +30,9 @@ The socket opens the same way: `{"type":"auth","device":"<id>","proof":"<hmac>",
 
 A phone paired with a sealed key signs from the start. An older pairing moves over when the bridge says `requestProofsAvailable` in `ready`, over the encrypted socket, so nobody in between can turn it on or off. From a phone's first signed request, the bridge refuses that phone's key as a bearer token: over HTTP with 426, and on a socket without a pinned encryption key with 4026. Neither is 401 or 4001, so an older page of the app still open on that phone does not take it as the pairing ending. The point is a key that crossed the network before 0.15.1: a tunnel that read one can no longer use it. The owner key and the agent key are still bearer tokens; the owner key is used on the computer, and the agent key on loopback or by the agent's own MCP client.
 
-The owner key remains bootstrap authority. The foreground bridge still prints an owner link for development. The background bridge started by `keep-safe up` prints none, so no key reaches its log.
+The owner key remains bootstrap authority. The foreground bridge still prints an owner link for development, pointing at this computer. The background bridge started by `keep-safe up` prints none, so no key reaches its log.
+
+Since 0.15.1 the bridge accepts the owner key only on this computer: from a loopback address, with a loopback host name (`127.0.0.1`, `localhost` or `[::1]`), and without the headers a proxy adds (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `CF-Connecting-IP`, `CF-Ray`, `CDN-Loop`, `Tailscale-User-Login`). A Cloudflare tunnel connects from loopback, but with the public host name and Cloudflare's headers, which a caller cannot remove; Tailscale Serve sends the tailnet name; a tailnet listener sees the phone's address. Elsewhere the owner key is answered 403 over HTTP and 4001 on a socket. Phones pair with one-time codes, so nothing needs the owner key away from the computer, and a copied owner link is of no use to anyone else. The agent key still works through a tunnel, for an agent running on another machine.
 
 ## Routes to the phone
 
