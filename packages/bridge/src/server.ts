@@ -29,6 +29,7 @@ import {
   type E2eeKeyPairData,
   type E2eeSession,
 } from '../../shared/src/e2ee';
+import { pageSecurityHeaders } from '../../shared/src/page-headers';
 import { parseRequestProof, REQUEST_PROOF_WINDOW_MS, requestProofMessage, socketProofMessage, usesRequestProof } from '../../shared/src/request-proof';
 
 export interface BridgeOptions {
@@ -1313,7 +1314,9 @@ export async function createBridge(options: BridgeOptions) {
       // page names its own socket origin when the Host header is a plain host.
       const host = request.headers.host;
       const ownSocket = host && /^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$/.test(host) ? ` ws://${host}` : '';
-      response.setHeader('Content-Security-Policy', `default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*${ownSocket}; frame-ancestors 'none'; base-uri 'self'; form-action 'self'`);
+      // The same headers as the hosted app, so a phone that loads the app from
+      // this computer is protected the same way.
+      for (const [name, value] of Object.entries(pageSecurityHeaders(ownSocket))) response.setHeader(name, value);
       response.end(content); return;
     }
     // Pairing by one-time code. The code is the only credential here, so both

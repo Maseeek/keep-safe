@@ -4,6 +4,8 @@
 
 The Vercel deployment serves the mobile web application. It contains no browser cookies, passwords, or agent API credentials. The same frontend can be served by the local bridge.
 
+Both serve the app with the same headers, defined once in `packages/shared/src/page-headers.ts`; a test compares `vercel.json` with that list. The content security policy allows scripts only from the app's own origin and adds `require-trusted-types-for 'script'` with a single policy, `keep-safe-sw`, which accepts only `/sw.js`. The app writes no HTML, so any DOM XSS sink (`innerHTML`, `document.write`, a script's `src`, a service worker from a plain string) throws instead of running. `Cross-Origin-Opener-Policy: same-origin` keeps other sites' windows from holding a handle on the app's, `Cross-Origin-Resource-Policy: same-origin` keeps them from embedding its files, and `Permissions-Policy` allows the camera, for the QR scanner, and turns off sensors, payment, USB, serial, HID, Bluetooth, MIDI, screen capture and Topics.
+
 The bridge runs on the developer's computer, listens on loopback, manages login request state, and connects to Chromium. The owner pairs using a private link with the owner token in the URL fragment. The app removes the fragment immediately. HTTP requests from the CLI and agents use bearer authentication, and paired phones sign each request instead (see [Signed requests](#signed-requests)); WebSocket authentication is the first message, not a URL query.
 
 MCP and HTTP clients use a different agent token. An agent can create a login request and poll its status, but cannot approve the request, control the owner's interface, or subscribe for owner notifications.

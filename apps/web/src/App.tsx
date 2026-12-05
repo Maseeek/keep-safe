@@ -41,6 +41,7 @@ import { useNotifications } from "./useNotifications";
 import { PairForm, PromptCard } from "./pairing-ui";
 import { PairingDesk, readDeskLink } from "./PairingDesk";
 import { useInstall, Welcome } from "./Welcome";
+import { serviceWorkerUrl } from "./trusted-types";
 
 type Section = "inbox" | "activity" | "connectors" | "devices" | "settings";
 type Filter = "all" | "pending" | "active";
@@ -594,7 +595,7 @@ export function App() {
   }, [toast]);
   useEffect(() => {
     if ("serviceWorker" in navigator && window.isSecureContext)
-      navigator.serviceWorker.register("/sw.js").catch(() => {
+      navigator.serviceWorker.register(serviceWorkerUrl()).catch(() => {
         /* The dashboard works without push. */
       });
     if (!("serviceWorker" in navigator)) return;
