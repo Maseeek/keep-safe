@@ -11,6 +11,7 @@ import { visibleText } from '../../shared/src/sign-in-pages';
 import { DECLINE_NOTE_LIMIT } from '../../shared/src/protocol';
 import type { FrameHeader, BridgeInfo, EditableKind, FormFieldKind, FormState, FormSubmitValue, HistoryCleanupResult, LoginRequest, PairingState, ServerMessage, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 import { findDesktopTools } from './desktop';
+import { createJpegToH264Encoder, findH264Encoder, type JpegToH264Encoder } from './h264';
 import { BrowserFrameChangedError, BrowserNavigationError, browserAvailable, createWarmBrowserPool, openBrowser, validateCdpUrl, validateTargetUrl, type BrowserFactory, type BrowserFrame, type BrowserSession } from './browser';
 import { chooseBrowser } from './chrome';
 import { atomicJsonWriter, createDeviceStore, DEVICE_LIFETIME_DAYS } from './devices';
@@ -48,6 +49,24 @@ registerNativeAesGcm({
     enc.copy(out, 0);
     fin.copy(out, enc.length);
     tag.copy(out, enc.length + fin.length);
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  },
+  encryptPacket(key, iv, aad, prefix, parts) {
+    let totalPlain = 0;
+    for (const part of parts) totalPlain += part.byteLength;
+    const out = Buffer.allocUnsafe(prefix.byteLength + totalPlain + 16);
+    out.set(prefix, 0);
+    const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
+    cipher.setAAD(aad);
+    let offset = prefix.byteLength;
+    for (const part of parts) {
+      const chunk = cipher.update(part);
+      chunk.copy(out, offset);
+      offset += chunk.length;
+    }
+    const fin = cipher.final();
+    if (fin.length) { fin.copy(out, offset); offset += fin.length; }
+    cipher.getAuthTag().copy(out, offset);
     return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
   },
   decrypt(key, iv, aad, ciphertextWithTag) {
@@ -154,20 +173,22 @@ interface Client {
   proxied?: boolean;
   lastFrame?: { data?: string; bytes?: Buffer; url: string; epoch: string; at: number }; idle: number; tick: number; ws: WebSocket; authenticated: boolean; master?: boolean; deviceId?: string; alive: boolean; watching?: string; timer?: ReturnType<typeof setTimeout>;
   /** Whatever is feeding this client images: a capture timer or a live stream. */
-  frames?: { stop(): void; live: boolean };
+  frames?: { stop(): void; live: boolean; resetVideo?(fallback?: boolean): void };
   /** Asked for binary frames with `watch.stream`. */
   binary?: boolean;
   /** Acknowledges each frame it shows, so the stream is paced by the phone. */
   acks?: boolean;
   /** Accepts WebP frames for settled stills (`watch.webp`). */
   webp?: boolean;
+  /** Accepts H.264 AVCC moving video frames (`watch.h264`). */
+  h264?: boolean;
   /** The last frame number sent and the last one the phone acknowledged.
    * Both only grow while the socket is open, so a late acknowledgement from
    * an earlier view can never release frames early by more than it covers. */
   seq: number; acked: number; ackWaiters: Set<() => void>;
   /** Smoothed frame round-trip latency (ms), per-seq send metadata, and link quality tier. */
-  seqSentAt: Map<number, { at: number; moving: boolean }>; ackRttMs: number;
-  streamTier: 'high' | 'compact'; desiredTier: 'high' | 'compact'; slowAcks: number; fastAcks: number;
+  seqSentAt: Map<number, { at: number; moving: boolean; bytes: number; behindStill?: boolean }>; bytesInFlight: number; ackRttMs: number;
+  streamTier: 'high' | 'compact'; desiredTier: 'high' | 'compact'; slowAcks: number; fastAcks: number; tierChangedAt: number;
   /** Optional WebRTC DataChannel peer for low-latency frame delivery (falls back to WebSocket). */
   rtc?: RtcPeer;
   /** Application-layer AES-256-GCM session when paired with an E2EE device key. */
@@ -200,12 +221,13 @@ const frameIntervalMs = 100;
  * is not changing sends nothing. */
 const streamIntervalMs = 33;
 const streamBytesPerMs = 2500;
-/** A phone that acknowledges frames is paced by what it has shown instead
- * of by image size: up to sixty frames a second on fast links, with at most two
- * on their way at once. A tunnel reads everything the bridge writes, so without
- * acknowledgements a slow phone link would fill the tunnel with stale frames. */
-const ackedIntervalMs = 16;
-const framesInFlight = 2;
+/** A phone that acknowledges frames is paced by what it has shown and by
+ * unacknowledged bytes in flight, keeping tunnel buffers bounded while
+ * sustaining 60fps across higher-RTT mobile links. */
+const ackedIntervalMs = 8;
+const maxJpegFramesInFlight = 2;
+const maxVideoFramesInFlight = 8;
+const maxBytesInFlight = 256_000;
 /** A phone that stops acknowledging still gets about a frame a second. */
 const ackWaitMs = 1000;
 /** How long a stream must be still before the sharp image replaces the last moving one. */
@@ -382,8 +404,9 @@ export async function createBridge(options: BridgeOptions) {
   let lastPhoneViewport: ViewportRequest | undefined;
   /** Where the owner signs in to that Chrome: on a private display with no remote debugging, or in the window itself. */
   const desktopSignIn = managedBrowser === 'chrome' ? await findDesktopTools() : undefined;
+  const h264Ffmpeg = await findH264Encoder();
   const computerName = options.computerName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60);
-  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, webpAvailable: true, tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, requestProofsAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
+  const info: BridgeInfo = { name: 'Keep Safe', version: release, browserAvailable: available, pushEnabled: !!options.vapid, pushManagementAvailable: true, historyRetentionHours, pageControlsAvailable: true, navigationAvailable: true, pairingCodesAvailable: true, liveViewAvailable: true, streamAvailable: true, frameAcks: true, webpAvailable: true, ...(h264Ffmpeg ? { h264Available: true } : {}), tabsAvailable: true, selectionAvailable: true, formFillAvailable: true, checkedFillAvailable: true, declineNotesAvailable: true, requestProofsAvailable: true, siteProfilesAvailable: profiles.enabled, webrtcAvailable: Boolean(options.rtcPeerFactory), e2eePublicKey: e2eeKeys.publicKey, deviceLifetimeDays: DEVICE_LIFETIME_DAYS, ...(computerName ? { computerName } : {}), ...(options.vapid ? { vapidPublicKey: options.vapid.publicKey } : {}) };
   const origins = new Set(['http://localhost:5173', 'http://127.0.0.1:5173']);
   for (const value of [options.appUrl, options.publicUrl, ...(options.extraOrigins ?? [])]) if (value) origins.add(new URL(value).origin);
   // One-time codes let a phone pair without ever seeing the owner token. They
@@ -492,11 +515,14 @@ export async function createBridge(options: BridgeOptions) {
     client.rtc?.close();
     client.rtc = undefined;
     client.seqSentAt.clear();
+    client.bytesInFlight = 0;
     client.ackRttMs = 0;
+    client.h264 = false;
     client.streamTier = 'high';
     client.desiredTier = 'high';
     client.slowAcks = 0;
     client.fastAcks = 0;
+    client.tierChangedAt = 0;
     client.lastFrame = undefined;
     client.lastFormState = undefined;
     client.lastFormUrl = undefined;
@@ -523,27 +549,57 @@ export async function createBridge(options: BridgeOptions) {
     if (left.bytes && right.bytes) return left.bytes.equals(right.bytes);
     return left.data !== undefined && left.data === right.data;
   }
-  /** One image for the phone, in the form it asked for. */
-  function sendFrame(client: Client, header: FrameHeader, image: Pick<BrowserFrame, 'data' | 'bytes' | 'mime'>, moving = false) {
-    const withMime: FrameHeader = image.mime === 'image/webp' ? { ...header, mime: 'image/webp' } : header;
+  /** One image or video access unit for the phone, in the form it asked for. */
+  function sendFrame(client: Client, header: FrameHeader, image: Pick<BrowserFrame, 'data' | 'bytes' | 'mime' | 'key' | 'avcC' | 'codedWidth' | 'codedHeight'>, moving = false) {
+    const withMime: FrameHeader = {
+      ...header,
+      ...(image.mime === 'image/webp' || image.mime === 'video/h264' ? { mime: image.mime } : {}),
+      ...(image.mime === 'video/h264' && image.key ? { key: true } : {}),
+      ...(image.mime === 'video/h264' && image.avcC ? { avcC: image.avcC } : {}),
+      ...(image.mime === 'video/h264' && image.codedWidth && image.codedHeight ? { codedWidth: image.codedWidth, codedHeight: image.codedHeight } : {}),
+    };
     if (!client.binary) { send(client, { ...withMime, data: image.data }); return; }
     if (!validClient(client) || client.ws.readyState !== WebSocket.OPEN) return;
     const seq = client.acks ? ++client.seq : undefined;
-    if (seq !== undefined) {
-      client.seqSentAt.set(seq, { at: Date.now(), moving });
-      if (client.seqSentAt.size > 16) {
-        const oldest = client.seqSentAt.keys().next().value;
-        if (oldest !== undefined) client.seqSentAt.delete(oldest);
-      }
-    }
     const meta = Buffer.from(JSON.stringify(seq !== undefined ? { ...withMime, seq } : withMime));
     const body = image.bytes ?? Buffer.from(image.data, 'base64');
-    const packet = Buffer.allocUnsafe(4 + meta.length + body.length);
-    packet.writeUInt32BE(meta.length, 0);
-    meta.copy(packet, 4);
-    body.copy(packet, 4 + meta.length);
+    const frameBytes = 4 + meta.length + body.length;
+    if (seq !== undefined) {
+      let behindStill = false;
+      if (moving) {
+        for (const item of client.seqSentAt.values()) {
+          if (!item.moving) { behindStill = true; break; }
+        }
+      }
+      client.seqSentAt.set(seq, { at: Date.now(), moving, bytes: frameBytes, ...(behindStill ? { behindStill: true } : {}) });
+      client.bytesInFlight += frameBytes;
+      if (client.seqSentAt.size > 32) {
+        const oldest = client.seqSentAt.entries().next().value as [number, { at: number; moving: boolean; bytes: number; behindStill?: boolean }] | undefined;
+        if (oldest !== undefined) {
+          client.seqSentAt.delete(oldest[0]);
+          client.bytesInFlight = Math.max(0, client.bytesInFlight - oldest[1].bytes);
+        }
+      }
+    }
     if (client.e2ee) {
       const channel = client.e2ee;
+      if (channel.encryptBinaryPartsSync) {
+        try {
+          const lenBuf = Buffer.allocUnsafe(4);
+          lenBuf.writeUInt32BE(meta.length, 0);
+          const encrypted = channel.encryptBinaryPartsSync([lenBuf, meta, body]);
+          const wire = Buffer.from(encrypted.buffer, encrypted.byteOffset, encrypted.byteLength);
+          if (client.rtc?.ready && client.rtc.sendBinary(wire)) return;
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.send(wire, { binary: true });
+        } catch {
+          if (client.ws.readyState === WebSocket.OPEN) client.ws.close(4003, 'Encrypted channel error');
+        }
+        return;
+      }
+      const packet = Buffer.allocUnsafe(frameBytes);
+      packet.writeUInt32BE(meta.length, 0);
+      meta.copy(packet, 4);
+      body.copy(packet, 4 + meta.length);
       if (channel.encryptBinarySync) {
         try {
           const encrypted = channel.encryptBinarySync(packet);
@@ -566,11 +622,21 @@ export async function createBridge(options: BridgeOptions) {
       });
       return;
     }
+    const packet = Buffer.allocUnsafe(frameBytes);
+    packet.writeUInt32BE(meta.length, 0);
+    meta.copy(packet, 4);
+    body.copy(packet, 4 + meta.length);
     if (client.rtc?.ready && client.rtc.sendBinary(packet)) return;
     client.ws.send(packet, { binary: true });
   }
-  /** True while the phone has fewer frames on their way than it may. */
-  function roomFor(client: Client) { return !client.acks || client.seq - client.acked < framesInFlight; }
+  /** True while the phone has room in both frame count and unacked byte budget. */
+  function roomFor(client: Client) {
+    if (!client.acks) return true;
+    const inFlight = client.seq - client.acked;
+    if (inFlight <= 0) return true;
+    if (client.h264) return inFlight < maxVideoFramesInFlight && client.bytesInFlight < maxBytesInFlight;
+    return inFlight < maxJpegFramesInFlight && client.bytesInFlight < maxBytesInFlight;
+  }
   /** Waits until the phone has room for another frame, or the wait limit passes. */
   async function waitForRoom(client: Client, stopped: () => boolean) {
     const deadline = Date.now() + ackWaitMs;
@@ -586,18 +652,44 @@ export async function createBridge(options: BridgeOptions) {
     if (!Number.isSafeInteger(seq) || (seq as number) <= client.acked || (seq as number) > client.seq) return;
     const confirmed = seq as number;
     const sent = client.seqSentAt.get(confirmed);
+    for (const [key, item] of client.seqSentAt) {
+      if (key <= confirmed) {
+        client.seqSentAt.delete(key);
+        client.bytesInFlight = Math.max(0, client.bytesInFlight - item.bytes);
+      }
+    }
     if (sent !== undefined) {
       const sample = Math.max(0, Date.now() - sent.at);
       client.ackRttMs = client.ackRttMs > 0 ? Math.round(client.ackRttMs * 0.7 + sample * 0.3) : sample;
-      for (const key of client.seqSentAt.keys()) if (key <= confirmed) client.seqSentAt.delete(key);
       // Track link speed from every ack, and record the target moving tier without
       // retargeting while idle (applied cleanly once moving frames flow).
-      if (client.desiredTier === 'high') {
+      // H.264 delta frames are ~10-50x smaller than raw JPEGs, so use a higher
+      // congestion threshold and cooldown to avoid restarting the encoder on normal 4G RTT.
+      if (client.h264) {
+        if (client.desiredTier === 'high') {
+          if (sent.moving && !sent.behindStill && sample > 220 && client.ackRttMs > 200) {
+            client.fastAcks = 0;
+            if (++client.slowAcks >= 4) {
+              client.desiredTier = 'compact';
+              client.slowAcks = 0;
+              client.tierChangedAt = Date.now();
+            }
+          } else if (sent.moving && !sent.behindStill) client.slowAcks = 0;
+        } else if (sent.moving && Date.now() - client.tierChangedAt >= 5000 && sample < 75 && client.ackRttMs < 85) {
+          client.slowAcks = 0;
+          if (++client.fastAcks >= 12) {
+            client.desiredTier = 'high';
+            client.fastAcks = 0;
+            client.tierChangedAt = Date.now();
+          }
+        } else if (sent.moving) client.fastAcks = 0;
+      } else if (client.desiredTier === 'high') {
         if (sample > 110 || client.ackRttMs > 110) {
           client.fastAcks = 0;
           if (++client.slowAcks >= 2) {
             client.desiredTier = 'compact';
             client.slowAcks = 0;
+            client.tierChangedAt = Date.now();
           }
         } else client.slowAcks = 0;
       } else if (sent.moving && sample < 65 && client.ackRttMs < 75) {
@@ -605,6 +697,7 @@ export async function createBridge(options: BridgeOptions) {
         if (++client.fastAcks >= 4) {
           client.desiredTier = 'high';
           client.fastAcks = 0;
+          client.tierChangedAt = Date.now();
         }
       } else if (sent.moving) client.fastAcks = 0;
     }
@@ -762,7 +855,11 @@ export async function createBridge(options: BridgeOptions) {
     const feed = feedFrames(entry, client);
     const stopTabs = followTabs(entry, client);
     const stopForm = entry.browser?.onFormState?.(state => pushFormState(entry, client, state)) ?? (() => {});
-    return { get live() { return feed.live; }, stop() { stopForm(); stopTabs(); feed.stop(); } };
+    return {
+      get live() { return feed.live; },
+      stop() { stopForm(); stopTabs(); feed.stop(); },
+      resetVideo(fallback?: boolean) { feed.resetVideo?.(fallback); },
+    };
   }
   function feedFrames(entry: Entry, client: Client): NonNullable<Client['frames']> {
     client.idle = 0; client.tick = 0;
@@ -773,17 +870,47 @@ export async function createBridge(options: BridgeOptions) {
     };
     const browser = entry.browser;
     if (!client.binary || !browser?.stream) return { stop: capture(), live: false };
-    client.streamTier = 'high'; client.desiredTier = 'high'; client.slowAcks = 0; client.fastAcks = 0;
+    client.streamTier = 'high'; client.desiredTier = 'high'; client.slowAcks = 0; client.fastAcks = 0; client.tierChangedAt = 0;
     browser.setStreamQuality?.('high');
+    // Lazily spawn ffmpeg/libx264 only once actual page motion begins (moving >= 2)
+    // so static login pages open with zero encoder startup overhead or CPU churn.
+    let h264Encoder: JpegToH264Encoder | undefined;
+    let sawNativeVideo = false;
     // The browser pushes a frame whenever the page repaints. Nothing is sent
     // while the page is still.
     let stopped = false; let end: (() => void) | undefined; let settle: ReturnType<typeof setTimeout> | undefined;
-    const feed = { stop() { stopped = true; clearTimeout(settle); end?.(); }, live: true };
+    const feed: NonNullable<Client['frames']> = {
+      stop() {
+        stopped = true;
+        clearTimeout(settle);
+        h264Encoder?.close();
+        h264Encoder = undefined;
+        end?.();
+      },
+      live: true,
+      resetVideo(fallback?: boolean) {
+        if (stopped) return;
+        if (fallback) {
+          client.h264 = false;
+          h264Encoder?.close();
+          h264Encoder = undefined;
+          if (sawNativeVideo && active(entry, client) && entry.browser === browser) {
+            client.frames?.stop();
+            client.frames = startFrames(entry, client);
+          } else {
+            void frame(entry, client);
+          }
+          return;
+        }
+        h264Encoder?.requestKeyframe();
+        browser.requestKeyframe?.();
+      },
+    };
     const isStopped = () => stopped;
     const current = () => !stopped && !!client.frames && !entry.navigating && entry.browser === browser && active(entry, client);
     /** Moving frames sent so far. A sharp still is sent only if none followed it. */
     let moving = 0;
-    /** Moving frames since the page last settled, whether a sharp still is due, and the last one sent. */
+    /** Moving frames since the page last settled, whether a sharp still is due, and the last raw frame seen. */
     let run = 0; let needsStill = false; let previous: BrowserFrame | undefined;
     const show = (image: BrowserFrame, isMoving: boolean) => {
       const epoch = entry.frameEpoch ??= randomUUID();
@@ -813,20 +940,25 @@ export async function createBridge(options: BridgeOptions) {
         const image = await browser.still?.({ webp: client.webp === true });
         if (image && current() && seen === moving && roomFor(client)) {
           show(image, false);
-          // Restore high-density idle screencast once settled so lone idle repaints
-          // (e.g. a blinking caret) stay crisp without re-triggering WebP stills.
-          if (client.streamTier === 'compact' && browser.setStreamQuality) {
+          // Restore high-density idle screencast once settled for raw JPEG streams
+          // so lone idle repaints stay crisp without restarting a warm H.264 encoder.
+          if (!client.h264 && client.streamTier === 'compact') {
             client.streamTier = 'high';
-            browser.setStreamQuality('high');
+            browser.setStreamQuality?.('high');
           }
         }
       } catch { /* The next change streams again; a page that moved needs no still. */ }
     };
     const deliver = async (image: BrowserFrame) => {
       if (!current()) return;
+      const nativeVideo = image.mime === 'video/h264';
+      if (nativeVideo) {
+        sawNativeVideo = true;
+        if (h264Encoder) { h264Encoder.close(); h264Encoder = undefined; }
+      }
       // Taking the sharp still repaints the page, which the browser streams
       // again unchanged. The same image twice in a row is not motion.
-      if (previous && sameImage(previous, image) && previous.url === image.url && previous.width === image.width && previous.height === image.height) return;
+      if (!nativeVideo && previous && sameImage(previous, image) && previous.url === image.url && previous.width === image.width && previous.height === image.height) return;
       // Cancel any armed settle timer before awaiting pacing/ack room so a still
       // never fires mid-stream while this newer moving frame is waiting to send.
       clearTimeout(settle);
@@ -835,57 +967,115 @@ export async function createBridge(options: BridgeOptions) {
       previous = image;
       // Pace relative to when the previous frame left rather than sleeping
       // blindly after sending, so browser capture overlaps network transfer and phone decode.
-      // When acks are on, `framesInFlight` + link-adaptive quality pace slow links natively.
+      // When acks are on, the byte-budgeted in-flight window + link-adaptive quality pace slow links natively.
       const payloadBytes = image.bytes ? image.bytes.length : Math.floor(image.data.length * 0.75);
-      const interactive = Date.now() - client.lastInputAt < 250 && client.ackRttMs <= 30;
+      const interactive = Date.now() - client.lastInputAt < 250 && client.ackRttMs <= 40;
       const pace = client.acks
-        ? (interactive ? 0 : ackedIntervalMs)
+        ? (client.h264 || interactive ? 0 : ackedIntervalMs)
         : Math.max(streamIntervalMs, Math.min(250, payloadBytes / streamBytesPerMs));
       const remaining = pace - (Date.now() - client.streamedAt);
       if (remaining > 0) await sleep(remaining);
-      if (!current()) return;
+      if (!current()) { if (nativeVideo) browser.requestKeyframe?.(); return; }
       if (client.acks && !roomFor(client)) {
         await waitForRoom(client, isStopped);
-        if (!current()) return;
+        if (!current()) { if (nativeVideo) browser.requestKeyframe?.(); return; }
       }
       moving++; run++;
-      if (browser.setStreamQuality) {
-        if (client.desiredTier === 'compact' && client.streamTier !== 'compact' && run >= 2) {
-          client.streamTier = 'compact';
-          browser.setStreamQuality('compact');
-        } else if (client.desiredTier === 'high' && client.streamTier !== 'high') {
-          client.streamTier = 'high';
-          browser.setStreamQuality('high');
-        }
+      if (client.desiredTier === 'compact' && client.streamTier !== 'compact' && run >= 2) {
+        client.streamTier = 'compact';
+        h264Encoder?.setQuality('compact');
+        browser.setStreamQuality?.('compact');
+      } else if (client.desiredTier === 'high' && client.streamTier !== 'high') {
+        client.streamTier = 'high';
+        h264Encoder?.setQuality('high');
+        browser.setStreamQuality?.('high');
       }
       if (moving === 1 || changedView || run >= 2 || recentInput) needsStill = true;
-      client.streamedAt = Date.now();
-      show(image, true);
+      if (!nativeVideo && client.h264 && h264Ffmpeg && moving >= 2) {
+        h264Encoder ??= createJpegToH264Encoder({ ffmpeg: h264Ffmpeg, quality: client.streamTier });
+        h264Encoder.setQuality(client.streamTier);
+        const rawBytes = image.bytes ?? Buffer.from(image.data, 'base64');
+        const encoded = await h264Encoder.encode(rawBytes);
+        if (!current()) {
+          // Reference frame was updated inside libx264 but not sent: force a clean keyframe next time.
+          if (encoded?.length) h264Encoder?.requestKeyframe();
+          return;
+        }
+        client.streamedAt = Date.now();
+        if (encoded?.length) {
+          for (const unit of encoded) {
+            show({
+              ...image,
+              bytes: unit.data,
+              mime: 'video/h264',
+              ...(unit.key ? { key: true } : {}),
+              ...(unit.avcC ? { avcC: unit.avcC } : {}),
+              codedWidth: unit.codedWidth,
+              codedHeight: unit.codedHeight,
+            }, true);
+          }
+        } else {
+          show({ ...image, bytes: rawBytes }, true);
+        }
+      } else {
+        client.streamedAt = Date.now();
+        show(image, true);
+      }
       clearTimeout(settle);
-      if (browser.still && needsStill) settle = setTimeout(() => { void sharpen(); }, settleMs);
+      if (browser.still && needsStill) {
+        settle = setTimeout(() => { void sharpen(); }, run >= 2 || recentInput ? settleMs : 180);
+      }
       // Only hold back the browser once the in-flight window or socket buffer is full.
       if (client.acks && !roomFor(client)) await waitForRoom(client, isStopped);
       while (!stopped && client.ws.readyState === WebSocket.OPEN && client.ws.bufferedAmount > 128_000 && Date.now() - client.streamedAt < 2000) await sleep(15);
     };
-    // One frame is sent at a time. A frame that arrives meanwhile waits, and a
-    // newer one replaces it, releasing the browser to paint the next.
-    let busy = false; let queued: { image: BrowserFrame; done: () => void } | undefined;
-    const listener = (image: BrowserFrame) => new Promise<void>(resolve => {
-      if (busy) { queued?.done(); queued = { image, done: resolve }; return; }
+    // Raw JPEG frames coalesce in a 1-slot pre-encoder buffer so stale frames
+    // are dropped BEFORE H.264 encoding, and fast links release Chromium's
+    // screencast ACK immediately to overlap next-frame capture with encode/send.
+    // Already-encoded native H.264 frames (desktop x11grab) are always delivered in order.
+    let busy = false;
+    let queued: { image: BrowserFrame; done: () => void } | undefined;
+    const videoQueue: Array<{ image: BrowserFrame; done: () => void }> = [];
+    const canPipeline = (image: BrowserFrame) =>
+      image.mime !== 'video/h264' && !stopped && roomFor(client) && client.ws.bufferedAmount <= 128_000;
+    const pump = (first: { image: BrowserFrame; done: () => void }) => {
       busy = true;
       void (async () => {
-        let next: typeof queued = { image, done: resolve };
+        let next: { image: BrowserFrame; done: () => void } | undefined = first;
         while (next) {
+          let ackedEarly = false;
+          if (canPipeline(next.image)) {
+            ackedEarly = true;
+            next.done();
+          }
           try { await deliver(next.image); } catch { /* A frame the phone could not take is skipped. */ }
-          next.done();
-          next = stopped ? undefined : queued; queued = undefined;
+          if (!ackedEarly) next.done();
+          if (stopped) { next = undefined; break; }
+          if (videoQueue.length) {
+            next = videoQueue.shift();
+          } else {
+            next = queued;
+            queued = undefined;
+          }
         }
         queued?.done(); queued = undefined;
+        while (videoQueue.length) videoQueue.shift()!.done();
         busy = false;
       })();
+    };
+    const listener = (image: BrowserFrame) => new Promise<void>(resolve => {
+      if (image.mime === 'video/h264') {
+        if (busy) { videoQueue.push({ image, done: resolve }); return; }
+        pump({ image, done: resolve });
+        return;
+      }
+      if (busy) { queued?.done(); queued = { image, done: resolve }; return; }
+      pump({ image, done: resolve });
     });
-    browser.stream(listener).then(stop => { end = () => { void stop().catch(() => {}); }; if (stopped) end(); }, () => {
+    browser.stream(listener, client.h264 ? { video: 'h264' } : undefined).then(stop => { end = () => { void stop().catch(() => {}); }; if (stopped) end(); }, () => {
       // A browser that cannot stream is still shown with timed captures.
+      h264Encoder?.close();
+      h264Encoder = undefined;
       if (!stopped) { feed.live = false; end = capture(); }
     });
     return feed;
@@ -907,7 +1097,7 @@ export async function createBridge(options: BridgeOptions) {
     entry.opening = undefined;
     entry.browser = opened;
   }
-  async function watch(client: Client, id: unknown, requestedViewport?: unknown, stream?: unknown, acks?: unknown, webp?: unknown) {
+  async function watch(client: Client, id: unknown, requestedViewport?: unknown, stream?: unknown, acks?: unknown, webp?: unknown, h264?: unknown) {
     if (typeof id !== 'string') throw new Error('Choose a valid request.');
     const viewport = viewportOf(requestedViewport);
     const entry = checkEntry(id);
@@ -918,8 +1108,10 @@ export async function createBridge(options: BridgeOptions) {
     client.binary = stream === true;
     client.acks = stream === true && acks === true;
     client.webp = stream === true && webp === true;
+    client.h264 = stream === true && h264 === true && Boolean(h264Ffmpeg);
     // Frames of an earlier view no longer hold this one back.
     client.acked = client.seq;
+    client.bytesInFlight = 0;
     entry.controller = client;
     const watching = () => entry.controller === client && active(entry, client) && ['approved', 'active'].includes(entry.request.status);
     try {
@@ -947,13 +1139,12 @@ export async function createBridge(options: BridgeOptions) {
       entry.request.status = 'active';
       entry.request.updatedAt = new Date(now()).toISOString();
       broadcast();
-      const tasks: Promise<void>[] = [frame(entry, client)];
-      if (entry.browser.inspectForm) {
-        client.lastFormUrl = entry.browser.pageUrl;
-        tasks.unshift(reportFormState(entry, client, true));
-      }
-      await Promise.all(tasks);
+      const formTask = entry.browser.inspectForm
+        ? (() => { client.lastFormUrl = entry.browser.pageUrl; return reportFormState(entry, client, true); })()
+        : Promise.resolve();
+      await frame(entry, client);
       if (active(entry, client)) client.frames = startFrames(entry, client);
+      await formTask;
     } catch (error) {
       unwatch(client); entry.opening = undefined; if (!entry.browser) entry.profileDir = undefined;
       // Five open sessions is not a missing browser: the owner is told which it is.
@@ -1084,7 +1275,7 @@ export async function createBridge(options: BridgeOptions) {
       return;
     }
     if (!validClient(client)) return;
-    if (message.type === 'watch') { await watch(client, message.requestId, message.viewport, message.stream, message.acks, message.webp); return; }
+    if (message.type === 'watch') { await watch(client, message.requestId, message.viewport, message.stream, message.acks, message.webp, message.h264); return; }
     if (message.type === 'unwatch') { unwatch(client); return; }
     if (message.type === 'rtc-offer' || message.type === 'rtc-ice' || message.type === 'rtc-close') {
       const requestId = typeof message.requestId === 'string' ? message.requestId : '';
@@ -1172,6 +1363,7 @@ export async function createBridge(options: BridgeOptions) {
         } finally { entry.navigating = false; }
         if (active(entry, client) && entry.frameEpoch === epoch) {
           send(client, { type: 'navigated', requestId: entry.request.id, navigationId: message.navigationId as string, frameEpoch: epoch, ok, ...(!ok ? { message: notice } : {}) });
+          client.frames?.resetVideo?.(false);
           const tasks: Promise<void>[] = [frame(entry, client)];
           if (ok && browser.inspectForm) {
             client.lastFormUrl = browser.pageUrl;
@@ -1937,7 +2129,9 @@ export async function createBridge(options: BridgeOptions) {
   server.on('upgrade', upgrade);
   for (const extra of extraServers) extra.server.on('upgrade', upgrade);
   sockets.on('connection', (ws, request: IncomingMessage) => {
-    const client: Client = { local: onThisComputer(request), proxied: throughProxy(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), recvPending: 0, count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0 };
+    // Disable Nagle so small H.264 delta frames and frame-acks flush immediately.
+    (ws as unknown as { _socket?: { setNoDelay?: (enable: boolean) => void } })._socket?.setNoDelay?.(true);
+    const client: Client = { local: onThisComputer(request), proxied: throughProxy(request), idle: 0, tick: 0, ws, authenticated: false, alive: true, pendingFrame: false, operations: Promise.resolve(), sendQueue: Promise.resolve(), recvQueue: Promise.resolve(), recvPending: 0, count: 0, window: Date.now(), streamedAt: 0, lastInputAt: 0, moves: 0, keptMoves: new Set(), lastWasMove: false, seq: 0, acked: 0, ackWaiters: new Set(), seqSentAt: new Map(), bytesInFlight: 0, ackRttMs: 0, streamTier: 'high', desiredTier: 'high', slowAcks: 0, fastAcks: 0, tierChangedAt: 0 };
     clients.add(client);
     client.timer = setTimeout(() => ws.close(authTimeoutCode, 'Authentication timeout'), options.authTimeoutMs ?? 5000);
     ws.on('pong', () => { client.alive = true; });
@@ -1945,6 +2139,7 @@ export async function createBridge(options: BridgeOptions) {
       // Taken at once, never queued behind a slow browser action: the stream
       // waits on it. It changes nothing but the pace of frames to this phone.
       if (message?.type === 'frame-ack') { if (client.authenticated && validClient(client)) acknowledge(client, message.seq); return; }
+      if (message?.type === 'video-reset') { if (client.authenticated && validClient(client)) client.frames?.resetVideo?.(message.fallback === true); return; }
       // Like a plain decline, one with a note never waits behind a slow page.
       if (message?.type === 'decline' && client.authenticated) {
         void declineWithNote(client, message).catch(() => send(client, { type: 'error', message: 'The requested action was not accepted. Check that the session is still active.' }));

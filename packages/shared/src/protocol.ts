@@ -51,6 +51,8 @@ export interface BridgeInfo {
   frameAcks?: boolean;
   /** Settled still frames can be sent as WebP when the phone asks with `watch.webp`. */
   webpAvailable?: boolean;
+  /** Moving frames can be sent as hardware-decodable H.264 video when the phone asks with `watch.h264`. */
+  h264Available?: boolean;
   /** The owner can see and switch between the windows a sign-in opened. */
   tabsAvailable?: boolean;
   /** The owner can copy text they selected on the page to their own device. */
@@ -225,16 +227,25 @@ export interface FrameHeader {
   addressInView?: boolean;
   /** Present when the phone asked for acknowledgements. Count up per stream. */
   seq?: number;
-  /** Image format when not JPEG. Omitted for JPEG so older phones and frames stay minimal. */
-  mime?: 'image/jpeg' | 'image/webp';
+  /** Payload format when not JPEG. Omitted for JPEG so older phones and frames stay minimal. */
+  mime?: 'image/jpeg' | 'image/webp' | 'video/h264';
+  /** For `video/h264`: true on IDR keyframes, omitted on delta P-frames. */
+  key?: boolean;
+  /** For `video/h264` keyframes/config changes: base64 AVCDecoderConfigurationRecord (`avcC`). */
+  avcC?: string;
+  /** For `video/h264`: unpadded display pixel dimensions when different from CSS `width`/`height`. */
+  codedWidth?: number;
+  codedHeight?: number;
 }
 
 export type ClientMessage =
   | { type: 'auth'; token: string; e2ee?: { version: 1; publicKey: string; ephemeralPublicKey: string; nonce: string } }
   | { type: 'enc'; v: 1; seq: number; ct: string }
-  | { type: 'watch'; requestId: string; viewport?: ViewportRequest; stream?: boolean; acks?: boolean; webp?: boolean }
+  | { type: 'watch'; requestId: string; viewport?: ViewportRequest; stream?: boolean; acks?: boolean; webp?: boolean; h264?: boolean }
   /** Every frame up to and including `seq` is on screen or was skipped for a newer one. */
   | { type: 'frame-ack'; seq: number }
+  /** Asks the bridge for a fresh H.264 keyframe (or to fall back to JPEG when `fallback` is true) after a client decoder reset. */
+  | { type: 'video-reset'; fallback?: boolean }
   | TouchMessage
   | MouseMessage
   | { type: 'tab'; tabId: string }

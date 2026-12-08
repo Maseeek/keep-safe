@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createScreen, readBinaryFrame, supportsWebp, type Screen } from "./screen";
+import { createScreen, probeH264Support, readBinaryMedia, supportsH264, supportsWebp, type Screen, type VideoChunk } from "./screen";
 import { onPhoneClock } from "./clock";
 import {
   deriveE2eeSession,
@@ -571,6 +571,7 @@ function startEarlyConnect() {
 }
 
 startEarlyConnect();
+if (typeof window !== "undefined") void probeH264Support();
 
 export function demoRequests(): LoginRequest[] {
   const now = Date.now();
@@ -730,8 +731,10 @@ export function useWorkspace(onError: (message: string) => void) {
     initial.connection ? "connecting" : "demo",
   );
   const [frame, setFrameState] = useState<BrowserFrame | null>(null);
+  const h264Errors = useRef({ count: 0, at: 0, disabled: false });
+  const onVideoErrorRef = useRef<() => void>(() => {});
   const screen = useRef<Screen | null>(null);
-  screen.current ??= createScreen();
+  screen.current ??= createScreen({ onVideoError: () => onVideoErrorRef.current() });
   /** Shows a new image, or removes the view and its image together. */
   const [tabs, setTabs] = useState<BrowserTab[]>([]);
   /** A copy the owner asked for and the bridge has not answered yet. */
@@ -772,9 +775,10 @@ export function useWorkspace(onError: (message: string) => void) {
     setFormBusy(false);
     pending.resolve(result);
   }, []);
-  const setFrame = useCallback((next: BrowserFrame | null, image?: string | Blob, onShown?: () => void) => {
-    if (!next || image === undefined) { onShown?.(); screen.current!.clear(); setFrameState(null); setTabs([]); endCopy(null); endFill({ ok: false, message: "Browser view closed before filling finished." }); endForm({ ok: false, message: "Browser view closed before sign-in finished." }); setFormState(null); return; }
-    screen.current!.show(image, onShown);
+  const setFrame = useCallback((next: BrowserFrame | null, media?: string | Blob | VideoChunk, onShown?: () => void) => {
+    if (!next || media === undefined) { onShown?.(); screen.current!.clear(); setFrameState(null); setTabs([]); endCopy(null); endFill({ ok: false, message: "Browser view closed before filling finished." }); endForm({ ok: false, message: "Browser view closed before sign-in finished." }); setFormState(null); return; }
+    if (typeof media !== "string" && !(media instanceof Blob)) screen.current!.showVideo(media, onShown);
+    else screen.current!.show(media, onShown);
     // Most frames change only the picture, which React does not need to see.
     setFrameState(previous => previous && previous.requestId === next.requestId && previous.width === next.width && previous.height === next.height &&
       previous.url === next.url && previous.frameEpoch === next.frameEpoch && previous.navigationAvailable === next.navigationAvailable && previous.gestures === next.gestures && previous.addressInView === next.addressInView ? previous : next);
@@ -831,6 +835,18 @@ export function useWorkspace(onError: (message: string) => void) {
     ws.send(JSON.stringify(payload));
     return true;
   }, []);
+  onVideoErrorRef.current = () => {
+    const ws = socket.current;
+    const nowMs = Date.now();
+    if (nowMs - h264Errors.current.at > 5000) h264Errors.current.count = 0;
+    h264Errors.current.at = nowMs;
+    h264Errors.current.count += 1;
+    const fallback = h264Errors.current.count >= 3;
+    if (fallback) h264Errors.current.disabled = true;
+    if (ws && ws.readyState === WebSocket.OPEN && transportWatchId.current) {
+      sendWire(ws, { type: "video-reset", ...(fallback ? { fallback: true } : {}) });
+    }
+  };
   const [transportEpoch, setTransportEpoch] = useState(0);
   const transportSource = useRef<Connection | null>(null);
   const watchId = useRef<string | null>(null);
@@ -1083,7 +1099,7 @@ export function useWorkspace(onError: (message: string) => void) {
         ws.send(JSON.stringify({ type: "auth", token: connection.token }));
       };
       ws.onopen = sendAuth;
-      const handleDecoded = (message: ServerMessage, image: string | Blob | undefined, ack: (() => void) | undefined) => {
+      const handleDecoded = (message: ServerMessage, media: string | Blob | VideoChunk | undefined, ack: (() => void) | undefined) => {
         if (!currentSocket()) return;
         if (message.type === "ready") {
           attempts = 0;
@@ -1115,7 +1131,7 @@ export function useWorkspace(onError: (message: string) => void) {
           setRequests(requests);
           if (watchId.current && !paused.current && visible() && activeRequest(watchId.current, requests)) {
             transportWatchId.current = watchId.current;
-            sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}), ...(message.info.streamAvailable && message.info.webpAvailable && supportsWebp() ? { webp: true } : {}) });
+            sendWire(ws, { type: "watch", requestId: watchId.current, ...(viewport.current && message.info.liveViewAvailable ? { viewport: viewport.current } : {}), ...(message.info.streamAvailable ? { stream: true } : {}), ...(message.info.streamAvailable && message.info.frameAcks ? { acks: true } : {}), ...(message.info.streamAvailable && message.info.webpAvailable && supportsWebp() ? { webp: true } : {}), ...(message.info.streamAvailable && message.info.h264Available && !h264Errors.current.disabled && supportsH264() ? { h264: true } : {}) });
           }
         } else if (message.type === "requests") {
           noteBridgeTime(connection, message.now);
@@ -1168,7 +1184,7 @@ export function useWorkspace(onError: (message: string) => void) {
           expectedFrameEpoch.current = message.frameEpoch;
         }
         else if (
-          message.type === "frame" && image !== undefined &&
+          message.type === "frame" && media !== undefined &&
           receivingBrowser() &&
           message.requestId === watchId.current
         ) {
@@ -1187,7 +1203,7 @@ export function useWorkspace(onError: (message: string) => void) {
             setNavigationUncertain(false);
           }
           setNavigationAvailable(message.navigationAvailable === true);
-          setFrame({ requestId: message.requestId, width: message.width, height: message.height, url: message.url, frameEpoch: message.frameEpoch, navigationAvailable: message.navigationAvailable, gestures: message.gestures === true, addressInView: message.addressInView === true }, image, ack);
+          setFrame({ requestId: message.requestId, width: message.width, height: message.height, url: message.url, frameEpoch: message.frameEpoch, navigationAvailable: message.navigationAvailable, gestures: message.gestures === true, addressInView: message.addressInView === true }, media, ack);
         }
         // A frame the view will not show is still done with.
         else if (message.type === "frame") ack?.();
@@ -1208,8 +1224,23 @@ export function useWorkspace(onError: (message: string) => void) {
           errorCallback.current(message.message);
         }
       };
+      let pendingAckSeq = -1;
+      let ackScheduled = false;
+      const scheduleAck = (seq: number) => {
+        if (seq > pendingAckSeq) pendingAckSeq = seq;
+        if (ackScheduled) return;
+        ackScheduled = true;
+        queueMicrotask(() => {
+          ackScheduled = false;
+          const confirmed = pendingAckSeq;
+          pendingAckSeq = -1;
+          if (confirmed >= 0 && currentSocket() && ws.readyState === WebSocket.OPEN) {
+            sendWire(ws, { type: "frame-ack", seq: confirmed });
+          }
+        });
+      };
       const parseBinary = (buffer: ArrayBuffer) => {
-        const binary = readBinaryFrame(buffer);
+        const binary = readBinaryMedia(buffer);
         if (!binary) return;
         const message: ServerMessage = { ...binary.header, data: "" };
         const seq = binary.header.seq;
@@ -1219,8 +1250,19 @@ export function useWorkspace(onError: (message: string) => void) {
           ack = () => {
             if (sent) return;
             sent = true;
-            if (currentSocket() && ws.readyState === WebSocket.OPEN) sendWire(ws, { type: "frame-ack", seq });
+            scheduleAck(seq);
           };
+        }
+        if (binary.kind === "video") {
+          const chunk: VideoChunk = {
+            data: binary.data,
+            key: binary.header.key === true,
+            ...(binary.header.avcC ? { avcC: binary.header.avcC } : {}),
+            ...(binary.header.codedWidth ? { codedWidth: binary.header.codedWidth } : {}),
+            ...(binary.header.codedHeight ? { codedHeight: binary.header.codedHeight } : {}),
+          };
+          handleDecoded(message, chunk, ack);
+          return;
         }
         handleDecoded(message, binary.image, ack);
       };
@@ -1743,7 +1785,7 @@ export function useWorkspace(onError: (message: string) => void) {
       if (canWatch) transportWatchId.current = requestId;
       sendWire(
         socket.current,
-        canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.webpAvailable && supportsWebp() ? { webp: true } : {}) } : { type: "unwatch" },
+        canWatch ? { type: "watch", requestId, ...(viewport.current && currentInfo.current?.liveViewAvailable ? { viewport: viewport.current } : {}), ...(currentInfo.current?.streamAvailable ? { stream: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.frameAcks ? { acks: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.webpAvailable && supportsWebp() ? { webp: true } : {}), ...(currentInfo.current?.streamAvailable && currentInfo.current.h264Available && !h264Errors.current.disabled && supportsH264() ? { h264: true } : {}) } : { type: "unwatch" },
       );
     }
   }, [clearControls, visible, activeRequest, abandonNavigation, pauseBrowser, sendWire]);

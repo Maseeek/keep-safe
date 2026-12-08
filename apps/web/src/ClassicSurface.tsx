@@ -47,7 +47,8 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
   const tapped = useRef(onTap);
   tapped.current = onTap;
   const image = useRef<HTMLImageElement>(null);
-  useScreenImage(image, screen);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useScreenImage(image, screen, canvas);
   const scope = useMemo<Scope>(() => ({
     requestId: frame.requestId, source: frame.url, width: frame.width,
     height: frame.height, enabled, identity: controlIdentity,
@@ -209,7 +210,8 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
     }
   };
 
-  return <img ref={image} width={frame.width} height={frame.height}
+  return <>
+    <img ref={image} width={frame.width} height={frame.height}
     alt={alt} draggable={false} style={display ? { width: display.width, height: display.height } : undefined}
     // Keeps the phone keyboard open while tapping around the page: without
     // this the tap would move focus off the typing field and close it.
@@ -291,5 +293,7 @@ export function ClassicSurface({ frame, screen, enabled, controlIdentity, alt, s
       }
       const location = point(scope, event.clientX, event.clientY);
       if (location && sender.current({ type: "click", x: location.x, y: location.y })) tapped.current?.({ clientX: event.clientX, clientY: event.clientY });
-    }} />;
+    }} />
+    <canvas ref={canvas} className="remote-video" aria-hidden="true" hidden />
+  </>;
 }

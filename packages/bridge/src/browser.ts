@@ -16,16 +16,27 @@ export { validateTargetUrl } from './network';
 
 export interface BrowserFrame {
   data: string;
-  /** Raw encoded image bytes when already binary, avoiding a base64 round-trip on live streams. */
+  /** Raw encoded image or video bytes when already binary, avoiding a base64 round-trip on live streams. */
   bytes?: Buffer;
-  /** Image MIME type when not JPEG. */
-  mime?: 'image/jpeg' | 'image/webp';
+  /** Payload MIME type when not JPEG. */
+  mime?: 'image/jpeg' | 'image/webp' | 'video/h264';
+  /** For `video/h264`: true on IDR keyframes. */
+  key?: boolean;
+  /** For `video/h264` keyframes: base64 AVCDecoderConfigurationRecord (`avcC`). */
+  avcC?: string;
+  /** For `video/h264`: unpadded display pixel dimensions of the encoded video frame. */
+  codedWidth?: number;
+  codedHeight?: number;
   width: number; height: number; url: string; navigationAvailable?: boolean;
   /** This browser takes `touch` and `mouse` input, so the phone forwards raw gestures. */
   gestures?: boolean;
   /** The image includes the browser's own address bar, which shows the real
    * address. `url` is then only the address the session started on. */
   addressInView?: boolean;
+}
+export interface StreamOptions {
+  /** Prefer native H.264 video frames when the browser session can encode them directly. */
+  video?: 'h264';
 }
 export interface BrowserSession {
   readonly cdpUrl?: string;
@@ -40,7 +51,9 @@ export interface BrowserSession {
   /** Pushes a frame whenever the page repaints. The browser sends the next one
    * only after the listener settles, so a slow phone link drops frames instead
    * of queuing them. Resolves to a function that stops the stream. */
-  stream?(listener: (frame: BrowserFrame) => Promise<void> | void): Promise<() => Promise<void>>;
+  stream?(listener: (frame: BrowserFrame) => Promise<void> | void, options?: StreamOptions): Promise<() => Promise<void>>;
+  /** Requests an immediate IDR keyframe on a native video stream (e.g. after client decoder reset). */
+  requestKeyframe?(): void;
   /** Adjusts moving-frame bandwidth tier (`high` native density vs `compact` motion)
    * without changing the browser's viewport or settled `still()` resolution. */
   setStreamQuality?(mode: 'high' | 'compact'): void;
@@ -591,14 +604,24 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
             const first = opened.pages()[0] ?? await opened.newPage();
             const probe = await opened.newCDPSession(first);
             const { targetInfo } = await probe.send('Target.getTargetInfo');
-            await probe.detach();
             let listed: unknown;
             for (let attempt = 0; attempt < 50 && listed === undefined; attempt++) {
               try { listed = await (await fetch(`http://127.0.0.1:${port}/json/list`, { redirect: 'error', signal: AbortSignal.timeout(3000) })).json().catch(() => null); }
               catch { await new Promise<void>(resolve => { setTimeout(resolve, 10); }); }
             }
-            if (!Array.isArray(listed) || !listed.some(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId)) { await opened.close(); return undefined; }
-            return { started: undefined as Browser | undefined, opened, first, port, persistent: true };
+            const matched = Array.isArray(listed) ? listed.find(item => (item as { id?: unknown } | null)?.id === targetInfo.targetId) as { id?: string; webSocketDebuggerUrl?: string } | undefined : undefined;
+            if (!matched) { await probe.detach().catch(() => {}); await opened.close(); return undefined; }
+            let direct: CDPSession | undefined;
+            const enableWork: Promise<unknown>[] = [probe.send('Page.enable')];
+            if (typeof matched.webSocketDebuggerUrl === 'string') {
+              enableWork.push(
+                connectDirectCdp(matched.webSocketDebuggerUrl)
+                  .then(async d => { await d.send('Page.enable'); direct = d; })
+                  .catch(() => {}),
+              );
+            }
+            await Promise.all(enableWork);
+            return { started: undefined as Browser | undefined, opened, first, port, persistent: true, session: probe, fastSession: direct };
           } catch (error) { await opened.close().catch(() => {}); throw error; }
         }
         const started = await chromium.launch({
@@ -674,7 +697,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
   let pageControls: ReturnType<typeof createPageControls> | undefined;
   const invalidateControls = () => { void pageControls?.clear(); };
   /** The live stream follows whichever page the owner is looking at. */
-  let streaming: { retarget(dropInitial?: boolean): void; setSuspended(value: boolean): void } | undefined;
+  let streaming: { retarget(dropInitial?: boolean): void; setSuspended(value: boolean): void; retargetOnResize?: boolean } | undefined;
   let streamQuality: 'high' | 'compact' = 'high';
   const tabIds = new Map<Page, string>([[page, randomUUID()]]);
   const tabListeners = new Set<() => void>();
@@ -1007,7 +1030,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
       // quality after settling so it does not overwrite the crisp still frame.
       streaming?.retarget(steppingUp);
     },
-    async stream(listener) {
+    async stream(listener, streamOptions) {
       if (streaming || closed) throw new Error('This browser cannot be streamed right now.');
       let stopped = false;
       let current: { page: Page; session: CDPSession; received: (event: ScreencastFrame) => void } | undefined;
@@ -1018,34 +1041,65 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
         if (!previous.page.isClosed() && !closed) await previous.session.send('Page.stopScreencast').catch(() => {});
       };
       let suspended = false;
+      const preferH264 = streamOptions?.video === 'h264';
       const attach = async (dropInitial = false) => {
         await detach();
         if (stopped || closed) return;
         selectActivePage();
         const target = page;
         if (target.isClosed()) return;
-        const session = (await ensurePopupMonitor(target)).session!;
-        let skipFirst = dropInitial;
-        const received = (event: ScreencastFrame) => { void (async () => {
+        const monitor = await ensurePopupMonitor(target);
+        const startOn = async (session: CDPSession) => {
+          let skipFirst = dropInitial;
+          const received = (event: ScreencastFrame) => { void (async () => {
+            try {
+              if (stopped || closed || current?.session !== session || target !== page || target.isClosed()) return;
+              pageScale.set(target, event.metadata.pageScaleFactor > 0 ? event.metadata.pageScaleFactor : 1);
+              if (skipFirst) { skipFirst = false; return; }
+              if (suspended) return;
+              await listener({ data: event.data, width: Math.round(event.metadata.deviceWidth), height: Math.round(event.metadata.deviceHeight), url: target.url(), navigationAvailable: owned, gestures: true });
+            } catch { /* A frame the phone could not take is simply skipped. */ }
+            // Chromium holds the next frame until this one is acknowledged.
+            finally { await session.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {}); }
+          })(); };
+          current = { page: target, session, received };
+          session.on('Page.screencastFrame', received);
+          // Moving-frame capture adapts to link speed. For H.264 video, cap moving density
+          // at 2x Retina (still crisp during motion while cutting 3x capture+encode pixels by
+          // 2.25x); `still()` always restores full native resolution (WebP q=86 / JPEG q=88) once quiet.
+          const even = (n: number) => Math.max(320, n & ~1);
+          const screencast = preferH264
+            ? (streamQuality === 'compact'
+              ? {
+                  format: 'jpeg' as const,
+                  quality: 42,
+                  maxWidth: even(Math.min(640, Math.round(size.width * Math.min(currentScale, 1.5)))),
+                  maxHeight: even(Math.min(1200, Math.round(size.height * Math.min(currentScale, 1.5)))),
+                  everyNthFrame: 1,
+                }
+              : {
+                  format: 'jpeg' as const,
+                  quality: 64,
+                  maxWidth: even(Math.min(1280, Math.round(size.width * Math.min(currentScale, 2)))),
+                  maxHeight: even(Math.min(1688, Math.round(size.height * Math.min(currentScale, 2)))),
+                  everyNthFrame: 1,
+                })
+            : (streamQuality === 'compact'
+              ? { format: 'jpeg' as const, quality: 38, maxWidth: 780, maxHeight: 1440, everyNthFrame: 1 }
+              : { format: 'jpeg' as const, quality: 56, maxWidth: 3840, maxHeight: 4200, everyNthFrame: 1 });
+          await session.send('Page.startScreencast', screencast);
+        };
+        if (monitor.fastSession) {
           try {
-            if (stopped || closed || current?.session !== session || target !== page || target.isClosed()) return;
-            pageScale.set(target, event.metadata.pageScaleFactor > 0 ? event.metadata.pageScaleFactor : 1);
-            if (skipFirst) { skipFirst = false; return; }
-            if (suspended) return;
-            await listener({ data: event.data, width: Math.round(event.metadata.deviceWidth), height: Math.round(event.metadata.deviceHeight), url: target.url(), navigationAvailable: owned, gestures: true });
-          } catch { /* A frame the phone could not take is simply skipped. */ }
-          // Chromium holds the next frame until this one is acknowledged.
-          finally { await session.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {}); }
-        })(); };
-        current = { page: target, session, received };
-        session.on('Page.screencastFrame', received);
-        // Moving-frame JPEG adapts between full native density on fast links and
-        // compact motion frames on bandwidth-constrained mobile links; `still()`
-        // always restores full native resolution (WebP q=86 or JPEG q=88) once quiet.
-        const screencast = streamQuality === 'compact'
-          ? { format: 'jpeg' as const, quality: 38, maxWidth: 780, maxHeight: 1440, everyNthFrame: 1 }
-          : { format: 'jpeg' as const, quality: 56, maxWidth: 3840, maxHeight: 4200, everyNthFrame: 1 };
-        await session.send('Page.startScreencast', screencast);
+            await startOn(monitor.fastSession);
+            return;
+          } catch {
+            monitor.fastSession = undefined;
+            await detach();
+            if (stopped || closed || target.isClosed()) return;
+          }
+        }
+        await startOn(monitor.session!);
       };
       // Registered first: a window that opens while the stream starts is followed too.
       let work: Promise<void> = Promise.resolve();
@@ -1056,6 +1110,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
         setSuspended(value: boolean) {
           suspended = value;
         },
+        retargetOnResize: preferH264,
       };
       const first = attach();
       work = first.catch(() => {});
@@ -1170,6 +1225,8 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
     ...(owned ? {
       async resize(next: ViewportRequest) {
         if (closed) return;
+        const resized = size.width !== next.width || size.height !== next.height ||
+          (next.scale !== undefined && next.scale > 1 && next.scale !== currentScale);
         size.width = next.width; size.height = next.height;
         if (next.scale !== undefined && next.scale > 1 && next.scale !== currentScale) {
           currentScale = next.scale;
@@ -1188,6 +1245,7 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
             if (session) await fit(session);
           }
         }
+        if (resized && streaming?.retargetOnResize) streaming.retarget(false);
       },
     } : {}),
     async inspectControls(options) {
@@ -1227,7 +1285,15 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
       selectActivePage();
       if (closed || page.isClosed()) throw new Error('This browser page is closed.');
       await ensureActivePageMonitor();
-      return loginForm.fill(value, secret, expectedOrigin);
+      // Drop intermediate keystroke frames while automated saved-login fill runs
+      // so filling stays fast and avoids streaming partial-value frames.
+      const streamHandle = streaming;
+      streamHandle?.setSuspended(true);
+      try {
+        return await loginForm.fill(value, secret, expectedOrigin);
+      } finally {
+        streamHandle?.setSuspended(false);
+      }
     },
     ...(owned ? { navigate } : {}),
     releasePointers() { if (!closed && (held.touch || held.mouse)) return releasePointers(); },

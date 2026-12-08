@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createScreen, readBinaryFrame } from '../apps/web/src/screen';
+import { createScreen, readBinaryFrame, readBinaryMedia, type VideoPaint } from '../apps/web/src/screen';
 
 /** A stand-in for the phone's image decoder: each decode finishes only when
  * the test says so, so ordering is exact. */
@@ -135,5 +135,129 @@ describe('the phone screen', () => {
     const webpFrame = readBinaryFrame(webpBytes.buffer.slice(webpBytes.byteOffset, webpBytes.byteOffset + webpBytes.byteLength));
     expect(webpFrame?.header.mime).toBe('image/webp');
     expect(webpFrame?.image.type).toBe('image/webp');
+
+    const h264Header = Buffer.from(JSON.stringify({
+      type: 'frame', requestId: 'r', url: 'https://example.com/', width: 390, height: 844,
+      seq: 9, mime: 'video/h264', key: true, avcC: 'AQ==', codedWidth: 1170, codedHeight: 2532,
+    }));
+    const h264Len = Buffer.alloc(4); h264Len.writeUInt32BE(h264Header.length);
+    const h264Bytes = Buffer.concat([h264Len, h264Header, Buffer.from([0, 0, 0, 2, 0x65, 0x88])]);
+    const media = readBinaryMedia(h264Bytes.buffer.slice(h264Bytes.byteOffset, h264Bytes.byteOffset + h264Bytes.byteLength));
+    expect(media?.kind).toBe('video');
+    if (media?.kind === 'video') {
+      expect(media.header.key).toBe(true);
+      expect(media.header.avcC).toBe('AQ==');
+      expect(media.header.codedWidth).toBe(1170);
+      expect(media.header.codedHeight).toBe(2532);
+      expect(Array.from(media.data)).toEqual([0, 0, 0, 2, 0x65, 0x88]);
+    }
+  });
+
+  it('decodes H.264 chunks via WebCodecs, guards stale stills, closes VideoFrames, and recovers on decoder error', async () => {
+    const validAvcC = Buffer.from([0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42]).toString('base64');
+    const instances: Array<{
+      configured: Array<{ codec: string; description?: BufferSource }>;
+      decoded: Array<{ type: string; timestamp: number; data: Uint8Array }>;
+      closed: boolean;
+      emit(ts: number, w?: number, h?: number): { closed: boolean };
+      fail(): void;
+    }> = [];
+
+    class FakeEncodedVideoChunk {
+      type: string; timestamp: number; data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type; this.timestamp = init.timestamp; this.data = new Uint8Array(init.data);
+      }
+    }
+    class FakeVideoDecoder {
+      state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
+      decodeQueueSize = 0;
+      private readonly onOut: (frame: VideoFrame) => void;
+      private readonly onErr: (err: Error) => void;
+      private readonly record: (typeof instances)[number];
+      constructor(init: { output: (frame: VideoFrame) => void; error: (err: Error) => void }) {
+        this.onOut = init.output;
+        this.onErr = init.error;
+        this.record = {
+          configured: [],
+          decoded: [],
+          closed: false,
+          emit: (ts: number, w = 1170, h = 2532) => {
+            const state = { closed: false };
+            this.onOut({ timestamp: ts, displayWidth: w, displayHeight: h, close() { state.closed = true; } } as unknown as VideoFrame);
+            return state;
+          },
+          fail: () => this.onErr(new Error('decode failure')),
+        };
+        instances.push(this.record);
+      }
+      configure(cfg: { codec: string; description?: BufferSource }) {
+        this.state = 'configured';
+        this.record.configured.push(cfg);
+      }
+      decode(chunk: FakeEncodedVideoChunk) {
+        this.record.decoded.push(chunk);
+      }
+      reset() { this.state = 'unconfigured'; }
+      close() { this.state = 'closed'; this.record.closed = true; }
+    }
+    vi.stubGlobal('EncodedVideoChunk', FakeEncodedVideoChunk);
+    vi.stubGlobal('VideoDecoder', FakeVideoDecoder);
+
+    const onVideoError = vi.fn();
+    const screen = createScreen({ onVideoError });
+    const shownImages: Array<string | null> = [];
+    const paints: Array<{ w: number; h: number } | null> = [];
+    screen.subscribe(src => shownImages.push(src));
+    screen.subscribeVideo((paint: VideoPaint | null) => {
+      paints.push(paint ? { w: paint.cropWidth, h: paint.cropHeight } : null);
+    });
+
+    // Delta before first keyframe is safely skipped while still calling onShown so acks never hang.
+    const skippedDelta = vi.fn();
+    screen.showVideo({ data: new Uint8Array([1, 2, 3]), key: false }, skippedDelta);
+    expect(skippedDelta).toHaveBeenCalledTimes(1);
+    expect(instances).toHaveLength(0);
+
+    // Start decoding a still image, then a newer H.264 keyframe arrives before the still finishes.
+    const staleStillAck = vi.fn();
+    screen.show(jpeg(), staleStillAck);
+    const keyAck = vi.fn();
+    screen.showVideo({ data: new Uint8Array([0, 0, 0, 1, 0x65]), key: true, avcC: validAvcC, codedWidth: 1169, codedHeight: 2531 }, keyAck);
+    expect(instances).toHaveLength(1);
+    expect(instances[0].configured[0].codec).toBe('avc1.42c01f');
+    const frame1 = instances[0].emit(instances[0].decoded[0].timestamp, 1170, 2532);
+    expect(frame1.closed).toBe(true);
+    expect(keyAck).toHaveBeenCalledTimes(1);
+    expect(paints).toEqual([{ w: 1169, h: 2531 }]);
+
+    // When the stale still finishes decoding, it must NOT overwrite or hide the live video.
+    await finish(0);
+    expect(staleStillAck).toHaveBeenCalledTimes(1);
+    expect(shownImages).toEqual([]);
+    expect(paints).toEqual([{ w: 1169, h: 2531 }]);
+
+    // A fresh settled still arriving AFTER the video hides the video overlay cleanly once decoded.
+    const settledStillAck = vi.fn();
+    screen.show(jpeg(), settledStillAck);
+    await finish(1);
+    expect(settledStillAck).toHaveBeenCalledTimes(1);
+    expect(shownImages).toEqual(['blob:frame-2']);
+    expect(paints).toEqual([{ w: 1169, h: 2531 }, null]);
+
+    // A subsequent delta frame reuses the configured decoder without needing avcC again.
+    const deltaAck = vi.fn();
+    screen.showVideo({ data: new Uint8Array([0, 0, 0, 1, 0x41]), key: false, codedWidth: 1169, codedHeight: 2531 }, deltaAck);
+    const frame2 = instances[0].emit(instances[0].decoded[1].timestamp, 1170, 2532);
+    expect(frame2.closed).toBe(true);
+    expect(deltaAck).toHaveBeenCalledTimes(1);
+
+    // Decoder error closes the decoder, drains pending acks, and fires onVideoError.
+    const pendingAck = vi.fn();
+    screen.showVideo({ data: new Uint8Array([0, 0, 0, 1, 0x41]), key: false }, pendingAck);
+    instances[0].fail();
+    expect(instances[0].closed).toBe(true);
+    expect(pendingAck).toHaveBeenCalledTimes(1);
+    expect(onVideoError).toHaveBeenCalledTimes(1);
   });
 });

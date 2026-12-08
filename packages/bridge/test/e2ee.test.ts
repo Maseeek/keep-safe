@@ -129,7 +129,7 @@ describe('WebSocket end-to-end encryption (#18)', () => {
     // Genuine seq=2 still works after rejecting tampered seq=2!
     expect(await server.decryptJson(wire2)).toEqual({ type: 'key', key: 'Enter' });
 
-    // 6) Binary frame round-trip + tamper + replay rejection
+    // 6) Binary frame round-trip + tamper + replay rejection (including multi-part sync encryption)
     const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('binary-frame-pixels')]);
     const encBin = await server.encryptBinary(fakeJpeg);
     expect(isEncryptedBinaryFrame(encBin)).toBe(true);
@@ -137,6 +137,17 @@ describe('WebSocket end-to-end encryption (#18)', () => {
     expect(Buffer.from(encBin).includes(Buffer.from([0xff, 0xd8, 0xff, 0xe0]))).toBe(false);
     expect(Buffer.from(await client.decryptBinary(encBin))).toEqual(fakeJpeg);
     await expect(client.decryptBinary(encBin)).rejects.toThrow(/replayed/i);
+
+    if (server.encryptBinaryPartsSync) {
+      const lenBuf = Buffer.alloc(4);
+      const hdr = Buffer.from(JSON.stringify({ type: 'frame', mime: 'video/h264', key: true }));
+      lenBuf.writeUInt32BE(hdr.length, 0);
+      const nal = Buffer.from([0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]);
+      const encParts = server.encryptBinaryPartsSync([lenBuf, hdr, nal]);
+      expect(isEncryptedBinaryFrame(encParts)).toBe(true);
+      expect(Buffer.from(encParts).includes(Buffer.from('video/h264'))).toBe(false);
+      expect(Buffer.from(await client.decryptBinary(encParts))).toEqual(Buffer.concat([lenBuf, hdr, nal]));
+    }
   });
 
   it('keeps typed credentials and binary JPEG frames completely encrypted on the wire and rejects downgrades, replays, and key mismatches', async () => {

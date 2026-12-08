@@ -20,17 +20,49 @@ export interface SurfaceProps {
   onTap?: (point: { clientX: number; clientY: number }) => void;
 }
 
-/** Puts each new image straight into the element. The screen hands over
- * only images it has already decoded, so the swap is immediate and the
- * previous image stays visible until then: no flash. */
-export function useScreenImage(image: RefObject<HTMLImageElement | null>, screen: Screen) {
+/** Puts each new image straight into the element and blits hardware-decoded
+ * H.264 VideoFrames directly onto the overlay canvas. Both live outside React
+ * state so 60fps streaming never triggers React re-renders. */
+export function useScreenImage(
+  image: RefObject<HTMLImageElement | null>,
+  screen: Screen,
+  canvas?: RefObject<HTMLCanvasElement | null>,
+) {
   useLayoutEffect(() => {
     // Decoded already: painting it in the same frame is free and never blank.
     if (image.current) image.current.decoding = "sync";
-    const show = (source: string | null) => { if (image.current && source) image.current.src = source; };
+    const show = (source: string | null) => {
+      if (image.current && source) image.current.src = source;
+      if (!source && canvas?.current) canvas.current.hidden = true;
+    };
     show(screen.current());
-    return screen.subscribe(show);
-  }, [image, screen]);
+    const offImage = screen.subscribe(show);
+    let ctx: CanvasRenderingContext2D | null = null;
+    let ctxCanvas: HTMLCanvasElement | null = null;
+    const offVideo = canvas && typeof screen.subscribeVideo === "function"
+      ? screen.subscribeVideo(paint => {
+          const el = canvas.current;
+          if (!el) return;
+          if (!paint) { el.hidden = true; return; }
+          if (el.width !== paint.cropWidth || el.height !== paint.cropHeight) {
+            el.width = paint.cropWidth;
+            el.height = paint.cropHeight;
+          }
+          if (ctxCanvas !== el) {
+            ctxCanvas = el;
+            ctx = el.getContext("2d", { alpha: false });
+          }
+          if (!ctx) return;
+          ctx.drawImage(
+            paint.frame,
+            0, 0, paint.cropWidth, paint.cropHeight,
+            0, 0, el.width, el.height,
+          );
+          if (el.hidden) el.hidden = false;
+        })
+      : () => {};
+    return () => { offVideo(); offImage(); };
+  }, [image, canvas, screen]);
 }
 
 /** The live page. A browser that takes raw gestures behaves like the phone's

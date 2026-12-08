@@ -271,6 +271,8 @@ function buildAad(direction: 'c2s' | 's2c', kind: 'json' | 'bin', seq: number): 
 export interface NativeAesGcmEngine {
   encrypt(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, plaintext: Uint8Array): Uint8Array;
   decrypt(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, ciphertextWithTag: Uint8Array): Uint8Array;
+  /** Optional single-allocation binary frame encryption: writes `prefix`, ciphertext of `parts`, and 16-byte tag into one buffer. */
+  encryptPacket?(key: Uint8Array, iv: Uint8Array, aad: Uint8Array, prefix: Uint8Array, parts: readonly Uint8Array[]): Uint8Array;
 }
 
 let nativeAesGcm: NativeAesGcmEngine | null = null;
@@ -286,6 +288,7 @@ export interface E2eeSession {
   encryptJsonSync?(payload: unknown): string;
   decryptJsonSync?(envelope: unknown): unknown;
   encryptBinarySync?(payload: Uint8Array): Uint8Array;
+  encryptBinaryPartsSync?(parts: readonly Uint8Array[]): Uint8Array;
   decryptBinarySync?(packet: Uint8Array): Uint8Array;
   readonly sendSeq: number;
   readonly recvSeq: number;
@@ -366,19 +369,32 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       recvSeq = seq;
       return JSON.parse(decoder.decode(plain));
     };
-    const encryptBinarySync = (payload: Uint8Array): Uint8Array => {
+    const buildBinaryPrefix = (seq: number): Uint8Array => {
+      const prefix = new Uint8Array(12);
+      prefix.set(E2EE_BINARY_MAGIC, 0);
+      const view = new DataView(prefix.buffer, prefix.byteOffset, prefix.byteLength);
+      view.setUint32(4, Math.floor(seq / 0x100000000), false);
+      view.setUint32(8, seq >>> 0, false);
+      return prefix;
+    };
+    const encryptBinaryPartsSync = (parts: readonly Uint8Array[]): Uint8Array => {
       const seq = ++sendSeq;
       const iv = buildIv(sendDir, seq);
       const aad = buildAad(sendDir, 'bin', seq);
-      const cipher = engine.encrypt(sendKey, iv, aad, payload);
+      const prefix = buildBinaryPrefix(seq);
+      if (engine.encryptPacket) return engine.encryptPacket(sendKey, iv, aad, prefix, parts);
+      let total = 0;
+      for (const part of parts) total += part.byteLength;
+      const joined = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) { joined.set(part, offset); offset += part.byteLength; }
+      const cipher = engine.encrypt(sendKey, iv, aad, joined);
       const packet = new Uint8Array(12 + cipher.length);
-      packet.set(E2EE_BINARY_MAGIC, 0);
-      const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
-      view.setUint32(4, Math.floor(seq / 0x100000000), false);
-      view.setUint32(8, seq >>> 0, false);
+      packet.set(prefix, 0);
       packet.set(cipher, 12);
       return packet;
     };
+    const encryptBinarySync = (payload: Uint8Array): Uint8Array => encryptBinaryPartsSync([payload]);
     const decryptBinarySync = (packet: Uint8Array): Uint8Array => {
       if (packet.length < 28) throw new Error('Encrypted binary frame too short.');
       for (let i = 0; i < 4; i++) {
@@ -400,6 +416,7 @@ export async function deriveE2eeSession(input: DeriveSessionInput): Promise<E2ee
       encryptJsonSync,
       decryptJsonSync,
       encryptBinarySync,
+      encryptBinaryPartsSync,
       decryptBinarySync,
       async encryptJson(payload: unknown): Promise<string> { return encryptJsonSync(payload); },
       async decryptJson(raw: unknown): Promise<unknown> { return decryptJsonSync(raw); },
