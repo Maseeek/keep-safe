@@ -531,6 +531,19 @@ describe('which boxes the sign-in form fills', () => {
     expect(sent).toEqual([expected]);
   }, 60_000);
 
+  it.each([
+    ['a box per digit that takes digit keys only', digits().replaceAll('inputmode=numeric', 'inputmode=numeric onkeydown="if (event.keyCode < 48 || event.keyCode > 57) event.preventDefault()"'), code, [whole]],
+    ['a username box that checks which key was pressed', loginForm.replace('<input name=user>', '<input name=user onkeydown="if (!event.code || !event.keyCode) event.preventDefault()">'), login, ['/login user=synthetic-user&pass=synthetic-pass']],
+  ])('types through the fast debugging session into %s', async (_name, html, values, expected) => {
+    // The managed browser types over its own debugging session. Its key presses
+    // carry the key's code, as a keyboard's do, or such boxes drop them.
+    const { origin, sent, page } = await site(html);
+    const session = await page.context().newCDPSession(page);
+    const form = createLoginFormController(() => page, `${origin}/`, () => session);
+    expect((await form.submit(values, origin)).ok).toBe(true);
+    expect(sent).toEqual(expected);
+  }, 60_000);
+
   it('shows the code card again when a page refuses the code it sent by itself', async () => {
     const again = '<!doctype html><form method=post action=/code><label>Verification code<input name=code autocomplete=one-time-code maxlength=6></label><button>Verify</button></form>';
     const { origin, sent, form } = await site(`<form method=post action=/code><label>Verification code<input name=code autocomplete=one-time-code maxlength=6 oninput="if (value.length === 6) form.submit()"></label><button>Verify</button></form>`, { answer: again });

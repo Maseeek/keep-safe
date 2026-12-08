@@ -1,9 +1,11 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { readExistingConfig, type BridgeConfig } from '../../bridge/src/config';
+import { connectionPort } from '../../bridge/src/connection-options';
 import { stopTunnel } from '../../bridge/src/tunnel';
 import { bridgeHealthy, localJson } from './local';
 import { bridgeCli, packageRoot, tsxLoader } from './paths';
@@ -44,7 +46,13 @@ export async function keepSettings(directory: string, chosen: Settings): Promise
     await rename(temporary, settingsFile(directory));
   } finally { await unlink(temporary).catch(() => {}); }
 }
-const environmentPort = () => process.env.KEEP_SAFE_PORT ? Number(process.env.KEEP_SAFE_PORT) : undefined;
+/** Checked like --port, so a wrong value is named before anything is stopped or
+ * written, and never reaches the bridge or a login service as NaN. */
+function environmentPort() {
+  const value = process.env.KEEP_SAFE_PORT?.trim();
+  if (!value) return undefined;
+  try { return connectionPort(value); } catch { throw new CliError('KEEP_SAFE_PORT must be a port between 1 and 65535.'); }
+}
 const environmentRoute = () => routeChoices.includes(process.env.KEEP_SAFE_ROUTE) ? process.env.KEEP_SAFE_ROUTE as RouteChoice : undefined;
 /** The port and route to start with: asked for now, then as it was, then as last chosen. */
 export async function startWith(directory: string, asked: Settings, previous?: DaemonState): Promise<Required<Settings>> {
@@ -169,6 +177,25 @@ async function startedElsewhere(directory: string, port: number): Promise<Daemon
   return undefined;
 }
 
+/** A bridge someone runs in a terminal (`npm run bridge`) with this folder's
+ * keys. It holds the folder's lock and answers the folder's agent key on the
+ * port. Pairing uses it as it is: nothing here stops or replaces it. */
+export async function foregroundBridge(options: UpOptions): Promise<DaemonState | undefined> {
+  const { directory } = options;
+  if (await running(directory)) return undefined;
+  try {
+    const lock = JSON.parse(await readFile(join(directory, 'bridge.lock'), 'utf8')) as { pid?: unknown; hostname?: unknown; purpose?: unknown };
+    if (typeof lock.pid !== 'number' || lock.hostname !== hostname() || lock.purpose !== 'bridge' || !alive(lock.pid)) return undefined;
+    const command = await commandOf(lock.pid);
+    if (!command || !bridgeCommand(command) || /\s--daemon(?:\s|$)/.test(command)) return undefined;
+    const { port } = await startWith(directory, options);
+    const status = await bridgeStatus(directory, port);
+    if (!status) return undefined;
+    const publicUrl = status.publicUrl ?? '';
+    return { version: 1, pid: lock.pid, port, startedAt: new Date().toISOString(), build: status.version, route: { kind: 'local', publicUrl, appUrl: publicUrl, listen: [], allowOrigins: [], tailnetHttp: false, stable: false, notes: [] } };
+  } catch { return undefined; }
+}
+
 /** Recorded as soon as the bridge answers, so other commands find it while its
  * tunnel is still opening. Its address is read from the bridge, never from here. */
 async function record(directory: string, state: DaemonState) {
@@ -178,6 +205,20 @@ async function record(directory: string, state: DaemonState) {
     await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
     await rename(temporary, stateFile(directory));
   } finally { await unlink(temporary).catch(() => {}); }
+}
+
+/** The command that gives the background bridge a systemd scope of its own, or
+ * none. Started from an agent, it would otherwise share the agent session's
+ * scope and be killed, with its tunnel and browser, when that session ends: the
+ * phone would then need a fresh scan. The scope runs the bridge itself, so its
+ * process number stays the one `up` waits for. KEEP_SAFE_SCOPE=off opts out. */
+async function ownScope(): Promise<string[]> {
+  if (process.platform !== 'linux' || process.env.KEEP_SAFE_SCOPE === 'off') return [];
+  const options = ['--user', '--scope', '--quiet', '--collect'];
+  const works = await new Promise<boolean>(resolve => {
+    execFile('systemd-run', [...options, '--', 'true'], { timeout: 5000 }, error => resolve(!error));
+  });
+  return works ? ['systemd-run', ...options, `--unit=keep-safe-bridge-${randomUUID().slice(0, 8)}`, '--description=Keep Safe bridge', '--'] : [];
 }
 
 export interface UpOptions { directory: string; port?: number; route?: RouteChoice; restart?: boolean; allowLocalUrls?: boolean; log?: (line: string) => void }
@@ -216,12 +257,13 @@ export async function up(options: UpOptions): Promise<{ state: DaemonState; star
     ...(route.tailnetHttp ? ['--tailnet-http'] : []),
     ...(allowLocalUrls ? ['--allow-local-urls'] : [])];
   const logFile = join(directory, 'bridge.log');
+  const [command = process.execPath, ...scope] = await ownScope();
   const log = openSync(logFile, 'w', 0o600);
   let pid: number | undefined;
   try {
     // The background bridge opens the owner's installed Chrome where that is
     // known to work, unless they chose otherwise.
-    const child = spawn(process.execPath, args, { cwd: packageRoot, detached: true, stdio: ['ignore', log, log], windowsHide: true, env: { ...process.env, KEEP_SAFE_BROWSER: process.env.KEEP_SAFE_BROWSER ?? 'auto' } });
+    const child = spawn(command, scope.length ? [...scope, process.execPath, ...args] : args, { cwd: packageRoot, detached: true, stdio: ['ignore', log, log], windowsHide: true, env: { ...process.env, KEEP_SAFE_BROWSER: process.env.KEEP_SAFE_BROWSER ?? 'auto' } });
     child.unref();
     pid = child.pid;
   } finally { closeSync(log); }

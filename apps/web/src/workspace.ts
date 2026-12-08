@@ -166,10 +166,14 @@ async function keyed(connection: Connection, message: string): Promise<string> {
 }
 /** Shows the computer this phone already holds a key, without sending the key.
  * Good for one code at one address, so nobody else can use it. */
-async function relinkProof(connection: Connection | null, code: string, address: string): Promise<{ id: string; address: string; proof: string } | undefined> {
+async function relinkProof(connection: Connection | null, code: string, address: string, e2eePublicKey?: string): Promise<{ id: string; address: string; proof: string; keyProof?: string } | undefined> {
   try {
     if (!connection?.device || !globalThis.crypto?.subtle) return undefined;
-    return { id: connection.device.id, address, proof: await keyed(connection, `keep-safe-relink:${code}:${address}`) };
+    return {
+      id: connection.device.id, address, proof: await keyed(connection, `keep-safe-relink:${code}:${address}`),
+      // A computer that has another encryption key for this phone pairs it afresh only if its key signed this one.
+      ...(e2eePublicKey ? { keyProof: await keyed(connection, `keep-safe-relink-key:${code}:${address}:${e2eePublicKey}`) } : {}),
+    };
   } catch { return undefined; }
 }
 /** Anyone can put an address in a link and answer "you are paired with me
@@ -179,6 +183,13 @@ async function relinkConfirmed(connection: Connection, code: string, address: st
   try {
     return body.device?.id === connection.device?.id && typeof body.proof === "string" &&
       body.proof === await keyed(connection, `keep-safe-relinked:${code}:${address}:${String(body.info?.e2eePublicKey ?? "")}`);
+  } catch { return false; }
+}
+/** A computer that paired this phone afresh, in place of its old pairing, signs
+ * that with the old key: only the computer it paired with can. */
+async function replacedConfirmed(connection: Connection, code: string, address: string, body: { proof?: unknown; info?: { e2eePublicKey?: unknown } }): Promise<boolean> {
+  try {
+    return typeof body.proof === "string" && body.proof === await keyed(connection, `keep-safe-replaced:${code}:${address}:${String(body.info?.e2eePublicKey ?? "")}`);
   } catch { return false; }
 }
 
@@ -627,6 +638,11 @@ const clockOf = (connection: Connection) => `${connection.url} ${connection.devi
 export function noteBridgeTime(connection: Connection, computerNow: unknown) {
   const reported = typeof computerNow === "string" ? Date.parse(computerNow) : NaN;
   if (Number.isFinite(reported)) bridgeClocks.set(clockOf(connection), reported - Date.now());
+}
+/** Puts a request the bridge answered with on this phone's clock, as its lists are. */
+function requestOnPhoneClock(connection: Connection | null, request: LoginRequest): LoginRequest {
+  const offset = connection ? bridgeClocks.get(clockOf(connection)) : undefined;
+  return offset === undefined ? request : onPhoneClock([request], new Date(Date.now() + offset).toISOString())[0];
 }
 const signsRequests = (connection: Connection) => Boolean(connection.device && connection.proofs && globalThis.crypto?.subtle);
 /** A proof that this phone holds its key, good for this one request. */
@@ -1350,6 +1366,7 @@ export function useWorkspace(onError: (message: string) => void) {
       .then(([bridgeInfo, result]) => {
         if (!stopped && !wsReadyReceived && currentConnection.current === connection) {
           setInfo(bridgeInfo);
+          if (!Array.isArray(result)) noteBridgeTime(connection, result.now);
           setRequests(Array.isArray(result) ? result : onPhoneClock(result.requests, result.now));
         }
       })
@@ -1505,8 +1522,8 @@ export function useWorkspace(onError: (message: string) => void) {
       const existing = currentConnection.current ?? previousPairing.current;
       // A pairing whose key IndexedDB lost cannot be kept, only replaced.
       const keyKept = existing?.e2ee ? await phonePrivateKey(existing.e2ee).then(() => true, () => false) : true;
-      const again = keyKept ? await relinkProof(existing, invite.code, url) : undefined;
       const localE2ee = (keyKept ? existing?.e2ee : undefined) ?? await createPhoneKey();
+      const again = keyKept ? await relinkProof(existing, invite.code, url, localE2ee?.publicKey) : undefined;
       // A link that names the computer's key can only be checked with keys of the phone's own.
       if (invite.key && !localE2ee) throw new Error("This browser cannot check which computer it is pairing with. Open the link in an up-to-date browser.");
       let response: Response;
@@ -1524,7 +1541,7 @@ export function useWorkspace(onError: (message: string) => void) {
       } catch {
         throw new Error("Could not reach your computer. Check that it is awake and online, then run keep-safe pair there for a fresh code.");
       }
-      const body = (await response.json().catch(() => ({}))) as Partial<DevicePairResult> & { error?: string; relinked?: boolean; info?: BridgeInfo; sealedToken?: unknown };
+      const body = (await response.json().catch(() => ({}))) as Partial<DevicePairResult> & { error?: string; relinked?: boolean; replaced?: boolean; proof?: unknown; info?: BridgeInfo; sealedToken?: unknown };
       if (response.status === 404) throw new Error("Keep Safe on your computer is out of date. Update it, then pair again.");
       if (!response.ok) throw new Error(body.error || "That code did not work. Create a fresh one on your computer.");
       // The network says which key the computer has; the link, read off the
@@ -1561,8 +1578,10 @@ export function useWorkspace(onError: (message: string) => void) {
         ...((!body.relinked && body.sealedToken !== undefined) || (body.relinked && existing?.proofs) ? { proofs: true as const } : {}),
       };
       setPendingInvite(null);
+      // The computer this phone was paired with, which paired it afresh at a new address.
+      const sameComputer = !body.relinked && body.replaced === true && !!existing && !!again && await replacedConfirmed(existing, invite.code, url, body);
       // Another computer, from a link. Whoever runs it chooses what this phone is asked to sign in to.
-      if (fromLink && !body.relinked && existing?.device && existing.url !== url) {
+      if (fromLink && !body.relinked && !sameComputer && existing?.device && existing.url !== url) {
         setPairingSwitch({ next, from: new URL(existing.url).host, to: new URL(url).host });
         return false;
       }
@@ -1860,9 +1879,12 @@ export function useWorkspace(onError: (message: string) => void) {
       body: JSON.stringify(actionName === "complete" && options?.keepSignedIn ? { keepSignedIn: options.keepSignedIn } : {}),
     });
     if (updated && typeof updated.id === "string") {
+      // The answer carries the computer's deadline. Left as it is, a computer
+      // whose clock is behind shows the request as expired once it is approved.
+      const answered = requestOnPhoneClock(connection, updated);
       const applyUpdate = (list: LoginRequest[]) => {
-        const exists = list.some(item => item.id === updated.id);
-        return exists ? list.map(item => item.id === updated.id ? updated : item) : [updated, ...list];
+        const exists = list.some(item => item.id === answered.id);
+        return exists ? list.map(item => item.id === answered.id ? answered : item) : [answered, ...list];
       };
       currentRequests.current = applyUpdate(currentRequests.current);
       setRequests(applyUpdate);

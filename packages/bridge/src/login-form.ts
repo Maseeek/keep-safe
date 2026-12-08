@@ -1,5 +1,6 @@
 import type { CDPSession, ElementHandle, Frame, JSHandle, Page, Request } from 'playwright';
 import { isSignInPage } from '../../shared/src/sign-in-pages';
+import { keyPress } from './keys';
 import type { FormField, FormFieldKind, FormSsoOption, FormState, FormSubmitValue, SsoProvider } from '../../shared/src/protocol';
 
 interface DetectedField extends FormField {
@@ -853,24 +854,21 @@ export function createLoginFormController(activePage: () => Page, initialUrl: st
         if (char === '\n' || char === '\r') continue;
         const url = page.url();
         if (page.isClosed() || originOf(url) !== expectedOrigin || !isSignInPage(url)) return false;
-        const cp = char.codePointAt(0)!;
-        const ascii = [...char].length === 1 && cp >= 0x20 && cp <= 0x7e;
-        if (ascii && pauseMs === 0 && !code) {
+        // A real key press, with the key's code, so boxes that check it take the character.
+        const press = keyPress(char);
+        if (press && pauseMs === 0 && !code) {
           // Focus was verified immediately before this keystroke; pipeline keyDown + keyUp + focus check in one RTT.
           const [, , held] = await Promise.all([
-            session.send('Input.dispatchKeyEvent', { type: 'keyDown', text: char, unmodifiedText: char, key: char }),
-            session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: char }),
+            session.send('Input.dispatchKeyEvent', press[0]),
+            session.send('Input.dispatchKeyEvent', press[1]),
             checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, false),
           ]);
           if (!held) return false;
           checkedAfterLast = true;
         } else {
           if (!checkedAfterLast && !await checkHoldsCdp(page, session, objectId, expectedOrigin, isPassword, code)) return false;
-          if (ascii) {
-            await Promise.all([
-              session.send('Input.dispatchKeyEvent', { type: 'keyDown', text: char, unmodifiedText: char, key: char }),
-              session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: char }),
-            ]);
+          if (press) {
+            await Promise.all(press.map(event => session.send('Input.dispatchKeyEvent', event)));
           } else {
             await session.send('Input.insertText', { text: char });
           }

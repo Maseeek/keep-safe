@@ -3,7 +3,9 @@ import { mkdtemp, readFile, rm, stat, writeFile, readdir } from 'node:fs/promise
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WebSocket } from 'ws';
+import { createHash, createHmac } from 'node:crypto';
 import { createBridge, type BridgeOptions } from '../src/server';
+import { createDeviceStore } from '../src/devices';
 import type { DevicePairResult } from '../../shared/src/protocol';
 
 const rootToken = 'bootstrap-master-token'; const agentToken = 'agent-token';
@@ -78,6 +80,19 @@ describe('revocable phone pairing', () => {
     const stored = await readFile(paths.devicesFile, 'utf8');
     expect(stored).not.toContain(paired.token);
     expect(JSON.parse(stored).devices[0].lastSeenAt).toBe(new Date(clock).toISOString());
+  });
+
+  it('counts only a proof that holds as use, so naming a phone neither keeps it paired nor marks it seen', async () => {
+    let clock = Date.parse('2026-01-01T00:00:00Z');
+    const store = await createDeviceStore(undefined, () => clock);
+    const { device, token } = await store.pair('My phone');
+    clock += 2 * 24 * 60 * 60 * 1000;
+    expect(store.prove(device.id, 'message', '0'.repeat(64))).toBeUndefined();
+    expect(store.list()[0]).toMatchObject({ lastSeenAt: device.lastSeenAt, expiresAt: device.expiresAt });
+    const proof = createHmac('sha256', createHash('sha256').update(token).digest()).update('message').digest('hex');
+    expect(store.prove(device.id, 'message', proof)).toMatchObject({ lastSeenAt: new Date(clock).toISOString() });
+    expect(Date.parse(store.list()[0].expiresAt)).toBeGreaterThan(Date.parse(device.expiresAt));
+    await store.close();
   });
 
   it('expires paired phones, closes sockets and prunes their push subscriptions', async () => {

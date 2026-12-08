@@ -30,6 +30,8 @@ export interface ServiceOptions {
   env?: NodeJS.ProcessEnv;
   uid?: number;
   npx?: boolean;
+  /** Replaces a service that is running, so a reinstall takes effect now. */
+  restart?: boolean;
 }
 
 export interface ServiceResult {
@@ -183,11 +185,20 @@ export async function installService(options: ServiceOptions): Promise<ServiceRe
         message: `Unit written to ${target.path}, but systemd --user is not reachable in this session. Enable it on your desktop with: systemctl --user enable --now ${SYSTEMD_UNIT_NAME}`,
       };
     }
-    const enabled = await exec('systemctl', ['--user', 'enable', '--now', SYSTEMD_UNIT_NAME], 20_000);
+    const enabled = await exec('systemctl', ['--user', 'enable', ...(options.restart ? [] : ['--now']), SYSTEMD_UNIT_NAME], 20_000);
     if (!enabled.ok) {
       return {
         supported: true, installed: true, active: false, manager: 'systemd', unitPath: target.path,
         message: `Unit written to ${target.path}, but systemctl enable failed. Run: systemctl --user enable --now ${SYSTEMD_UNIT_NAME}`,
+      };
+    }
+    // enable --now leaves a running service on its old command line. And one
+    // whose bridge was just stopped still counts as running for a moment, then
+    // ends, so nothing would start. A restart starts the new unit either way.
+    if (options.restart && !(await exec('systemctl', ['--user', 'restart', SYSTEMD_UNIT_NAME], 30_000)).ok) {
+      return {
+        supported: true, installed: true, active: false, manager: 'systemd', unitPath: target.path,
+        message: `Unit written to ${target.path}, but systemctl could not start it. Run: systemctl --user restart ${SYSTEMD_UNIT_NAME}`,
       };
     }
     return {

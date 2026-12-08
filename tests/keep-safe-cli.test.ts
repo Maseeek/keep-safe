@@ -15,6 +15,8 @@ import { qrHtml, svgQr, terminalQr } from '../packages/cli/src/qr';
 import { e2eeKeyFingerprint } from '../packages/shared/src/e2ee';
 
 const bin = resolve('bin/keep-safe.mjs');
+/** A systemd user session that can start scopes, as on a Linux desktop. CI has none. */
+const scopes = process.platform === 'linux' && await new Promise<boolean>(done => execFile('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { timeout: 5000 }, error => done(!error)));
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close().catch(() => {}); });
 
@@ -106,6 +108,42 @@ describe('keep-safe command', () => {
     expect(JSON.parse((await run(['status', '--json', ...common])).stdout)).toEqual({ running: false });
     await expect(fetch(`http://127.0.0.1:${port}/api/health`)).rejects.toThrow();
   }, 90_000);
+
+  it.skipIf(!scopes)('starts the background bridge in a systemd scope of its own, so it outlives the agent that started it', async () => {
+    const { directory, port, common } = await workspace();
+    const cgroup = async (pid: number | string) => (await readFile(`/proc/${pid}/cgroup`, 'utf8')).trim();
+    const started = await run(['up', '--route', 'local', '--port', String(port), '--json', ...common]);
+    expect(started.code).toBe(0);
+    const { pid } = JSON.parse(await readFile(join(directory, 'daemon.json'), 'utf8')) as { pid: number };
+    expect(await cgroup(pid)).toMatch(/\/keep-safe-bridge-[a-f0-9]{8}\.scope$/);
+    expect(await cgroup(pid)).not.toBe(await cgroup('self'));
+    expect((await run(['down', ...common])).code).toBe(0);
+    // Opted out, it stays with whoever started it.
+    expect((await run(['up', '--route', 'local', '--port', String(port), ...common], { KEEP_SAFE_SCOPE: 'off' })).code).toBe(0);
+    const unscoped = JSON.parse(await readFile(join(directory, 'daemon.json'), 'utf8')) as { pid: number };
+    expect(await cgroup(unscoped.pid)).toBe(await cgroup('self'));
+  }, 60_000);
+
+  it('pairs a phone through a bridge run in a terminal for this folder, and leaves that bridge running', async () => {
+    const { directory, port, common } = await workspace();
+    const child = spawn(process.execPath, ['--import', resolve('node_modules/tsx/dist/loader.mjs'), resolve('packages/bridge/src/cli.ts'), '--port', String(port), '--config-dir', directory, '--no-static'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, KEEP_SAFE_BROWSER: 'bundled' } });
+    cleanup.push(async () => { child.kill('SIGKILL'); });
+    let printed = '';
+    child.stdout.on('data', chunk => { printed += String(chunk); });
+    await expect.poll(() => health(port), { timeout: 15_000 }).toBe(true);
+    // The bridge names the command, with the port and folder it runs on, as setup does.
+    await expect.poll(() => printed).toContain(`Pair your phone: keep-safe pair --port ${port} --config-dir ${directory}\n`);
+    const invited = await run(['pair', '--json', '--no-open', '--port', String(port), ...common]);
+    expect(invited.stderr).toBe('');
+    expect(invited.code).toBe(0);
+    const { invitation } = JSON.parse(invited.stdout) as { invitation: { code: string } };
+    expect(JSON.parse(invited.stdout)).toMatchObject({ started: false, port });
+    // That bridge made the code, and nothing replaced it.
+    const claimed = await fetch(`http://127.0.0.1:${port}/api/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: invitation.code, name: 'Test phone' }) });
+    expect(claimed.status).toBe(201);
+    expect(child.exitCode).toBeNull();
+    await expect(stat(join(directory, 'daemon.json'))).rejects.toThrow();
+  }, 60_000);
 
   it('opens a secure public link by default, keeps it across restarts, and replaces an older background bridge', async () => {
     const { directory, port, common } = await workspace();
@@ -400,6 +438,12 @@ setInterval(() => {}, 1000);
     expect(unknown.code).toBe(1);
     expect(unknown.stderr).toContain('Unknown or incomplete option --nope');
     expect((await run(['up', '--route', 'carrier-pigeon', ...common])).stderr).toContain('Choose a route');
+    for (const port of ['abc', '0', '70000']) {
+      const wrong = await run(['up', ...common], { KEEP_SAFE_PORT: port });
+      expect(wrong.code).toBe(1);
+      expect(wrong.stderr).toContain('KEEP_SAFE_PORT must be a port between 1 and 65535.');
+    }
+    await expect(stat(join(common[1], 'bridge.log'))).rejects.toThrow();
     expect((await run(['help'])).stdout).toContain('keep-safe <command>');
   }, 60_000);
 

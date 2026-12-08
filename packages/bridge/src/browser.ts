@@ -6,6 +6,7 @@ import { createOutboundProxy, validateTargetUrl, resolveDestination } from './ne
 import { createPageControls } from './page-controls';
 import { createLoginFormController } from './login-form';
 import { connectDirectCdp } from './cdp';
+import { keyPress } from './keys';
 import { visibleText } from '../../shared/src/sign-in-pages';
 import { chooseBrowser, launchChrome, type ChromeProcess } from './chrome';
 import { findDesktopTools, openDesktopSession } from './desktop';
@@ -107,6 +108,13 @@ export interface WarmBrowserPool {
 export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool {
   let closed = false;
   let standby: { scale: number; touch: boolean; ready: Promise<WarmStandbyBrowser | undefined> } | undefined;
+  /** Browsers being shut down, which close() waits for: one discarded while it
+   * was still starting must not outlive the bridge. */
+  const ending = new Set<Promise<unknown>>();
+  const later = (work: Promise<unknown>) => {
+    const tracked: Promise<unknown> = work.catch(() => {}).finally(() => ending.delete(tracked));
+    ending.add(tracked);
+  };
 
   const dispose = async (item: WarmStandbyBrowser | undefined) => {
     if (!item) return;
@@ -185,17 +193,29 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
     }
   };
 
+  /** The screen a standby is for: the phone's, or before any phone has opened
+   * a browser, a 2x touch screen. Claims match by the same rule. */
+  const screenOf = (viewport?: ViewportRequest) => viewport ? { scale: viewport.scale ?? 1, touch: viewport.touch === true } : { scale: 2, touch: true };
+
+  /** Ends a standby no phone will take, whether or not it has started yet. */
+  const discard = () => {
+    const stale = standby;
+    standby = undefined;
+    if (stale) later(stale.ready.then(dispose));
+  };
+
   const prime = (viewport?: ViewportRequest) => {
-    if (closed || standby) return;
+    if (closed) return;
     const width = viewport?.width ?? 390;
     const height = viewport?.height ?? 720;
-    const scale = viewport?.scale ?? 2;
-    const touch = viewport?.touch ?? true;
+    const { scale, touch } = screenOf(viewport);
+    if (standby && (!viewport || (standby.scale === scale && standby.touch === touch))) return;
+    discard();
     const entry = {
       scale,
       touch,
       ready: launchBlank(width, height, scale, touch).then(item => {
-        if (closed) { void dispose(item); return undefined; }
+        if (closed) { later(dispose(item)); return undefined; }
         if (!item && standby === entry) standby = undefined;
         return item;
       }),
@@ -205,15 +225,19 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
 
   const claim = async (viewport?: ViewportRequest): Promise<WarmStandbyBrowser | undefined> => {
     if (closed || !standby) return undefined;
-    const wantScale = viewport?.scale ?? 1;
-    const wantTouch = viewport?.touch === true;
+    const want = screenOf(viewport);
     // Match deviceScaleFactor and touch capability so layout and screenshots stay exact.
-    if (viewport && (standby.scale !== wantScale || standby.touch !== wantTouch)) return undefined;
+    if (viewport && (standby.scale !== want.scale || standby.touch !== want.touch)) {
+      // Left in place, it would also stop the next standby, the one for this
+      // phone, from ever starting: a 3x screen would never get a warm browser.
+      discard();
+      return undefined;
+    }
     const current = standby;
     standby = undefined;
     const item = await current.ready;
     if (!item || closed || item.first.isClosed()) {
-      void dispose(item);
+      later(dispose(item));
       return undefined;
     }
     if (viewport && (item.width !== viewport.width || item.height !== viewport.height)) {
@@ -229,6 +253,7 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
     const current = standby;
     standby = undefined;
     if (current) await dispose(await current.ready);
+    while (ending.size) await Promise.allSettled([...ending]);
   };
 
   return { prime, claim, close };
@@ -1066,12 +1091,9 @@ async function openManaged({ url, cdpUrl, allowLocalUrls, viewport, profileDir, 
         const text = input.text as string;
         const session = getFastSession(page);
         if ([...text].length === 1 && text !== '\n' && text !== '\r') {
-          const code = text.codePointAt(0)!;
-          if (session && code >= 0x20 && code <= 0x7e) {
-            await Promise.all([
-              session.send('Input.dispatchKeyEvent', { type: 'keyDown', text, unmodifiedText: text, key: text }),
-              session.send('Input.dispatchKeyEvent', { type: 'keyUp', key: text }),
-            ]);
+          const press = session ? keyPress(text) : undefined;
+          if (session && press) {
+            await Promise.all(press.map(event => session.send('Input.dispatchKeyEvent', event)));
           } else {
             await page.keyboard.type(text);
           }

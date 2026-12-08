@@ -183,6 +183,44 @@ describe('scanning again and a changing public address', () => {
     expect((await bridge.call('/api/pair', { code: 'AAAAAAAA', device: { id: device.id, proof: relinkProof(token, 'AAAAAAAA') } })).status).toBe(401);
   });
 
+  it('pairs a phone afresh, in place of its old pairing, when it scans again with a new encryption key', async () => {
+    const bridge = await start();
+    const lost = await generateE2eeKeyPair();
+    const first = await bridge.invite();
+    const paired = await bridge.call('/api/pair', { code: first.code, name: 'Pixel', e2eePublicKey: lost.publicKey, sealed: true });
+    const open = (keys: typeof lost, deviceId: string, code: string, sealed: unknown) => openPairingSecret({ localStaticPrivate: keys.privateKey, remoteStaticPublic: bridge.info.e2eePublicKey!, bridgePublicKey: bridge.info.e2eePublicKey!, devicePublicKey: keys.publicKey, deviceId, code }, sealed);
+    const token = await open(lost, paired.data.device.id, first.code, paired.data.sealedToken);
+
+    // Nine more phones: the replacement takes the old pairing's place, so ten is not too many.
+    for (let index = 0; index < 9; index++) expect((await bridge.call('/api/pair', { code: (await bridge.invite()).code, name: `Phone ${index}` })).status).toBe(201);
+
+    // The phone kept its key but not its encryption key, so it makes a new one.
+    const sign = (message: string) => createHmac('sha256', createHash('sha256').update(token).digest()).update(message).digest('hex');
+    const scan = (code: string, keyProof: string | undefined, e2eePublicKey: string) => bridge.call('/api/pair', { code, name: 'Phone', device: { id: paired.data.device.id, address: bridge.url, proof: sign(`keep-safe-relink:${code}:${bridge.url}`), ...(keyProof ? { keyProof } : {}) }, e2eePublicKey, sealed: true });
+    const fresh = await generateE2eeKeyPair();
+    const second = await bridge.invite();
+    // Someone in between swaps in an encryption key of their own. The phone's
+    // key did not sign it, so they get nothing and the phone stays paired.
+    const swapped = await generateE2eeKeyPair();
+    for (const keyProof of [undefined, sign(`keep-safe-relink-key:${second.code}:${bridge.url}:${fresh.publicKey}`)])
+      expect(await scan(second.code, keyProof, swapped.publicKey)).toMatchObject({ status: 403, data: { error: 'Device encryption key mismatch.' } });
+    expect((await bridge.call('/api/devices', undefined, ownerToken)).data.devices).toHaveLength(10);
+
+    const again = await scan(second.code, sign(`keep-safe-relink-key:${second.code}:${bridge.url}:${fresh.publicKey}`), fresh.publicKey);
+    expect(again.status).toBe(201);
+    expect(again.data.relinked).toBeUndefined();
+    expect(again.data.device).toMatchObject({ name: 'Pixel', e2eePublicKey: fresh.publicKey });
+    expect(again.data.device.id).not.toBe(paired.data.device.id);
+    // Signed with the old key, so the phone knows its own computer answered.
+    expect(again.data).toMatchObject({ replaced: true, proof: sign(`keep-safe-replaced:${second.code}:${bridge.url}:${bridge.info.e2eePublicKey}`) });
+    expect(await open(fresh, again.data.device.id, second.code, again.data.sealedToken)).toMatch(/^[a-f0-9]{64}$/);
+    const devices = (await bridge.call('/api/devices', undefined, ownerToken)).data.devices as Array<{ id: string }>;
+    expect(devices).toHaveLength(10);
+    expect(devices.map(device => device.id)).toContain(again.data.device.id);
+    expect(devices.map(device => device.id)).not.toContain(paired.data.device.id);
+    expect((await bridge.call('/api/pair/status', { code: second.code })).data).toEqual({ state: 'claimed', name: 'Pixel' });
+  });
+
   it('proves to a paired phone that it is the computer the phone paired with, at its own addresses only', async () => {
     const bridge = await start({ publicUrl: 'https://own-words.example' });
     const first = await bridge.call('/api/pair', { code: (await bridge.invite()).code, name: 'Pixel' });

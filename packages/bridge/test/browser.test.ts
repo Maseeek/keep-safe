@@ -1,10 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createServer as httpServer } from 'node:http';
 import { connect as connectSocket, createServer as netServer } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { chromium, type Browser } from 'playwright';
-import { browserAvailable, openBrowser } from '../src/browser';
+import { browserAvailable, createWarmBrowserPool, openBrowser } from '../src/browser';
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -235,6 +235,58 @@ it.skipIf(!installed).each(['during clearing', 'before clearing', 'during startu
     await session.prepareHandoff!();
     expect(await page.locator('#password').evaluate(element => (element as HTMLInputElement).value === '')).toBe(true);
   } finally { release(); }
+});
+
+it.skipIf(!installed)('replaces a warm browser made for another screen, so a phone with a 3x screen gets one too', async () => {
+  const pool = createWarmBrowserPool(false);
+  try {
+    const phone = { width: 393, height: 760, scale: 3, touch: true };
+    // Before any phone has opened a browser, the standby is made for a 2x screen.
+    pool.prime();
+    expect(await pool.claim(phone)).toBeUndefined();
+    pool.prime(phone);
+    const warm = await pool.claim(phone);
+    expect(warm).toMatchObject({ scale: 3, touch: true, width: 393, height: 760 });
+    expect(await warm!.first.evaluate(() => window.devicePixelRatio)).toBe(3);
+    await warm!.started.close();
+    await warm!.proxy.close();
+  } finally {
+    await pool.close();
+  }
+}, 60_000);
+
+it.skipIf(!installed || process.platform !== 'linux')('waits on close for a warm browser it discarded while that browser was starting', async () => {
+  // Chromium processes this test file started for a 2x screen.
+  const starting = () => (spawnSync('ps', ['-o', 'args=', '--ppid', String(process.pid)], { encoding: 'utf8' }).stdout ?? '')
+    .split('\n').filter(line => line.includes('--force-device-scale-factor=2 '));
+  const pool = createWarmBrowserPool(false);
+  pool.prime();
+  expect(await pool.claim({ width: 393, height: 760, scale: 3, touch: true })).toBeUndefined();
+  for (let waited = 0; waited < 20_000 && !starting().length; waited += 20) await new Promise(resolve => setTimeout(resolve, 20));
+  expect(starting()).toHaveLength(1);
+  await pool.close();
+  expect(starting()).toEqual([]);
+}, 60_000);
+
+it.skipIf(!installed)('types a character from the phone keyboard as a real key press, with its key code', async () => {
+  // A box that takes digit keys only, as many one-digit code boxes do, and one that records every key.
+  const server = httpServer((_request, response) => {
+    response.setHeader('Content-Type', 'text/html');
+    response.end('<input id="digit" maxlength="1" onkeydown="if (event.keyCode < 48 || event.keyCode > 57) event.preventDefault()"><input id="any" onkeydown="window.keys = (window.keys || []).concat([[event.key, event.code, event.keyCode]])">');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  cleanup.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const session = await openBrowser({ url, allowLocalUrls: true }); cleanup.push(() => session.close());
+  const agent = await chromium.connectOverCDP(session.cdpUrl!); cleanup.push(() => agent.close());
+  const page = agent.contexts().flatMap(context => context.pages()).find(item => item.url() === url)!;
+  await page.locator('#digit').focus();
+  await session.input({ type: 'text', text: '7' });
+  expect(await page.locator('#digit').inputValue()).toBe('7');
+  await page.locator('#any').focus();
+  for (const text of ['A', '!', ' ', '~']) await session.input({ type: 'text', text });
+  expect(await page.locator('#any').inputValue()).toBe('A! ~');
+  expect(await page.evaluate(() => (window as unknown as { keys: unknown }).keys)).toEqual([['A', 'KeyA', 65], ['!', 'Digit1', 49], [' ', 'Space', 32], ['~', 'Backquote', 192]]);
 });
 
 it.skipIf(!installed).each(['monitor', 'navigation'])('closes the managed browser when startup %s fails', async failure => {
