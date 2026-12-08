@@ -86,7 +86,7 @@ describe('desktop sign-in', () => {
     expect(ssoFromName('GitHub login', site)).toBe('github');
     expect(ssoFromName('Continue with Google', 'https://accounts.google.com')).toBeUndefined();
     expect(ssoFromName('Continue with Google', 'https://github.com')).toBe('google');
-    for (const name of ['', 'GitHub', 'Contact GitHub Support', 'Continue with GitHub docs', 'Continue with SSO', 'Google Privacy Policy', 'Continue with Googles', 'x'.repeat(90)]) expect(ssoFromName(name, site)).toBeUndefined();
+    for (const name of ['', 'GitHub', 'Contact GitHub Support', 'Continue with GitHub docs', 'Continue with SSO', 'Google Privacy Policy', 'Continue with Googles', 'Continue with Google Pay', 'Continue with Apple Pay', 'Google careers', 'x'.repeat(90)]) expect(ssoFromName(name, site)).toBeUndefined();
   });
 
   it('knows a button that holds only a provider\'s name and logo', () => {

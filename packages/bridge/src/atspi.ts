@@ -248,7 +248,9 @@ const ssoNames: Array<{ provider: SsoProvider; name: string; bare: RegExp; patte
   .map(([provider, name, word]) => ({ provider, name, bare: new RegExp(`^(?:${word}(?:\\s+(?:logo|icon))?(?:\\s+|$)){1,2}$`, 'i'), pattern: new RegExp(`(?:\\b(?:sign\\s*in|log\\s*in|login|continue|sign\\s*up|connect|auth(?:enticate)?|use)\\s+(?:with|via|using)\\s+${word}\\b|^${word}\\s+(?:sign\\s*in|log\\s*in|login|sso)$)`, 'i') }));
 const providerSites: Record<string, SsoProvider> = { 'https://accounts.google.com': 'google', 'https://github.com': 'github', 'https://appleid.apple.com': 'apple', 'https://idmsa.apple.com': 'apple' };
 /** Words that make a button something other than a sign-in, such as "Connect with GitHub support". */
-const ssoReject = /\b(privacy|terms|policy|app\s*store|play\s*store|download|source|repo|repository|star|docs|documentation|status|blog|support|help|follow|community|license)\b/i;
+// The same words as the page's own check in login-form.ts: "Continue with
+// Google Pay" pays, it does not sign in.
+const ssoReject = /\b(privacy|terms|policy|app\s*store|play\s*store|download|source|repo|repository|star|docs|documentation|status|blog|careers|pay|support|help|follow|community|license)\b/i;
 
 /** The provider whose sign-in a button or link names, unless the page is that provider's own. */
 export function ssoFromName(name: string, origin: string): SsoProvider | undefined {

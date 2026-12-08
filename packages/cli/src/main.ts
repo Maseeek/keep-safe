@@ -185,7 +185,7 @@ async function serviceCommand(action: string | undefined, rest: string[]) {
     await keepSettings(options.directory, options);
     // Stop any standalone bridge before systemd/launchd starts the managed one.
     if (previous) await down(options.directory, { keepRoute: route === 'cloudflare' || route === 'auto' }).catch(() => {});
-    result = await installService({ directory: options.directory, port, route, allowLocalUrls: options.flags.has('--allow-local-urls') });
+    result = await installService({ directory: options.directory, port, route, allowLocalUrls: options.flags.has('--allow-local-urls'), restart: true });
   } else if (sub === 'uninstall' || sub === 'remove') {
     result = await uninstallService({});
   } else if (sub === 'status') {

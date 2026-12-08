@@ -183,6 +183,28 @@ describe('scanning again and a changing public address', () => {
     expect((await bridge.call('/api/pair', { code: 'AAAAAAAA', device: { id: device.id, proof: relinkProof(token, 'AAAAAAAA') } })).status).toBe(401);
   });
 
+  it('pairs a phone afresh, in place of its old pairing, when it scans again with a new encryption key', async () => {
+    const bridge = await start();
+    const lost = await generateE2eeKeyPair();
+    const first = await bridge.invite();
+    const paired = await bridge.call('/api/pair', { code: first.code, name: 'Pixel', e2eePublicKey: lost.publicKey, sealed: true });
+    const open = (keys: typeof lost, deviceId: string, code: string, sealed: unknown) => openPairingSecret({ localStaticPrivate: keys.privateKey, remoteStaticPublic: bridge.info.e2eePublicKey!, bridgePublicKey: bridge.info.e2eePublicKey!, devicePublicKey: keys.publicKey, deviceId, code }, sealed);
+    const token = await open(lost, paired.data.device.id, first.code, paired.data.sealedToken);
+
+    // The phone kept its key but not its encryption key, so it makes a new one.
+    const fresh = await generateE2eeKeyPair();
+    const second = await bridge.invite();
+    const again = await bridge.call('/api/pair', { code: second.code, name: 'Phone', device: { id: paired.data.device.id, proof: relinkProof(token, second.code) }, e2eePublicKey: fresh.publicKey, sealed: true });
+    expect(again.status).toBe(201);
+    expect(again.data.relinked).toBeUndefined();
+    expect(again.data.device).toMatchObject({ name: 'Pixel', e2eePublicKey: fresh.publicKey });
+    expect(again.data.device.id).not.toBe(paired.data.device.id);
+    expect(await open(fresh, again.data.device.id, second.code, again.data.sealedToken)).toMatch(/^[a-f0-9]{64}$/);
+    const devices = (await bridge.call('/api/devices', undefined, ownerToken)).data.devices as Array<{ id: string }>;
+    expect(devices.map(device => device.id)).toEqual([again.data.device.id]);
+    expect((await bridge.call('/api/pair/status', { code: second.code })).data).toEqual({ state: 'claimed', name: 'Pixel' });
+  });
+
   it('proves to a paired phone that it is the computer the phone paired with, at its own addresses only', async () => {
     const bridge = await start({ publicUrl: 'https://own-words.example' });
     const first = await bridge.call('/api/pair', { code: (await bridge.invite()).code, name: 'Pixel' });

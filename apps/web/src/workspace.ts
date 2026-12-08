@@ -628,6 +628,11 @@ export function noteBridgeTime(connection: Connection, computerNow: unknown) {
   const reported = typeof computerNow === "string" ? Date.parse(computerNow) : NaN;
   if (Number.isFinite(reported)) bridgeClocks.set(clockOf(connection), reported - Date.now());
 }
+/** Puts a request the bridge answered with on this phone's clock, as its lists are. */
+function requestOnPhoneClock(connection: Connection | null, request: LoginRequest): LoginRequest {
+  const offset = connection ? bridgeClocks.get(clockOf(connection)) : undefined;
+  return offset === undefined ? request : onPhoneClock([request], new Date(Date.now() + offset).toISOString())[0];
+}
 const signsRequests = (connection: Connection) => Boolean(connection.device && connection.proofs && globalThis.crypto?.subtle);
 /** A proof that this phone holds its key, good for this one request. */
 async function requestProof(connection: Connection, method: string, path: string, body: string): Promise<string> {
@@ -1860,9 +1865,12 @@ export function useWorkspace(onError: (message: string) => void) {
       body: JSON.stringify(actionName === "complete" && options?.keepSignedIn ? { keepSignedIn: options.keepSignedIn } : {}),
     });
     if (updated && typeof updated.id === "string") {
+      // The answer carries the computer's deadline. Left as it is, a computer
+      // whose clock is behind shows the request as expired once it is approved.
+      const answered = requestOnPhoneClock(connection, updated);
       const applyUpdate = (list: LoginRequest[]) => {
-        const exists = list.some(item => item.id === updated.id);
-        return exists ? list.map(item => item.id === updated.id ? updated : item) : [updated, ...list];
+        const exists = list.some(item => item.id === answered.id);
+        return exists ? list.map(item => item.id === answered.id ? answered : item) : [answered, ...list];
       };
       currentRequests.current = applyUpdate(currentRequests.current);
       setRequests(applyUpdate);

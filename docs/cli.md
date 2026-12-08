@@ -42,6 +42,8 @@ Routes: `auto` (the default) opens a secure public link through a Cloudflare qui
 
 The tunnel runs as its own process and is left running across `up --restart`, so the phone's address survives restarts and updates. The bridge replaces it if it ends.
 
+On Linux the background bridge runs in a systemd user scope of its own (`keep-safe-bridge-*.scope`), so it keeps running, with its tunnel and browser, when the agent session that started it ends. Where `systemd-run --user` is not available it starts as an ordinary background process. `KEEP_SAFE_SCOPE=off` always starts it that way.
+
 `down` stops the bridge, the tunnel, and the Tailscale Serve entry Keep Safe created. Stopping closes managed browsers and clears the in-memory request queue, so finish any active handoff first. An agent that was waiting for a sign-in is told, and does not start Keep Safe again. A new agent session does not either, although its MCP server otherwise starts Keep Safe as soon as it runs. The next `request_login` from any agent does, and so does `keep-safe up`. Only a process that really is a background bridge is stopped: after a reboot the recorded process number can belong to another program, which is left alone.
 
 `up` clears a lock left by a crashed bridge when the process named in the lock is gone or its number now belongs to a program that is not Keep Safe, the lock was written on this computer, and nothing answers on the port. Any other lock is left alone.
@@ -54,7 +56,7 @@ keep-safe service status
 keep-safe service uninstall
 ```
 
-Installs, checks, or removes a user login service (`systemd --user` on Linux, `launchd` on macOS) so the bridge runs across reboots and outside any individual agent process. `keep-safe setup` installs it automatically unless `--no-service` is passed. The MCP server also starts the bridge on demand if no service is installed. The service starts the bridge again if it is killed, and stays stopped after `keep-safe down`. A service installed by 0.13.0 or earlier never started on Linux: run `keep-safe service install` again.
+Installs, checks, or removes a user login service (`systemd --user` on Linux, `launchd` on macOS) so the bridge runs across reboots and outside any individual agent process. `keep-safe setup` installs it automatically unless `--no-service` is passed. The MCP server also starts the bridge on demand if no service is installed. The service starts the bridge again if it is killed, and stays stopped after `keep-safe down`. `keep-safe service install` restarts a service that is already running, so a new port, route, or `--allow-local-urls` takes effect at once. A service installed by 0.13.0 or earlier never started on Linux: run `keep-safe service install` again.
 
 ## mcp
 
@@ -170,7 +172,8 @@ The display's cookie and Chrome's profile are in the same temporary folder, dele
 | Variable | Meaning |
 | --- | --- |
 | `KEEP_SAFE_CONFIG_DIR` | Configuration directory |
-| `KEEP_SAFE_PORT` | Local port, default 4318 |
+| `KEEP_SAFE_PORT` | Local port, default 4318. A value that is not a port from 1 to 65535 is refused |
+| `KEEP_SAFE_SCOPE` | `off` starts the background bridge without a systemd scope of its own (Linux) |
 | `KEEP_SAFE_BRIDGE_URL`, `KEEP_SAFE_AGENT_TOKEN` | Point an MCP client at a specific bridge on this computer (the bridge refuses the agent key from anywhere else) |
 | `KEEP_SAFE_BROWSER` | `auto`, `chrome` or `bundled`. See [the browser](#the-browser) |
 | `KEEP_SAFE_ATSPI_REGISTRY` | Path to `at-spi2-registryd`, when it is not in a usual place |

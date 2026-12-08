@@ -93,7 +93,7 @@ async function main() {
     const report = connectionSetup({ port, configDirectory, appUrl, publicUrl: selectedPublicUrl ? publicUrl : undefined });
     if (flags.has('--json')) console.log(JSON.stringify(report, null, 2));
     else {
-      console.log(`Keep Safe phone connection setup\n\n${report.steps.map((step, index) => `${index + 1}. ${step}`).join('\n\n')}\n\nLocal start:\n${report.commands.localStart}\n\nOptional temporary tunnel (separate terminal):\n${report.commands.tunnel}\n\nRestart with your tunnel origin:\n${report.commands.publicStart}\n\nCheck the connection:\n${report.commands.doctor}\n\n${report.notes.join('\n\n')}\n\nOfficial tunnel guide: ${report.documentation}`);
+      console.log(`Keep Safe phone connection setup\n\n${report.steps.map((step, index) => `${index + 1}. ${step}`).join('\n\n')}\n\nLocal start:\n${report.commands.localStart}\n\nOptional temporary tunnel (separate terminal):\n${report.commands.tunnel}\n\nRestart with your tunnel origin:\n${report.commands.publicStart}\n\nCheck the connection:\n${report.commands.doctor}\n\nPair your phone (one-time code):\n${report.commands.pair}\n\n${report.notes.join('\n\n')}\n\nOfficial tunnel guide: ${report.documentation}`);
     }
     return;
   }

@@ -83,9 +83,13 @@ export async function createDeviceStore(path: string | undefined, now: () => num
     prove(id: unknown, message: string, proof: unknown) {
       if (typeof id !== 'string' || typeof proof !== 'string' || !/^[a-f0-9]{64}$/.test(proof)) return undefined;
       const device = devices.get(id);
-      if (!device || !active(id, true)) return undefined;
+      if (!device || !active(id)) return undefined;
       const expected = createHmac('sha256', Buffer.from(device.digest, 'hex')).update(message).digest();
-      return timingSafeEqual(expected, Buffer.from(proof, 'hex')) ? publicDevice(device) : undefined;
+      // Only a proof that holds counts as use. Anyone can name a phone's ID, and
+      // a wrong proof must neither keep that phone paired nor mark it as seen.
+      if (!timingSafeEqual(expected, Buffer.from(proof, 'hex'))) return undefined;
+      active(id, true);
+      return publicDevice(device);
     },
     /** The other half: shows a phone that this is the computer it paired with.
      * Only that computer holds the digest of the phone's key. */

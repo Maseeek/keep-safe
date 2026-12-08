@@ -130,6 +130,24 @@ describe('persistent login service (#20)', () => {
     await expect(stat(installed.unitPath!)).rejects.toThrow();
   });
 
+  it('replaces a running systemd service on reinstall, so the new port and route take effect', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'keep-safe-svc-reinstall-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    // A stand-in for systemd: start, and enable --now, leave a running unit as it is.
+    let loaded = '';
+    let running: string | undefined = 'ExecStart=old --port 4318 --route tailscale';
+    const exec: CommandRunner = async (_cmd, args) => {
+      if (args.includes('daemon-reload')) loaded = await readFile(join(root, SYSTEMD_UNIT_NAME), 'utf8');
+      if (args.includes('--now') || args.includes('start')) running ??= loaded;
+      if (args.includes('restart')) running = loaded;
+      return { ok: true, stdout: '', stderr: '' };
+    };
+    const installed = await installService({ directory: join(root, 'config'), port: 4319, route: 'local', platform: 'linux', serviceDir: root, exec, npx: false, restart: true });
+    expect(installed).toMatchObject({ installed: true, active: true, manager: 'systemd' });
+    expect(running).toBe(loaded);
+    expect(running).toContain('"4319"');
+  });
+
   it('installs, inspects, and uninstalls a macOS launchd LaunchAgent in an isolated directory', async () => {
     const root = await mkdtemp(join(tmpdir(), 'keep-safe-svc-mac-'));
     cleanup.push(() => rm(root, { recursive: true, force: true }));

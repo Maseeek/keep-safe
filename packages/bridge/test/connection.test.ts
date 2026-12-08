@@ -184,4 +184,11 @@ it('prints shell-safe setup commands without reading or creating a configuration
   expect(await readdir(parent)).toEqual([]);
   expect(setup.commands.publicStart).toContain('YOUR-TUNNEL');
   expect(setup.commands.doctor).toContain("'doctor'");
+  // The bridge refuses its owner key from a phone, so the phone pairs with a one-time code.
+  const pair = await promisify(execFile)('bash', ['-c', `npm() { printf '%s\\0' "$@"; }\n${setup.commands.pair}`], { cwd: parent });
+  expect(pair.stdout.split('\0')).toEqual(['run', 'keep-safe', '--', 'pair', '--port', '4318', '--config-dir', path, '']);
+  const guidance = [...setup.steps, ...setup.notes].join('\n');
+  expect(guidance).toContain('one-time code');
+  expect(guidance).not.toMatch(/pairing link on your phone|owner authority/i);
+  expect(await readdir(parent)).toEqual([]);
 });
