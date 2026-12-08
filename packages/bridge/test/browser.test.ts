@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createServer as httpServer } from 'node:http';
 import { connect as connectSocket, createServer as netServer } from 'node:net';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { chromium, type Browser } from 'playwright';
 import { browserAvailable, createWarmBrowserPool, openBrowser } from '../src/browser';
@@ -253,6 +253,19 @@ it.skipIf(!installed)('replaces a warm browser made for another screen, so a pho
   } finally {
     await pool.close();
   }
+}, 60_000);
+
+it.skipIf(!installed || process.platform !== 'linux')('waits on close for a warm browser it discarded while that browser was starting', async () => {
+  // Chromium processes this test file started for a 2x screen.
+  const starting = () => (spawnSync('ps', ['-o', 'args=', '--ppid', String(process.pid)], { encoding: 'utf8' }).stdout ?? '')
+    .split('\n').filter(line => line.includes('--force-device-scale-factor=2 '));
+  const pool = createWarmBrowserPool(false);
+  pool.prime();
+  expect(await pool.claim({ width: 393, height: 760, scale: 3, touch: true })).toBeUndefined();
+  for (let waited = 0; waited < 20_000 && !starting().length; waited += 20) await new Promise(resolve => setTimeout(resolve, 20));
+  expect(starting()).toHaveLength(1);
+  await pool.close();
+  expect(starting()).toEqual([]);
 }, 60_000);
 
 it.skipIf(!installed)('types a character from the phone keyboard as a real key press, with its key code', async () => {

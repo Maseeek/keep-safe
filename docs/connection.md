@@ -91,7 +91,7 @@ Add `--no-open` to skip the window and `--no-wait` to return at once.
 - The phone exchanges the code for its own key. The computer stores only a digest of that key in `~/.keep-safe/devices.json`.
 - The owner key in `~/.keep-safe/config.json` never leaves the computer. Only it can create pairing codes. A paired phone and the agent key cannot.
 - A phone stays paired while it is used and for 30 days after its last use. Up to ten phones can be paired.
-- A phone that is already paired can scan a new code at any time. Each proves to the other that it holds the phone's key, without sending it. The phone keeps that key and only updates the computer's address. A phone that lost its encryption key (cleared site data, say) is paired afresh in place of its old entry, rather than refused. A link for a different computer asks before it moves the phone there.
+- A phone that is already paired can scan a new code at any time. Each proves to the other that it holds the phone's key, without sending it. The phone keeps that key and only updates the computer's address. A phone that still holds its key but lost its encryption key is paired afresh in place of its old entry, rather than refused, once its key has signed the new encryption key. A link for a different computer asks before it moves the phone there.
 
 On the phone there are three ways in:
 

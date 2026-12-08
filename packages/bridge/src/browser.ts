@@ -108,6 +108,13 @@ export interface WarmBrowserPool {
 export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool {
   let closed = false;
   let standby: { scale: number; touch: boolean; ready: Promise<WarmStandbyBrowser | undefined> } | undefined;
+  /** Browsers being shut down, which close() waits for: one discarded while it
+   * was still starting must not outlive the bridge. */
+  const ending = new Set<Promise<unknown>>();
+  const later = (work: Promise<unknown>) => {
+    const tracked: Promise<unknown> = work.catch(() => {}).finally(() => ending.delete(tracked));
+    ending.add(tracked);
+  };
 
   const dispose = async (item: WarmStandbyBrowser | undefined) => {
     if (!item) return;
@@ -194,7 +201,7 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
   const discard = () => {
     const stale = standby;
     standby = undefined;
-    if (stale) void stale.ready.then(dispose);
+    if (stale) later(stale.ready.then(dispose));
   };
 
   const prime = (viewport?: ViewportRequest) => {
@@ -208,7 +215,7 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
       scale,
       touch,
       ready: launchBlank(width, height, scale, touch).then(item => {
-        if (closed) { void dispose(item); return undefined; }
+        if (closed) { later(dispose(item)); return undefined; }
         if (!item && standby === entry) standby = undefined;
         return item;
       }),
@@ -230,7 +237,7 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
     standby = undefined;
     const item = await current.ready;
     if (!item || closed || item.first.isClosed()) {
-      void dispose(item);
+      later(dispose(item));
       return undefined;
     }
     if (viewport && (item.width !== viewport.width || item.height !== viewport.height)) {
@@ -246,6 +253,7 @@ export function createWarmBrowserPool(allowLocalUrls: boolean): WarmBrowserPool 
     const current = standby;
     standby = undefined;
     if (current) await dispose(await current.ready);
+    while (ending.size) await Promise.allSettled([...ending]);
   };
 
   return { prime, claim, close };

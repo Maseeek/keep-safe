@@ -280,6 +280,27 @@ describe('pairing and onboarding', () => {
     } finally { await test.close(); await liar.close(); await between.close(); }
   }, 60_000);
 
+  it('pairs a phone that lost its encryption key afresh, at a new address of its own computer, without asking to switch', async () => {
+    const test = await pairedPhone();
+    try {
+      // The phone keeps its key but has lost the record of its encryption key.
+      // Changed away from the app, which would write its record back.
+      await test.page.goto(`${test.bridge.url}/api/health`);
+      await test.page.evaluate(key => { const saved = JSON.parse(localStorage.getItem(key)!); delete saved.e2ee; localStorage.setItem(key, JSON.stringify(saved)); sessionStorage.clear(); }, deviceKey);
+      const moved = test.bridge.url.replace('127.0.0.1', 'localhost');
+      await test.open(`${test.bridge.url}/#pair=${await test.invite()}&bridge=${encodeURIComponent(moved)}`);
+      await expect.poll(async () => (JSON.parse((await stored(test.page)).local ?? '{}') as { url?: string }).url, { timeout: 15_000 }).toBe(moved);
+      // Its old key signed the answer, so this is its own computer, not another one.
+      expect(await test.page.getByRole('heading', { name: 'Switch to another computer?', exact: true }).count()).toBe(0);
+      const saved = JSON.parse((await stored(test.page)).local!) as { device: { id: string }; e2ee?: unknown };
+      expect(saved.e2ee).toBeDefined();
+      const listed = await (await fetch(`${test.bridge.url}/api/devices`, { headers: { Authorization: `Bearer ${ownerToken}` } })).json() as { devices: Array<{ id: string }> };
+      expect(listed.devices.map(device => device.id)).toEqual([saved.device.id]);
+      expect(saved.device.id).not.toBe(test.device.id);
+      expect(test.errors).toEqual([]);
+    } finally { await test.close(); }
+  }, 60_000);
+
   it('keeps only the computer key its link names, and only a phone key sealed to this phone', async () => {
     const phones = await devicesFile();
     const { bridge } = await start({ devicesFile: phones });

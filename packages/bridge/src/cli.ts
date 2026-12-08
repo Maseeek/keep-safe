@@ -131,7 +131,7 @@ async function main() {
   if (unreachable.length) console.error(`Could not listen on ${unreachable.join(', ')}. The bridge is still available on this computer.`);
   // A background bridge writes to a log file, so it never prints owner authority.
   if (flags.has('--daemon')) console.log(`Keep Safe bridge listening at ${bridge.url}\n${tunnel ? 'Opening a secure link for the phone.' : `Phone address: ${publicUrl}`}\nBrowser installed: ${bridge.info.browserAvailable ? 'yes' : 'no'}`);
-  else console.log(`Keep Safe bridge listening at ${bridge.url}\nPair your phone: keep-safe pair --config-dir ${configDirectory}\nOwner link (works only on this computer; treat it like a password):\n${pairing.href}\n\nAgent credentials are in ${join(configDirectory, 'config.json')}. Do not share them.\nBrowser installed: ${bridge.info.browserAvailable ? 'yes' : 'no — run npx playwright install chromium'}\nPhone notifications: ${bridge.info.pushEnabled ? 'available after pairing' : 'disabled'}`);
+  else console.log(`Keep Safe bridge listening at ${bridge.url}\nPair your phone: keep-safe pair --port ${port} --config-dir ${configDirectory}\nOwner link (works only on this computer; treat it like a password):\n${pairing.href}\n\nAgent credentials are in ${join(configDirectory, 'config.json')}. Do not share them.\nBrowser installed: ${bridge.info.browserAvailable ? 'yes' : 'no — run npx playwright install chromium'}\nPhone notifications: ${bridge.info.pushEnabled ? 'available after pairing' : 'disabled'}`);
   let stopping = false;
   const shutdown = () => {
     if (stopping) return;

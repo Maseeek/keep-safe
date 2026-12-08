@@ -1493,7 +1493,15 @@ export async function createBridge(options: BridgeOptions) {
       // A phone that lost its encryption key holds its old key but brings a new
       // encryption key. Its old pairing can never connect again, and refusing
       // left it stuck at every scan: it is paired afresh, in place of the old one.
-      const replaced = proven && e2eePublicKey && proven.e2eePublicKey && proven.e2eePublicKey !== e2eePublicKey ? proven : undefined;
+      // Only if its old key signs the new encryption key too: the first proof
+      // does not cover it, and someone in between who swapped it would otherwise
+      // get a key sealed to them and push the phone out in the same step.
+      const changed = !!(proven && e2eePublicKey && proven.e2eePublicKey && proven.e2eePublicKey !== e2eePublicKey);
+      const replaced = changed && address !== undefined && devices.prove(again!.id, `keep-safe-relink-key:${found.code}:${String(address)}:${e2eePublicKey}`, again!.keyProof) ? proven : undefined;
+      if (changed && !replaced) {
+        if (found.item.claimed === claim) found.item.claimed = undefined;
+        throw new HttpError(403, 'Device encryption key mismatch.');
+      }
       const known = replaced ? undefined : proven;
       if (replaced) claim.name = replaced.name;
       if (known) {
@@ -1505,7 +1513,7 @@ export async function createBridge(options: BridgeOptions) {
       }
       // A phone that can open a sealed key signs its requests from the start, so
       // its key is never accepted as a bearer token, wherever it might turn up.
-      const pairing = devicePairing.then(() => devices.pair(replaced?.name ?? name, e2eePublicKey, sealed));
+      const pairing = devicePairing.then(() => devices.pair(replaced?.name ?? name, e2eePublicKey, sealed, replaced?.id));
       devicePairing = pairing.then(() => {}, () => {});
       let pairedId: string | undefined;
       try {
@@ -1515,11 +1523,14 @@ export async function createBridge(options: BridgeOptions) {
           ? { device: paired.device, sealedToken: await sealPairingSecret({ localStaticPrivate: e2eeKeys.privateKey, remoteStaticPublic: e2eePublicKey, bridgePublicKey: e2eeKeys.publicKey, devicePublicKey: e2eePublicKey, deviceId: paired.device.id, code: found.code }, paired.token) }
           : paired;
         pairingFailures = 0;
+        // Signed with the old key, which only this computer and the phone hold,
+        // so the phone knows this is the computer it paired with, not another.
+        const same = replaced ? devices.answer(replaced.id, `keep-safe-replaced:${found.code}:${String(address)}:${e2eeKeys.publicKey}`) : undefined;
         if (replaced && devices.remove(replaced.id)) {
           disconnectDevice(replaced.id);
           await devices.persist().catch(() => {}); await persistSubscriptions().catch(() => {});
         }
-        json(response, 201, { ...answer, info });
+        json(response, 201, { ...answer, ...(same ? { replaced: true, proof: same } : {}), info });
       } catch (error) {
         // A phone that never received its key must not stay paired.
         if (pairedId && devices.remove(pairedId)) await devices.persist().catch(() => {});

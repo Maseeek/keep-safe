@@ -9,7 +9,7 @@ import { connectionPort } from '../../bridge/src/connection-options';
 import { BridgeAuthError, BridgeClient } from '../../mcp/src/client';
 import { createMcpServer, type LoginClient } from '../../mcp/src/server';
 import { mcpSnippet, registerAgents, type Registration } from './agents';
-import { bridgeStatus, CliError, down, keepSettings, markStopped, ownerConfig, readState, runForeground, running, startWith, stoppedByOwner, up, type DaemonState } from './daemon';
+import { bridgeStatus, CliError, down, foregroundBridge, keepSettings, markStopped, ownerConfig, readState, runForeground, running, startWith, stoppedByOwner, up, type DaemonState } from './daemon';
 import { invite, openInBrowser, waitForPhone, type Invitation } from './pairing';
 import { bridgeCli, configDirectory, tsxLoader } from './paths';
 import { qrHtml, terminalQr } from './qr';
@@ -304,7 +304,9 @@ async function main() {
       return;
     }
     case 'pair': case 'connect': {
-      const { state, started } = await up(startOptions);
+      // A bridge run in a terminal for this folder pairs phones as it is.
+      const here = startOptions.restart ? undefined : await foregroundBridge(startOptions);
+      const { state, started } = here ? { state: here, started: false } : await up(startOptions);
       if (!json && started) console.log(`Keep Safe is now running in the background. Phone address: ${address(state)} (${routeLabel(state)})`);
       const result = await pairFlow(options, state, !options.flags.has('--no-wait') && !json && process.stdout.isTTY === true);
       if (json) console.log(JSON.stringify({ running: true, started, port: state.port, route: state.route, ...result }, null, 2));

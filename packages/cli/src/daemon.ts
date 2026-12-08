@@ -177,6 +177,25 @@ async function startedElsewhere(directory: string, port: number): Promise<Daemon
   return undefined;
 }
 
+/** A bridge someone runs in a terminal (`npm run bridge`) with this folder's
+ * keys. It holds the folder's lock and answers the folder's agent key on the
+ * port. Pairing uses it as it is: nothing here stops or replaces it. */
+export async function foregroundBridge(options: UpOptions): Promise<DaemonState | undefined> {
+  const { directory } = options;
+  if (await running(directory)) return undefined;
+  try {
+    const lock = JSON.parse(await readFile(join(directory, 'bridge.lock'), 'utf8')) as { pid?: unknown; hostname?: unknown; purpose?: unknown };
+    if (typeof lock.pid !== 'number' || lock.hostname !== hostname() || lock.purpose !== 'bridge' || !alive(lock.pid)) return undefined;
+    const command = await commandOf(lock.pid);
+    if (!command || !bridgeCommand(command) || /\s--daemon(?:\s|$)/.test(command)) return undefined;
+    const { port } = await startWith(directory, options);
+    const status = await bridgeStatus(directory, port);
+    if (!status) return undefined;
+    const publicUrl = status.publicUrl ?? '';
+    return { version: 1, pid: lock.pid, port, startedAt: new Date().toISOString(), build: status.version, route: { kind: 'local', publicUrl, appUrl: publicUrl, listen: [], allowOrigins: [], tailnetHttp: false, stable: false, notes: [] } };
+  } catch { return undefined; }
+}
+
 /** Recorded as soon as the bridge answers, so other commands find it while its
  * tunnel is still opening. Its address is read from the bridge, never from here. */
 async function record(directory: string, state: DaemonState) {

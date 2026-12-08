@@ -99,7 +99,7 @@ A checkout can run the bridge in the foreground, which is useful for development
 npm run bridge -- [--port NUMBER] [--config-dir PATH] [--public-url URL] [--app-url URL] [--listen IP,IP] [--allow-origin URL,URL] [--tailnet-http] [--name TEXT] [--allow-local-urls] [--no-static]
 ```
 
-It uses `./.keep-safe` by default, prints the `keep-safe pair` command for a phone, and prints an owner link containing the owner key. Treat that link like a password. It points at this computer and works only there: the bridge refuses the owner key through a tunnel or a tailnet. `npm run bridge -- --help` lists every option, including `setup` (prints tunnel commands without running anything), `doctor`, `rehearse` and `rotate-keys`.
+It uses `./.keep-safe` by default, prints the `keep-safe pair` command for a phone (which pairs through this bridge and leaves it running), and prints an owner link containing the owner key. Treat that link like a password. It points at this computer and works only there: the bridge refuses the owner key through a tunnel or a tailnet. `npm run bridge -- --help` lists every option, including `setup` (prints tunnel commands without running anything), `doctor`, `rehearse` and `rotate-keys`.
 
 - `--listen` adds private IP addresses to listen on. Loopback is always included.
 - `--tailnet-http` accepts plain `http` origins on Tailscale addresses for `--public-url`, `--app-url` and `--allow-origin`.

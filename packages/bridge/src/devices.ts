@@ -98,8 +98,9 @@ export async function createDeviceStore(path: string | undefined, now: () => num
       return device ? createHmac('sha256', Buffer.from(device.digest, 'hex')).update(message).digest('hex') : undefined;
     },
     list(currentId?: string) { return [...devices.values()].filter(device => active(device.id)).map(device => ({ ...publicDevice(device), ...(device.id === currentId ? { current: true } : {}) })); },
-    async pair(name: string, e2eePublicKey?: string, proofs = false): Promise<DevicePairResult> {
-      if (devices.size >= 10) throw new Error('Ten phones are already paired. Revoke a phone before pairing another.');
+    /** `replacing` names a pairing this one takes the place of, which leaves a slot free. */
+    async pair(name: string, e2eePublicKey?: string, proofs = false, replacing?: string): Promise<DevicePairResult> {
+      if (devices.size - (replacing && devices.has(replacing) ? 1 : 0) >= 10) throw new Error('Ten phones are already paired. Revoke a phone before pairing another.');
       if (e2eePublicKey !== undefined && !isValidE2eePublicKey(e2eePublicKey)) throw new Error('Invalid device encryption key.');
       const time = now();
       const token = randomBytes(32).toString('hex');

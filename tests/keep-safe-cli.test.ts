@@ -124,6 +124,27 @@ describe('keep-safe command', () => {
     expect(await cgroup(unscoped.pid)).toBe(await cgroup('self'));
   }, 60_000);
 
+  it('pairs a phone through a bridge run in a terminal for this folder, and leaves that bridge running', async () => {
+    const { directory, port, common } = await workspace();
+    const child = spawn(process.execPath, ['--import', resolve('node_modules/tsx/dist/loader.mjs'), resolve('packages/bridge/src/cli.ts'), '--port', String(port), '--config-dir', directory, '--no-static'], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, KEEP_SAFE_BROWSER: 'bundled' } });
+    cleanup.push(async () => { child.kill('SIGKILL'); });
+    let printed = '';
+    child.stdout.on('data', chunk => { printed += String(chunk); });
+    await expect.poll(() => health(port), { timeout: 15_000 }).toBe(true);
+    // The bridge names the command, with the port and folder it runs on, as setup does.
+    await expect.poll(() => printed).toContain(`Pair your phone: keep-safe pair --port ${port} --config-dir ${directory}\n`);
+    const invited = await run(['pair', '--json', '--no-open', '--port', String(port), ...common]);
+    expect(invited.stderr).toBe('');
+    expect(invited.code).toBe(0);
+    const { invitation } = JSON.parse(invited.stdout) as { invitation: { code: string } };
+    expect(JSON.parse(invited.stdout)).toMatchObject({ started: false, port });
+    // That bridge made the code, and nothing replaced it.
+    const claimed = await fetch(`http://127.0.0.1:${port}/api/pair`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: invitation.code, name: 'Test phone' }) });
+    expect(claimed.status).toBe(201);
+    expect(child.exitCode).toBeNull();
+    await expect(stat(join(directory, 'daemon.json'))).rejects.toThrow();
+  }, 60_000);
+
   it('opens a secure public link by default, keeps it across restarts, and replaces an older background bridge', async () => {
     const { directory, port, common } = await workspace();
     // Stands in for cloudflared, so no real tunnel is opened.
