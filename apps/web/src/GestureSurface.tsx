@@ -39,7 +39,8 @@ const clampDelta = (value: number) => Math.max(-3000, Math.min(3000, value));
  * Only coordinates are kept here, never what the page shows. */
 export function GestureSurface({ frame, screen, enabled, controlIdentity, alt, send, display, onTap, selecting = false }: SurfaceProps) {
   const image = useRef<HTMLImageElement>(null);
-  useScreenImage(image, screen);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useScreenImage(image, screen, canvas);
   const tapped = useRef(onTap);
   tapped.current = onTap;
   const sender = useRef(send);
@@ -87,7 +88,9 @@ export function GestureSurface({ frame, screen, enabled, controlIdentity, alt, s
     const width = element.offsetWidth; const height = element.offsetHeight;
     view.current = { zoom: next, x: Math.min(0, Math.max(width - width * next, x)), y: Math.min(0, Math.max(height - height * next, y)) };
     const { zoom: scale, x: left, y: top } = view.current;
-    element.style.transform = scale === 1 ? "" : `translate3d(${left}px, ${top}px, 0) scale(${scale})`;
+    const transform = scale === 1 ? "" : `translate3d(${left}px, ${top}px, 0) scale(${scale})`;
+    element.style.transform = transform;
+    if (canvas.current) canvas.current.style.transform = transform;
     setZoomed(scale > 1.01);
   }, []);
 
@@ -300,6 +303,7 @@ export function GestureSurface({ frame, screen, enabled, controlIdentity, alt, s
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={cancelled}
       onLostPointerCapture={event => { if (press.current?.pointerId === event.pointerId) cancel(); }}
       onContextMenu={event => event.preventDefault()} />
+    <canvas ref={canvas} className="remote-video" aria-hidden="true" hidden />
     {zoomed ? <button type="button" className="zoom-reset" onClick={() => applyView(1, 0, 0)}>Reset zoom</button> : null}
   </>;
 }

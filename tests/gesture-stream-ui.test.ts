@@ -256,7 +256,7 @@ describe('touching the live page as the website itself', () => {
     } finally { await cdp.detach().catch(() => {}); await test.close(); }
   }, 60000);
 
-  it('streams native 3x resolution to a 3x phone display without clamping', async () => {
+  it('streams native 3x resolution to a 3x phone display without clamping and renders H.264 video during motion', async () => {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, isMobile: true, hasTouch: true });
     const test = await open(context); const { page } = test;
     try {
@@ -264,6 +264,19 @@ describe('touching the live page as the website itself', () => {
       expect(test.jsonFrames).toBe(0);
       expect(test.binaryFrames).toBeGreaterThan(0);
       expect(await image.evaluate(element => (element as HTMLImageElement).naturalWidth / Number(element.getAttribute('width')))).toBe(3);
+      if (test.bridge.info.h264Available) {
+        // Trigger scrolling motion so the bridge streams H.264 frames onto the overlay canvas.
+        const canvas = page.locator('.remote-screen canvas.remote-video');
+        await page.mouse.move(195, 400);
+        for (let step = 0; step < 5; step++) {
+          await page.mouse.wheel(0, 120);
+          await pause(30);
+        }
+        await expect.poll(() => canvas.evaluate(el => (el as HTMLCanvasElement).width), { timeout: 5000 }).toBeGreaterThan(0);
+        // Once motion settles, the crisp native 3x still replaces the moving video overlay.
+        await expect.poll(() => canvas.evaluate(el => (el as HTMLCanvasElement).hidden), { timeout: 5000 }).toBe(true);
+        expect(await image.evaluate(element => (element as HTMLImageElement).naturalWidth / Number(element.getAttribute('width')))).toBe(3);
+      }
       expect(test.errors).toEqual([]);
     } finally { await test.close(); }
   }, 40000);

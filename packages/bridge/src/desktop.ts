@@ -7,7 +7,8 @@ import type { Readable } from 'node:stream';
 import { createProfile, launchSignInChrome, recordOwner, removeProfile } from './chrome';
 import { connectX11, keysyms, xauthority, type X11Input } from './x11';
 import { findAccessibilityTools, startFocusWatch, type AccessibilityTools, type FocusTarget, type FocusWatch } from './atspi';
-import type { BrowserFrame, BrowserSession, FocusState } from './browser';
+import type { BrowserFrame, BrowserSession, FocusState, StreamOptions } from './browser';
+import { findH264Encoder, spawnX11H264Capture, type H264EncodedFrame, type X11H264Capture } from './h264';
 import { isSignInPage } from '../../shared/src/sign-in-pages';
 import type { FormState, FormSubmitValue, NavigationDirection, SsoProvider, ViewportRequest } from '../../shared/src/protocol';
 
@@ -81,33 +82,61 @@ async function startDisplay(tools: DesktopTools, profile: string, width: number,
   } catch (error) { await stop(); throw error; }
 }
 
-/** Splits ffmpeg's MJPEG output into whole JPEG images. Each search for the
- * end of an image resumes where the last one stopped, instead of rescanning
- * the whole image every time another chunk arrives. */
+/** Splits ffmpeg's MJPEG output into whole JPEG images without O(N²) copying
+ * across chunks. Buffers chunks in a list until an end marker arrives, checking
+ * 1-byte boundaries for markers straddling two chunks. */
 export function jpegFrames(stream: Readable, onFrame: (image: Buffer) => void) {
   const start = Buffer.from([0xff, 0xd8]); const end = Buffer.from([0xff, 0xd9]);
-  let buffer: Buffer = Buffer.alloc(0);
-  /** Where the current image starts in `buffer`, once found. */
-  let begin = -1;
-  /** Bytes already searched for the end marker. */
-  let searched = 0;
+  let collecting = false;
+  let parts: Buffer[] = [];
+  let tailByte = -1;
   stream.on('data', (chunk: Buffer) => {
-    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
-    for (;;) {
-      if (begin < 0) {
-        begin = buffer.indexOf(start);
-        if (begin < 0) { buffer = buffer.subarray(Math.max(0, buffer.length - 1)); searched = 0; return; }
-        searched = begin + 2;
+    if (!chunk.length) return;
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (!collecting) {
+        if (tailByte === 0xff && chunk[offset] === 0xd8) {
+          collecting = true;
+          parts = [Buffer.from([0xff])];
+          tailByte = -1;
+          // Current byte 0xd8 is consumed as part of SOI inside the search below.
+          offset++;
+          parts.push(Buffer.from([0xd8]));
+          continue;
+        }
+        const begin = chunk.indexOf(start, offset);
+        if (begin < 0) {
+          tailByte = chunk[chunk.length - 1];
+          return;
+        }
+        collecting = true;
+        parts = [Buffer.from([0xff, 0xd8])];
+        tailByte = -1;
+        offset = begin + 2;
+        continue;
       }
-      // Back up one byte: a marker can straddle two chunks.
-      const stop = buffer.indexOf(end, Math.max(begin + 2, searched - 1));
+      // Check if 0xff 0xd9 straddled the boundary between the previous chunk and this offset.
+      if (tailByte === 0xff && chunk[offset] === 0xd9) {
+        parts.push(Buffer.from([0xd9]));
+        onFrame(Buffer.concat(parts));
+        collecting = false;
+        parts = [];
+        tailByte = -1;
+        offset++;
+        continue;
+      }
+      const stop = chunk.indexOf(end, offset);
       if (stop < 0) {
-        if (begin > 0) { buffer = buffer.subarray(begin); searched -= begin; begin = 0; }
-        searched = buffer.length;
+        parts.push(offset === 0 ? chunk : chunk.subarray(offset));
+        tailByte = chunk[chunk.length - 1];
         return;
       }
-      onFrame(Buffer.from(buffer.subarray(begin, stop + 2)));
-      buffer = buffer.subarray(stop + 2); begin = -1; searched = 0;
+      parts.push(chunk.subarray(offset, stop + 2));
+      onFrame(Buffer.concat(parts));
+      collecting = false;
+      parts = [];
+      tailByte = -1;
+      offset = stop + 2;
     }
   });
 }
@@ -140,6 +169,8 @@ export async function openDesktopSession(input: {
   let chrome: Awaited<ReturnType<typeof launchSignInChrome>> | undefined;
   let x11: X11Input | undefined;
   let capture: ChildProcess | undefined;
+  let h264Control: { restart(quality: 'high' | 'compact'): void; stop(): void } | undefined;
+  let streamQuality: 'high' | 'compact' = 'high';
   let focus: FocusWatch | undefined;
   /** Opened to check a saved session, with nobody to sign in. */
   let unattended = input.unattended === true;
@@ -150,8 +181,32 @@ export async function openDesktopSession(input: {
   let latestAt = 0;
   let webpStillOk = true;
   const watchers = new Set<(image: Buffer) => void>();
+  const videoWaiters = new Set<() => void>();
+  const startMjpegCapture = () => {
+    if (capture || closing || managed || !display) return;
+    const screen = display;
+    capture = spawn(input.tools.ffmpeg, [
+      // Native phone-width resolution up to 1200px wide (q=6) keeps moving frames
+      // crisp without wasting bandwidth past 3x phone width; `still()` delivers a
+      // full-resolution WebP (or q=3 JPEG) once motion settles.
+      '-loglevel', 'error', '-nostdin', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30', '-video_size', `${pixels.width}x${pixels.height}`, '-i', screen.env.DISPLAY!,
+      '-vf', "scale='min(1200,iw)':-2",
+      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '6', '-',
+    ], { stdio: ['ignore', 'pipe', 'ignore'], env: screen.env });
+    jpegFrames(capture.stdout!, image => {
+      // The screen did not change: nothing new to send.
+      if (latest?.equals(image)) return;
+      latest = image; latestAt = Date.now();
+      for (const watcher of watchers) watcher(image);
+    });
+  };
+  const stopMjpegCapture = () => {
+    capture?.kill('SIGKILL');
+    capture = undefined;
+  };
   const stopSignIn = async () => {
-    capture?.kill('SIGKILL'); capture = undefined;
+    h264Control?.stop(); h264Control = undefined;
+    stopMjpegCapture();
     // Close its windows as a person would, with Ctrl+Shift+W, so Chrome exits
     // normally and writes every cookie and the open pages to the profile.
     // A website cannot catch this shortcut. A page that asks before leaving
@@ -180,20 +235,7 @@ export async function openDesktopSession(input: {
     const screen = display!;
     chrome = await launchSignInChrome({ executable: input.executable, proxyUrl: input.proxyUrl, scale, width, height, profile, env: screen.env, url: input.url, restore, accessibilityBus: focus?.address });
     x11 = await connectX11(screen.number, screen.cookie);
-    capture = spawn(input.tools.ffmpeg, [
-      // Native phone-width resolution up to 1200px wide (q=6) keeps moving frames
-      // crisp without wasting bandwidth past 3x phone width; `still()` delivers a
-      // full-resolution WebP (or q=3 JPEG) once motion settles.
-      '-loglevel', 'error', '-nostdin', '-fflags', 'nobuffer', '-f', 'x11grab', '-draw_mouse', '0', '-framerate', '30', '-video_size', `${pixels.width}x${pixels.height}`, '-i', screen.env.DISPLAY!,
-      '-vf', "scale='min(1200,iw)':-2",
-      '-f', 'image2pipe', '-flush_packets', '1', '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '6', '-',
-    ], { stdio: ['ignore', 'pipe', 'ignore'], env: screen.env });
-    jpegFrames(capture.stdout!, image => {
-      // The screen did not change: nothing new to send.
-      if (latest?.equals(image)) return;
-      latest = image; latestAt = Date.now();
-      for (const watcher of watchers) watcher(image);
-    });
+    startMjpegCapture();
   };
   try {
     display = await startDisplay(input.tools, profile, pixels.width, pixels.height);
@@ -213,7 +255,52 @@ export async function openDesktopSession(input: {
       width, height, url: input.url, addressInView: true, navigationAvailable: true,
     };
   };
+  const videoFrameOf = (encoded: H264EncodedFrame): BrowserFrame => {
+    let b64: string | undefined;
+    return {
+      get data() { return b64 ??= encoded.data.toString('base64'); },
+      bytes: encoded.data,
+      mime: 'video/h264',
+      ...(encoded.key ? { key: true } : {}),
+      ...(encoded.avcC ? { avcC: encoded.avcC } : {}),
+      codedWidth: encoded.codedWidth,
+      codedHeight: encoded.codedHeight,
+      width, height, url: input.url, addressInView: true, navigationAvailable: true,
+    };
+  };
+  const captureStill = (webp: boolean) => new Promise<Buffer | undefined>(resolve => {
+    if (closing || !display) { resolve(undefined); return; }
+    const chunks: Buffer[] = [];
+    const encodeArgs = webp
+      ? ['-c:v', 'libwebp', '-quality', '86', '-compression_level', '1']
+      : ['-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '3'];
+    const shot = spawn(input.tools.ffmpeg, [
+      '-loglevel', 'error', '-nostdin', '-f', 'x11grab', '-draw_mouse', '0',
+      '-video_size', `${pixels.width}x${pixels.height}`, '-i', display.env.DISPLAY!,
+      '-frames:v', '1', '-f', 'image2pipe', ...encodeArgs, '-',
+    ], { stdio: ['ignore', 'pipe', 'ignore'], env: display.env });
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; shot.kill('SIGKILL'); resolve(undefined); }, 1500);
+    timer.unref();
+    shot.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
+    shot.once('error', () => { clearTimeout(timer); resolve(undefined); });
+    shot.once('close', code => {
+      clearTimeout(timer);
+      if (webp && !timedOut && code !== null && code !== 0 && !closing && !managed) webpStillOk = false;
+      const buf = code === 0 ? Buffer.concat(chunks) : undefined;
+      const valid = !!buf && (webp
+        ? buf.length > 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
+        : buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8);
+      resolve(valid ? buf : undefined);
+    });
+  });
   const nextImage = (timeoutMs: number) => new Promise<Buffer>((resolve, reject) => {
+    if (h264Control && !capture) {
+      const timer = setTimeout(() => { videoWaiters.delete(onVideo); void captureStill(false).then(buf => buf ? resolve(buf) : reject(new Error('The browser did not produce an image.'))); }, timeoutMs);
+      const onVideo = () => { clearTimeout(timer); videoWaiters.delete(onVideo); void captureStill(false).then(buf => buf ? resolve(buf) : reject(new Error('The browser did not produce an image.'))); };
+      videoWaiters.add(onVideo);
+      return;
+    }
     const timer = setTimeout(() => { watchers.delete(take); if (latest) resolve(latest); else reject(new Error('The browser did not produce an image.')); }, timeoutMs);
     const take = (image: Buffer) => { clearTimeout(timer); watchers.delete(take); resolve(image); };
     watchers.add(take);
@@ -349,6 +436,12 @@ export async function openDesktopSession(input: {
     async frame() {
       if (managed) return managed.frame();
       signIn();
+      if (!capture) {
+        const image = await captureStill(false);
+        if (image) { latest = image; latestAt = Date.now(); return frameOf(image); }
+        if (latest) return frameOf(latest);
+        throw new Error('The browser did not produce an image.');
+      }
       // A still screen yields no new image, so a recent one is current.
       const image = latest && Date.now() - latestAt < 5000 ? latest : await nextImage(5000);
       return frameOf(image);
@@ -356,31 +449,6 @@ export async function openDesktopSession(input: {
     async still(options) {
       if (managed) return managed.still?.(options);
       if (closing || !display) return undefined;
-      const captureStill = (webp: boolean) => new Promise<Buffer | undefined>(resolve => {
-        const chunks: Buffer[] = [];
-        const encodeArgs = webp
-          ? ['-c:v', 'libwebp', '-quality', '86', '-compression_level', '1']
-          : ['-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '3'];
-        const shot = spawn(input.tools.ffmpeg, [
-          '-loglevel', 'error', '-nostdin', '-f', 'x11grab', '-draw_mouse', '0',
-          '-video_size', `${pixels.width}x${pixels.height}`, '-i', display!.env.DISPLAY!,
-          '-frames:v', '1', '-f', 'image2pipe', ...encodeArgs, '-',
-        ], { stdio: ['ignore', 'pipe', 'ignore'], env: display!.env });
-        let timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; shot.kill('SIGKILL'); resolve(undefined); }, 1500);
-        timer.unref();
-        shot.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk));
-        shot.once('error', () => { clearTimeout(timer); resolve(undefined); });
-        shot.once('close', code => {
-          clearTimeout(timer);
-          if (webp && !timedOut && code !== null && code !== 0 && !closing && !managed) webpStillOk = false;
-          const buf = code === 0 ? Buffer.concat(chunks) : undefined;
-          const valid = !!buf && (webp
-            ? buf.length > 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP'
-            : buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8);
-          resolve(valid ? buf : undefined);
-        });
-      });
       // Single crisp full-resolution WebP (falling back to q=3 JPEG if ffmpeg lacks libwebp).
       if (options?.webp && webpStillOk) {
         const webp = await captureStill(true);
@@ -390,9 +458,72 @@ export async function openDesktopSession(input: {
       const jpeg = await captureStill(false);
       return jpeg ? frameOf(jpeg, 'image/jpeg') : undefined;
     },
-    async stream(listener) {
-      if (managed?.stream) return managed.stream(listener);
+    setStreamQuality(mode) {
+      if (managed?.setStreamQuality) { managed.setStreamQuality(mode); return; }
+      if (streamQuality === mode) return;
+      streamQuality = mode;
+      h264Control?.restart(mode);
+    },
+    requestKeyframe() {
+      if (managed?.requestKeyframe) { managed.requestKeyframe(); return; }
+      h264Control?.restart(streamQuality);
+    },
+    async stream(listener, streamOptions?: StreamOptions) {
+      if (managed?.stream) return managed.stream(listener, streamOptions);
       signIn();
+      if (streamOptions?.video === 'h264' && display && await findH264Encoder({ ...process.env, KEEP_SAFE_FFMPEG: input.tools.ffmpeg })) {
+        if (closing || managed || !display) throw new Error('This browser page is closed.');
+        stopMjpegCapture();
+        let stopped = false;
+        let activeCapture: X11H264Capture | undefined;
+        const queue: H264EncodedFrame[] = [];
+        let draining = false;
+        const drain = () => {
+          if (draining) return;
+          draining = true;
+          void (async () => {
+            try {
+              while (!stopped && queue.length) {
+                const next = queue.shift()!;
+                await Promise.resolve(listener(videoFrameOf(next))).catch(() => {});
+              }
+            } finally {
+              draining = false;
+              if (!stopped) activeCapture?.resume();
+            }
+          })();
+        };
+        const startVideo = (quality: 'high' | 'compact') => {
+          activeCapture?.close();
+          queue.length = 0;
+          if (stopped || closing || managed || !display) return;
+          activeCapture = spawnX11H264Capture({
+            ffmpeg: input.tools.ffmpeg,
+            display: display.env.DISPLAY!,
+            env: display.env,
+            pixels,
+            quality,
+            onFrame(encoded) {
+              if (stopped) return;
+              for (const waiter of [...videoWaiters]) waiter();
+              queue.push(encoded);
+              if (queue.length >= 2) activeCapture?.pause();
+              drain();
+            },
+          });
+        };
+        const control = {
+          restart(quality: 'high' | 'compact') { if (!stopped) startVideo(quality); },
+          stop() { stopped = true; queue.length = 0; activeCapture?.close(); activeCapture = undefined; },
+        };
+        h264Control = control;
+        startVideo(streamQuality);
+        return async () => {
+          control.stop();
+          if (h264Control === control) h264Control = undefined;
+        };
+      }
+      if (!capture) startMjpegCapture();
       let busy = false; let waiting: Buffer | undefined; let stopped = false;
       const deliver = async (image: Buffer) => {
         if (busy) { waiting = image; return; }

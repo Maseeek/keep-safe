@@ -405,6 +405,8 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .remote-screen > .browser-state p { color: #a3a8ad; }
 .remote-page { margin: auto; flex: none; transition: transform 200ms var(--ease); line-height: 0; }
 .remote-screen img { display: block; max-width: none; touch-action: pinch-zoom; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; background: #fff; }
+.remote-screen canvas.remote-video { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; transform-origin: 0 0; will-change: transform; }
+.remote-screen canvas.remote-video[hidden] { display: none; }
 /* Windows the website opened during this sign-in. One row, scrolls sideways. */
 .window-tabs { display: flex; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
 .window-tabs::-webkit-scrollbar { display: none; }

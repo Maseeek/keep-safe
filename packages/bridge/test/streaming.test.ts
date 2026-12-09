@@ -316,4 +316,80 @@ describe('adaptive JPEG streaming, desktop drags, and WebRTC transport (#19)', (
     ws2.send(JSON.stringify({ type: 'rtc-offer', requestId: fallbackReq.id, sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=offer\r\n' }));
     await expect.poll(() => msgs2.some(m => m.type === 'rtc-unavailable')).toBe(true);
   }, 45_000);
+
+  it('streams compact H.264 video frames with avcC keyframes, settles to WebP stills, and honors video-reset and JPEG fallback', async () => {
+    const page = await startRichScrollPage();
+    cleanup.push(() => page.close());
+    const ownerToken = '7'.repeat(64);
+    const agentToken = '8'.repeat(64);
+    const bridge = await createBridge({ ownerToken, agentToken, port: 0, allowLocalUrls: true });
+    cleanup.push(() => bridge.close());
+
+    const agent = new BridgeClient({ url: bridge.url, token: agentToken });
+    const req = await agent.create({ agent: 'H264 Agent', title: 'H264 stream', url: page.origin, ttlSeconds: 120 });
+    await fetch(`${bridge.url}/api/requests/${req.id}/approve`, { method: 'POST', headers: { Authorization: `Bearer ${ownerToken}` } });
+
+    const ws = new WebSocket(bridge.url.replace(/^http/, 'ws') + '/ws');
+    cleanup.push(async () => ws.close());
+    type BinFrame = { header: { seq?: number; mime?: string; key?: boolean; avcC?: string; codedWidth?: number; codedHeight?: number }; bytes: Buffer };
+    const binary: BinFrame[] = [];
+    let readyInfo: { h264Available?: boolean } | undefined;
+    ws.on('message', (raw: Buffer, isBinary: boolean) => {
+      if (!isBinary) {
+        const msg = JSON.parse(raw.toString()) as ServerMessage;
+        if (msg.type === 'ready') readyInfo = msg.info;
+        return;
+      }
+      const len = raw.readUInt32BE(0);
+      const header = JSON.parse(raw.subarray(4, 4 + len).toString()) as BinFrame['header'];
+      binary.push({ header, bytes: Buffer.from(raw.subarray(4 + len)) });
+      if (typeof header.seq === 'number') ws.send(JSON.stringify({ type: 'frame-ack', seq: header.seq }));
+    });
+    await new Promise<void>(r => ws.once('open', r));
+    ws.send(JSON.stringify({ type: 'auth', token: ownerToken }));
+    await expect.poll(() => readyInfo !== undefined).toBe(true);
+    if (!readyInfo?.h264Available) return; // Skip gracefully if host lacks ffmpeg + libx264.
+
+    ws.send(JSON.stringify({ type: 'watch', requestId: req.id, viewport: { width: 390, height: 844, scale: 3, touch: true }, stream: true, acks: true, webp: true, h264: true }));
+
+    // Initial JPEG renders immediately without spawning an encoder on a static page.
+    await expect.poll(() => binary.some(f => !f.header.mime), { timeout: 10_000 }).toBe(true);
+    const initialJpeg = binary.find(f => !f.header.mime)!;
+
+    // Scroll burst activates H.264 (avcC IDR keyframe at 2x Retina moving density)
+    // and emits tiny delta P-frames (much smaller than full 3x JPEG frames).
+    for (let step = 0; step < 8; step++) {
+      ws.send(JSON.stringify({ type: 'scroll', deltaX: 0, deltaY: 160, x: 195, y: 400 }));
+      await new Promise(r => setTimeout(r, 45));
+    }
+    await expect.poll(() => binary.some(f => f.header.mime === 'video/h264' && f.header.key === true), { timeout: 10_000 }).toBe(true);
+    const firstKey = binary.find(f => f.header.mime === 'video/h264' && f.header.key === true)!;
+    expect(firstKey.header.avcC).toBeTruthy();
+    expect(firstKey.header.codedWidth).toBe(780);
+    expect(firstKey.header.codedHeight).toBe(1688);
+
+    await expect.poll(() => binary.filter(f => f.header.mime === 'video/h264' && !f.header.key).length, { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
+    const deltas = binary.filter(f => f.header.mime === 'video/h264' && !f.header.key);
+    const avgDeltaBytes = deltas.reduce((s, f) => s + f.bytes.length, 0) / deltas.length;
+    expect(avgDeltaBytes).toBeLessThan(initialJpeg.bytes.length * 0.25);
+
+    const afterScroll = binary.length;
+    // Once quiet, crisp settled WebP still arrives after H.264 motion at full 3x resolution.
+    await expect.poll(() => binary.slice(afterScroll).some(f => f.header.mime === 'image/webp'), { timeout: 10_000 }).toBe(true);
+
+    // video-reset forces a fresh H.264 IDR keyframe with avcC on the next repaint.
+    const keysBeforeReset = binary.filter(f => f.header.mime === 'video/h264' && f.header.key === true).length;
+    ws.send(JSON.stringify({ type: 'video-reset' }));
+    ws.send(JSON.stringify({ type: 'scroll', deltaX: 0, deltaY: 120, x: 195, y: 400 }));
+    await expect.poll(() => binary.filter(f => f.header.mime === 'video/h264' && f.header.key === true).length, { timeout: 10_000 }).toBeGreaterThan(keysBeforeReset);
+
+    // video-reset with fallback:true cleanly switches subsequent frames back to JPEG.
+    const countBeforeFallback = binary.length;
+    ws.send(JSON.stringify({ type: 'video-reset', fallback: true }));
+    await expect.poll(() => binary.slice(countBeforeFallback).some(f => !f.header.mime), { timeout: 10_000 }).toBe(true);
+    const countAfterImmediate = binary.length;
+    ws.send(JSON.stringify({ type: 'scroll', deltaX: 0, deltaY: 120, x: 195, y: 400 }));
+    await expect.poll(() => binary.slice(countAfterImmediate).some(f => !f.header.mime), { timeout: 10_000 }).toBe(true);
+    expect(binary.slice(countAfterImmediate).some(f => f.header.mime === 'video/h264')).toBe(false);
+  }, 45_000);
 });

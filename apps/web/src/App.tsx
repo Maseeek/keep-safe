@@ -35,7 +35,7 @@ import { notificationMessage, readNotificationEntry, verifyNotificationIntent, w
 import { useNotifications } from "./useNotifications";
 import { readDeskLink } from "./desk-link";
 import { useInstall } from "./useInstall";
-import { probeWebpSupport } from "./screen";
+import { probeH264Support, probeWebpSupport } from "./screen";
 import { serviceWorkerUrl } from "./trusted-types";
 
 const BrowserPanel = lazy(() => import("./BrowserPanel").then(m => ({ default: m.BrowserPanel })));
@@ -707,6 +707,7 @@ export function App() {
     if (workspace.status !== "connected") return;
     const timer = setTimeout(() => {
       probeWebpSupport();
+      void probeH264Support();
       void import("./BrowserPanel");
       void import("./Connectors");
       void import("./DeviceManager");
